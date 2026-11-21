@@ -18,7 +18,7 @@ import android_sync_fixture as fixture
 import android_sync_timeout_host as host
 from test_android_release_observation import Device,ROOT
 from test_android_release_sync_timeout_snapshot import original_fixture,retained,IDENTITY,host_records
-from test_android_release_sync_stop_snapshot import SAVE,UPLOAD,HOLD,RELEASE,ASSOCIATION,DEVICE,VAULT,providers
+from test_android_release_sync_stop_snapshot import SAVE,UPLOAD,HOLD,RELEASE,ASSOCIATION,DEVICE,VAULT,providers,with_delivered_changes
 
 PARENT='99999999-9999-4999-8999-999999999999'
 INPUT='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
@@ -103,7 +103,7 @@ class TimeoutOrchestrator(unittest.TestCase):
             if mode=='auth-change' and label=='timeout-failed-read-auth':value['requests']['counts']['refresh:200']=1
             return value
         subject.observe=Mock(side_effect=observe)
-        p0,p1,hold,marker,release,released=providers();p2=deepcopy(p1);p2['delivery']['counts']['changes:200']+=1
+        p0,p1,hold,marker,release,released=providers();p2=with_delivered_changes(p1)
         def provider(label):
             value=deepcopy({'associated':p0,'timed-out':p1,'timed-out-read':p1,'reconciled':p2,'cold':p2,'timeout-failure':p1}[label])
             if mode=='read-write' and label=='timed-out-read':value['delivery']['counts']['revision:200']=2

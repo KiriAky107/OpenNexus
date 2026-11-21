@@ -237,7 +237,56 @@ class StopProjection(unittest.TestCase):
             self.assertEqual(snapshots.project_stop(raw,root/'stop-working',stage='stopped')['native']['attempts'][0]['outcome'],'interrupted')
 
 
+def with_delivered_changes(provider):
+    result = deepcopy(provider)
+    result['delivery']['counts']['changes:200'] += 1
+    result['delivery']['events'].append(dict(
+        action='changes', service_status=200, delivery_status=200, fault_operation=None))
+    return result
+
+
 class StopValidators(unittest.TestCase):
+    def test_stop_and_timeout_require_new_delivered_changes(self):
+        import android_release_sync_timeout_validation as timeout
+
+        original = receipt()
+        _, provider, *_ = providers()
+        upload = {key: original[key] for key in ('operation_id', 'file_id', 'path', 'hash')}
+        archived = dict(upload, operation_id=SAVE, state='archived')
+        job = dict(upload, state='committing', remote_revision=None)
+        before = dict(files=[], drafts={}, saves={}, all_clean_draft_ids=[DRAFT], all_Save_ids=[SAVE],
+                      owned_snapshot_identity=dict(boot_id=ASSOCIATION),
+                      raw_sha256={'vault/' + snapshots.NOTE: snapshots.HASH},
+                      original_Save_outbox_id=SAVE, original_association_upload_id=UPLOAD,
+                      original_job_commit=[upload], native=dict(
+                          binding=dict(remote_vault=VAULT, cursor=0), association={}, attempts=[dict(attempts=1)],
+                          issuers=[dict(device_id=DEVICE)], conflicts=[],
+                          outbox=[archived, dict(upload, state='queued')], jobs=[job]))
+        revision = {key: value for key, value in original.items() if key not in ('device_id', 'fingerprint')}
+        after = dict(before, native=dict(
+            before['native'], binding=dict(remote_vault=VAULT, cursor=1),
+            outbox=[archived, dict(upload, state='acked')], jobs=[dict(job, state='acked', remote_revision=1, error=None)],
+            inbox=[dict(state='applied', revision=json.dumps(revision))],
+            heads=[dict(file_id=FILE, revision=1, path=snapshots.NOTE, hash=snapshots.HASH)]))
+        delivered = with_delivered_changes(provider)
+        for scene, prior, validator in (
+            ('stop', 'stopped-read', validation.validate_reconciled),
+            ('timeout', 'timed-out-read', timeout.validate_reconciled),
+        ):
+            before[scene + '_stage'] = prior
+            after[scene + '_stage'] = 'reconciled'
+            validator(before, after, provider, delivered, original)
+            for status in (None, 503):
+                with self.subTest(scene=scene, delivery_status=status):
+                    incomplete = deepcopy(delivered)
+                    if status is None:
+                        incomplete['delivery']['events'].pop()
+                    else:
+                        incomplete['delivery']['events'][-1]['delivery_status'] = status
+                    with self.assertRaisesRegex(RuntimeError, 'ANOTHER_WRITE_OR_NO_ORIGINAL_CHANGES_READ'):
+                        validator(before, after, provider, incomplete, original)
+
+
     def test_stopped_original_once_committed_held_and_late_release_are_required(self):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder);associated=projection(root/'associated','associated');stopped=projection(root/'stopped','stopped')
@@ -261,7 +310,7 @@ class StopValidators(unittest.TestCase):
     def test_explicit_changes_read_keeps_interrupted_attempt_and_never_reposts_or_substitutes_original(self):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder);before=projection(root/'before','stopped-read');after=projection(root/'after','reconciled')
-            _,p0,*_=providers();p1=deepcopy(p0);p1['delivery']['counts']['changes:200']+=1
+            _,p0,*_=providers();p1=with_delivered_changes(p0)
             p1['rows']['device_progress']=[dict(device_id=DEVICE,offered_sequence=1,committed_sequence=None)]
             validation.validate_reconciled(before,after,p0,p1,receipt())
             for mode in ('attempt','count','upload-handle','Save-archive','new-operation','new-revision','new-object','new-upload','no-changes','extra-write-event','not-read-before'):

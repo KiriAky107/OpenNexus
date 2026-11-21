@@ -15,7 +15,7 @@ import android_release_sync_timeout_validation as validation
 import android_release_sync_stop_snapshot as old_stop
 import android_release_sync_process_snapshot as old_process
 from test_android_release_sync_process_snapshot import IDENTITY, retained, mutate
-from test_android_release_sync_stop_snapshot import (original_fixture as stop_fixture, refresh, providers, receipt,
+from test_android_release_sync_stop_snapshot import (original_fixture as stop_fixture, refresh, providers, receipt, with_delivered_changes,
     SAVE, UPLOAD, FILE, DRAFT, ASSOCIATION, HOLD, RELEASE, DEVICE)
 from test_android_sync_timeout_host import Harness
 
@@ -232,7 +232,7 @@ class TimeoutValidation(unittest.TestCase):
             p0,p1,hold,held,release,released=providers()
             result=validation.validate_timed_out(associated,failed,p0,p1,DEVICE,hold,held,release,released)
             self.assertEqual(result,receipt());validation.validate_read(failed,read,p1,p1)
-            p2=deepcopy(p1);p2['delivery']['counts']['changes:200']+=1
+            p2=with_delivered_changes(p1)
             validation.validate_reconciled(read,after,p1,p2,result);validation.validate_read(after,cold,p2,p2)
             self.assertEqual(read['native']['attempts'],after['native']['attempts'])
 
@@ -255,7 +255,7 @@ class TimeoutValidation(unittest.TestCase):
     def test_read_and_reconcile_reject_second_write_new_ID_or_relabelled_failure(self):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder);a=projection(root/'a','timed-out-read');b=projection(root/'b','reconciled')
-            _,p1,*_=providers();p2=deepcopy(p1);p2['delivery']['counts']['changes:200']+=1
+            _,p1,*_=providers();p2=with_delivered_changes(p1)
             for mode in ('no-read','second-write','upload','attempt','archive','handle'):
                 native=deepcopy(b);p=deepcopy(p2)
                 if mode=='no-read':p=p1

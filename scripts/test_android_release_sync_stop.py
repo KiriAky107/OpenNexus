@@ -44,7 +44,7 @@ class StopOrchestrator(unittest.TestCase):
             if mode=='auth-change' and label=='stop-stopped-read-auth':value['requests']['counts']['refresh:200']=1
             return value
         subject.observe=Mock(side_effect=observe)
-        p0,p1,_,marker,_,released=base.providers();p2=deepcopy(p1);p2['delivery']['counts']['changes:200']+=1
+        p0,p1,_,marker,_,released=base.providers();p2=base.with_delivered_changes(p1)
         def provider(label):
             value=deepcopy(dict(associated=p0,stopped=p1,**{'stopped-read':p1,'reconciled':p2,'cold':p2})[label])
             if mode=='read-write' and label=='stopped-read':value['delivery']['counts']['revision:200']=2
