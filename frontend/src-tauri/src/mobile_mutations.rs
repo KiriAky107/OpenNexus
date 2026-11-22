@@ -456,7 +456,9 @@ mod tests {
 
     #[test]
     fn rebased_rename_recovers_the_original_operation_and_preserves_later_draft_text() {
-        for later_typing in [false, true] {
+        for (after_disk_move, later_typing) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join("vault");
             std::fs::create_dir(&root).unwrap();
@@ -495,6 +497,16 @@ mod tests {
             .unwrap()
             .accept_with(|| Ok(()))
             .unwrap();
+            if after_disk_move {
+                // Simulate a stop after both file actions and before the workspace
+                // transaction. The original payload and pending receipt stay put.
+                let target = root.join("folder/b.md");
+                std::fs::create_dir(target.parent().unwrap()).unwrap();
+                std::fs::write(&target, after.as_bytes()).unwrap();
+                std::fs::remove_file(root.join("a.md")).unwrap();
+                assert_eq!(ws.operation(id).unwrap().unwrap()["state"], "pending");
+                assert_eq!(ws.path_for_id(&entry.file_id).unwrap(), "a.md");
+            }
             if later_typing {
                 store
                     .persist(&draft.id, &draft.edit_session, 1, "later typing")
