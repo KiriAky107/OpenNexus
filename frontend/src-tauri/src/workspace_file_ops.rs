@@ -12,6 +12,7 @@ pub(crate) struct PreparedMutation<'a> {
     expected: String,
     origin: String,
     fingerprint: String,
+    result_hash: String,
     size: Option<u64>,
 }
 
@@ -31,18 +32,44 @@ impl Workspace {
         original: (&str, &str),
         check: &dyn Fn() -> Result<()>,
     ) -> Result<PreparedMutation<'_>> {
-        let (operation, origin) = original;
+        self.prepare_mutation_with_payload(
+            kind,
+            path,
+            destination,
+            expected,
+            (original.0, original.1, None),
+            check,
+        )
+    }
+
+    pub(crate) fn prepare_mutation_with_payload(
+        &mut self,
+        kind: &str,
+        path: &str,
+        destination: &str,
+        expected: &str,
+        original: (&str, &str, Option<&str>),
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<PreparedMutation<'_>> {
+        let (operation, origin, replacement) = original;
         check()?;
         if !matches!(origin, "local" | "remote")
             || !matches!(kind, "rename" | "delete")
             || Uuid::parse_str(operation).is_err()
+            || (replacement.is_some() && (kind != "rename" || origin != "local"))
         {
             return Err(HostError::new("INVALID_OPERATION"));
         }
-        let fingerprint = hash(
-            &serde_json::to_vec(&(kind, path, destination, expected, origin))
-                .map_err(|_| HostError::new("INVALID_OPERATION"))?,
-        );
+        let result_hash =
+            replacement.map_or_else(|| expected.to_owned(), |text| hash(text.as_bytes()));
+        let fields = (kind, path, destination, expected, origin);
+        let fingerprint_bytes = if result_hash == expected {
+            serde_json::to_vec(&fields)
+        } else {
+            serde_json::to_vec(&(fields, &result_hash))
+        };
+        let fingerprint =
+            hash(&fingerprint_bytes.map_err(|_| HostError::new("INVALID_OPERATION"))?);
         let previous: Option<String> = self
             .db
             .query_row(
@@ -59,7 +86,9 @@ impl Workspace {
         } else {
             if kind == "rename"
                 && self.resolve(destination)?.exists()
-                && (path == destination || !self.paths_alias(path, destination)?)
+                && (result_hash != expected
+                    || path == destination
+                    || !self.paths_alias(path, destination)?)
             {
                 return Err(HostError::new("PATH_CONFLICT"));
             }
@@ -73,7 +102,14 @@ impl Workspace {
             }
             self.entry(path)?
                 .ok_or_else(|| HostError::new("FILE_NOT_FOUND"))?;
-            Some(self.snapshot_file_checked(&source, expected, check)?)
+            let size = if let Some(text) = replacement.filter(|_| result_hash != expected) {
+                let payload = crate::payloads::WritePayload::Inline(text.as_bytes());
+                payload.validate_checked(self, destination, check)?;
+                payload.stage_checked(self, &result_hash, check)?
+            } else {
+                self.snapshot_file_checked(&source, expected, check)?
+            };
+            Some(size)
         };
         check()?;
         Ok(PreparedMutation {
@@ -85,6 +121,7 @@ impl Workspace {
             expected: expected.to_owned(),
             origin: origin.to_owned(),
             fingerprint,
+            result_hash,
             size,
         })
     }
@@ -122,20 +159,21 @@ impl<'a> PreparedMutation<'a> {
             expected,
             origin,
             fingerprint,
+            result_hash,
             size,
         } = self;
         let new = size.is_some();
         if let Some(size) = size {
             if workspace
                 .payload_ref(&operation)?
-                .is_some_and(|old| old != (expected.clone(), size as i64))
+                .is_some_and(|old| old != (result_hash.clone(), size as i64))
             {
                 return Err(HostError::new("OPERATION_PAYLOAD_CONFLICT"));
             }
             let tx = workspace.db.transaction()?;
             tx.execute(
                 "INSERT OR IGNORE INTO payloads VALUES (?1,?2,?3)",
-                params![operation, expected, size as i64],
+                params![operation, result_hash, size as i64],
             )?;
             tx.execute(
                 "INSERT INTO operations VALUES (?1,?2,'pending',NULL)",
@@ -153,6 +191,12 @@ impl<'a> PreparedMutation<'a> {
                     origin
                 ],
             )?;
+            if result_hash != expected {
+                tx.execute(
+                    "INSERT INTO file_op_result_hashes VALUES (?1,?2)",
+                    params![operation, result_hash],
+                )?;
+            }
             commit(tx)?;
         }
         Ok(AcceptedMutation {

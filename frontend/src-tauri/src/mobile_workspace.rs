@@ -89,6 +89,7 @@ pub enum MobileRequest {
         file_id: String,
         expected: String,
         destination: String,
+        replacement: Option<String>,
     },
     ObserveMutation {
         operation_id: String,
@@ -406,13 +407,25 @@ impl MobileWorkspace {
                 file_id,
                 expected,
                 destination,
-            } => value(self.drafts.prepare_mutation(
-                &mut self.workspace,
-                &action,
-                &file_id,
-                &expected,
-                &destination,
-            )?),
+                replacement,
+            } => value(if let Some(replacement) = replacement.as_deref() {
+                self.drafts.prepare_mutation_with_text(
+                    &mut self.workspace,
+                    &action,
+                    &file_id,
+                    &expected,
+                    &destination,
+                    Some(replacement),
+                )?
+            } else {
+                self.drafts.prepare_mutation(
+                    &mut self.workspace,
+                    &action,
+                    &file_id,
+                    &expected,
+                    &destination,
+                )?
+            }),
             ObserveMutation { operation_id } => value(
                 self.drafts
                     .observe_mutation(&self.workspace, &operation_id)?,

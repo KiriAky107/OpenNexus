@@ -27,6 +27,7 @@ import { errorText, languageKey, savedLanguage, text, type Language } from './lo
 import { canvasText } from './canvasLocale'
 import { useMobileTheme } from './theme'
 import { resolveCanvasFile } from '../../src/services/workspaceDocuments'
+import { rebaseImportedImages } from './mobileMarkdown'
 import type { DraftSummary, Entry, MutationIntent, NoteDocument, NotePage, Page, PendingOperation, SaveIntent } from './types'
 
 const language = ref<Language>(savedLanguage()), copy = computed(() => text(language.value))
@@ -273,7 +274,11 @@ async function submitPath() {
     else {
       const doc = active.doc
       if (!doc) throw new Error('FILE_NOT_FOUND')
-      const intent = await mobileRequest<MutationIntent>({ kind: 'prepare_mutation', action: 'rename', file_id: doc.file_id, expected: doc.hash, destination: path })
+      const replacement = active.format === 'markdown' ? rebaseImportedImages(doc.content, doc.path, path) : undefined
+      const intent = await mobileRequest<MutationIntent>({
+        kind: 'prepare_mutation', action: 'rename', file_id: doc.file_id, expected: doc.hash, destination: path,
+        ...(replacement === undefined ? {} : { replacement }),
+      })
       if (dialog.value === active) dialog.value = { kind: 'mutation', intent, doc, busy: false, error: '' }
       return
     }
@@ -499,6 +504,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
         <template v-else-if="dialog.kind === 'mutation'">
           <h2 id="dialog-title">{{ dialog.intent.kind === 'delete' ? copy.deleteTitle : copy.renameTitle }}</h2>
           <p v-if="dialog.intent.kind === 'delete'">{{ copy.deleteHelp }}</p><p>{{ copy.frozen }}</p>
+          <p v-if="dialog.intent.replacement_hash">{{ t('移动时会更新此笔记的导入图片链接。', 'Moving this note updates its imported image links.') }}</p>
           <dl><dt>{{ copy.path }}</dt><dd>{{ dialog.intent.path }}</dd><template v-if="dialog.intent.destination"><dt>{{ copy.rename }}</dt><dd>{{ dialog.intent.destination }}</dd></template><dt>{{ copy.original }}</dt><dd><code>{{ dialog.intent.operation_id }}</code></dd><dt>{{ copy.savedVersion }}</dt><dd><code>{{ dialog.intent.expected }}</code></dd></dl>
           <p role="status">{{ dialog.intent.state === 'committed' ? copy.completed : dialog.intent.state === 'cancelled' ? copy.cancelled : dialog.intent.state === 'rejected' ? copy.rejected : copy.prepared }}</p>
           <details v-if="dialog.doc"><summary>{{ copy.currentVersion }}</summary><pre>{{ dialog.doc.content }}</pre></details>

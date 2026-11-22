@@ -1,6 +1,6 @@
 import { Marked } from 'marked'
 import DOMPurify from 'dompurify'
-import { resolveVaultReference } from '@/services/vaultReferences'
+import { resolveVaultReference, scanVaultReferences } from '@/services/vaultReferences'
 
 const escaped = (value: string) => value.replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[c]!)
 const parser = new Marked({ async: false, gfm: true })
@@ -17,6 +17,29 @@ export function renderMobileMarkdown(content: string): string {
     ALLOWED_ATTR: ['href','data-mobile-image','data-mobile-link','class','role','aria-label','start','align'],
     ALLOW_DATA_ATTR: false,
   })
+}
+
+const importedImagePath = /^\/attachments\/([0-9a-f]{2})\/(\1[0-9a-f]{62})\.(png|jpg|gif|webp)$/
+
+/** Update legacy Android import links in the document being moved. */
+export function rebaseImportedImages(content: string, source: string, destination: string): string | undefined {
+  const sourcePrefix = '../'.repeat(source.split('/').length - 1)
+  const destinationPrefix = '../'.repeat(destination.split('/').length - 1)
+  if (sourcePrefix === destinationPrefix) return undefined
+
+  const chunks: string[] = []
+  let endOfPreviousEdit = 0
+  for (const ref of scanVaultReferences('/' + source, content, new Set())) {
+    const { start, end, target } = ref
+    if (ref.kind !== 'image' || !ref.editable || start === undefined || end === undefined
+      || start < endOfPreviousEdit || !target || !importedImagePath.test(target)
+      || ref.raw !== sourcePrefix + target.slice(1)) continue
+    chunks.push(content.slice(endOfPreviousEdit, start), destinationPrefix + target.slice(1))
+    endOfPreviousEdit = end
+  }
+  if (!chunks.length) return undefined
+  chunks.push(content.slice(endOfPreviousEdit))
+  return chunks.join('')
 }
 
 /** Shared desktop rules reject remote schemes, path escape and private Vault content. */

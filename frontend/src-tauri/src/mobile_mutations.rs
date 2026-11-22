@@ -9,6 +9,8 @@ pub struct MutationIntent {
     pub path: String,
     pub destination: String,
     pub expected: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replacement_hash: Option<String>,
     pub state: String,
     pub error: Option<String>,
 }
@@ -17,6 +19,8 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS mutation_intents (
         operation_id TEXT PRIMARY KEY,kind TEXT NOT NULL,file_id TEXT NOT NULL,path TEXT NOT NULL,
         destination TEXT NOT NULL,expected TEXT NOT NULL,state TEXT NOT NULL,error TEXT);
+        CREATE TABLE IF NOT EXISTS mutation_rename_text (
+        operation_id TEXT PRIMARY KEY,hash TEXT NOT NULL,content TEXT);
         CREATE UNIQUE INDEX IF NOT EXISTS active_file_mutation ON mutation_intents(file_id) WHERE state='prepared';")?;
     Ok(())
 }
@@ -31,9 +35,11 @@ fn row(value: &rusqlite::Row<'_>) -> rusqlite::Result<MutationIntent> {
         expected: value.get(5)?,
         state: value.get(6)?,
         error: value.get(7)?,
+        replacement_hash: value.get(8)?,
     })
 }
-const COLUMNS: &str = "operation_id,kind,file_id,path,destination,expected,state,error";
+const COLUMNS: &str = "operation_id,kind,file_id,path,destination,expected,state,error,
+    (SELECT hash FROM mutation_rename_text WHERE operation_id=mutation_intents.operation_id)";
 
 impl DraftStore {
     pub fn pending_operations(&self, offset: usize, limit: usize) -> Result<serde_json::Value> {
@@ -90,9 +96,33 @@ impl DraftStore {
         expected: &str,
         destination: &str,
     ) -> Result<MutationIntent> {
-        if !matches!(kind, "rename" | "delete") || (kind == "delete" && !destination.is_empty()) {
+        self.prepare_mutation_with_text(ws, kind, file_id, expected, destination, None)
+    }
+
+    pub(crate) fn prepare_mutation_with_text(
+        &mut self,
+        ws: &mut Workspace,
+        kind: &str,
+        file_id: &str,
+        expected: &str,
+        destination: &str,
+        replacement: Option<&str>,
+    ) -> Result<MutationIntent> {
+        if !matches!(kind, "rename" | "delete")
+            || (kind == "delete" && !destination.is_empty())
+            || (replacement.is_some()
+                && (kind != "rename" || crate::canvas_contract::is_canvas(destination)))
+        {
             return Err(HostError::new("INVALID_OPERATION"));
         }
+        let replacement_hash = replacement
+            .map(|text| {
+                super::draft_content_bound(destination, text).map(|_| hash(text.as_bytes()))
+            })
+            .transpose()?;
+        let replacement = replacement
+            .zip(replacement_hash)
+            .filter(|(_, digest)| digest != expected);
         let pending = self
             .db
             .query_row(
@@ -109,6 +139,9 @@ impl DraftStore {
                 if observed.kind != kind
                     || observed.expected != expected
                     || observed.destination != destination
+                    || (observed.replacement_hash.is_some()
+                        && observed.replacement_hash.as_ref()
+                            != replacement.as_ref().map(|(_, digest)| digest))
                 {
                     return Err(HostError::new("PENDING_MUTATION_REQUIRES_REVIEW"));
                 }
@@ -130,11 +163,34 @@ impl DraftStore {
             super::same_document_type(&entry.path, destination)?;
         }
         let id = Uuid::new_v4().to_string();
-        self.db.execute(
+        let tx = self.db.transaction()?;
+        tx.execute(
             "INSERT INTO mutation_intents VALUES (?1,?2,?3,?4,?5,?6,'prepared',NULL)",
             params![id, kind, file_id, entry.path, destination, expected],
         )?;
+        if let Some((text, digest)) = replacement {
+            tx.execute(
+                "INSERT INTO mutation_rename_text VALUES (?1,?2,?3)",
+                params![id, digest, text],
+            )?;
+        }
+        tx.commit()?;
         self.mutation(&id)
+    }
+
+    fn rename_text(&self, intent: &MutationIntent) -> Result<Option<String>> {
+        let Some(digest) = &intent.replacement_hash else {
+            return Ok(None);
+        };
+        let content: String = self.db.query_row(
+            "SELECT content FROM mutation_rename_text WHERE operation_id=?1 AND content IS NOT NULL",
+            [&intent.operation_id],
+            |row| row.get(0),
+        )?;
+        if hash(content.as_bytes()) != *digest {
+            return Err(HostError::new("OPERATION_PAYLOAD_CONFLICT"));
+        }
+        Ok(Some(content))
     }
 
     /// A missing receipt is only reported; this method never executes a mutation.
@@ -154,13 +210,37 @@ impl DraftStore {
                 };
                 if entry.file_id != intent.file_id
                     || &entry.path != path
-                    || entry.hash != intent.expected
+                    || entry.hash
+                        != intent
+                            .replacement_hash
+                            .as_deref()
+                            .unwrap_or(&intent.expected)
+                    || (intent.replacement_hash.is_some()
+                        && receipt["result"]["expected"] != intent.expected)
                     || entry.deleted != (intent.kind == "delete")
                 {
                     return Err(HostError::new("OPERATION_PAYLOAD_CONFLICT"));
                 }
+                let replacement = self.rename_text(&intent)?;
                 let tx = self.db.transaction()?;
                 tx.execute("UPDATE mutation_intents SET state='committed',error=NULL WHERE operation_id=?1",[id])?;
+                if let Some(text) = &replacement {
+                    tx.execute(
+                        "UPDATE drafts SET base_hash=?1,content=?2 WHERE file_id=?3 AND path=?4
+                         AND base_hash=?5 AND generation=saved_generation",
+                        params![
+                            entry.hash,
+                            text,
+                            entry.file_id,
+                            intent.path,
+                            intent.expected
+                        ],
+                    )?;
+                    tx.execute(
+                        "UPDATE mutation_rename_text SET content=NULL WHERE operation_id=?1",
+                        [id],
+                    )?;
+                }
                 if intent.kind == "rename" {
                     tx.execute(
                         "UPDATE drafts SET path=?1 WHERE file_id=?2 AND path=?3",
@@ -196,13 +276,19 @@ impl DraftStore {
         }
         // An existing durable operation must recover through Workspace's original fingerprint,
         // even when its already-moved path no longer matches a fresh first-attempt preview.
-        match ws.mutate_operation(
-            &intent.kind,
-            &intent.path,
-            &intent.destination,
-            &intent.expected,
-            id,
-        ) {
+        let replacement = self.rename_text(&intent)?;
+        let result = ws
+            .prepare_mutation_with_payload(
+                &intent.kind,
+                &intent.path,
+                &intent.destination,
+                &intent.expected,
+                (id, "local", replacement.as_deref()),
+                &|| Ok(()),
+            )
+            .and_then(|prepared| prepared.accept_with(|| Ok(())))
+            .and_then(|accepted| accepted.complete());
+        match result {
             Ok(_) => self.observe_mutation(ws, id),
             Err(error) => {
                 let observed = self.observe_mutation(ws, id)?;
@@ -230,10 +316,16 @@ impl DraftStore {
         if ws.operation(id)?.is_some() {
             return Err(HostError::new("OPERATION_RECOVERY_REQUIRED"));
         }
-        self.db.execute(
+        let tx = self.db.transaction()?;
+        tx.execute(
             "UPDATE mutation_intents SET state='cancelled' WHERE operation_id=?1",
             [id],
         )?;
+        tx.execute(
+            "UPDATE mutation_rename_text SET content=NULL WHERE operation_id=?1",
+            [id],
+        )?;
+        tx.commit()?;
         self.mutation(id)
     }
 }
@@ -360,6 +452,111 @@ mod tests {
             ws.operation(&delete.operation_id).unwrap().unwrap()["result"]["deleted"],
             true
         );
+    }
+
+    #[test]
+    fn rebased_rename_recovers_the_original_operation_and_preserves_later_draft_text() {
+        for later_typing in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("vault");
+            std::fs::create_dir(&root).unwrap();
+            let mut ws = Workspace::open(&root).unwrap();
+            let mut store = DraftStore::open(temp.path()).unwrap();
+            let asset = format!("attachments/ab/{}.png", "ab".repeat(32));
+            let image = b"\x89PNG\r\n\x1a\n";
+            ws.write(&asset, "", image, "local").unwrap();
+            let before = format!("# 原文\r\n![]({asset})\r\n");
+            let after = format!("# 原文\r\n![](../{asset})\r\n");
+            let entry = ws.write("a.md", "", before.as_bytes(), "local").unwrap();
+            let draft = store.open_note(&mut ws, &entry.file_id).unwrap();
+            let rename = store
+                .prepare_mutation_with_text(
+                    &mut ws,
+                    "rename",
+                    &entry.file_id,
+                    &entry.hash,
+                    "folder/b.md",
+                    Some(&after),
+                )
+                .unwrap();
+            let id = &rename.operation_id;
+            assert!(ws.operation(id).unwrap().is_none());
+            assert_eq!(std::fs::read(root.join("a.md")).unwrap(), before.as_bytes());
+
+            // Persist acceptance without completing the file move, then reopen.
+            ws.prepare_mutation_with_payload(
+                "rename",
+                "a.md",
+                "folder/b.md",
+                &entry.hash,
+                (id, "local", Some(&after)),
+                &|| Ok(()),
+            )
+            .unwrap()
+            .accept_with(|| Ok(()))
+            .unwrap();
+            if later_typing {
+                store
+                    .persist(&draft.id, &draft.edit_session, 1, "later typing")
+                    .unwrap();
+            }
+            drop(store);
+            drop(ws);
+
+            let mut ws = Workspace::open(&root).unwrap();
+            let mut store = DraftStore::open(temp.path()).unwrap();
+            let recovered = store.observe_mutation(&ws, id).unwrap();
+            assert_eq!(recovered.state, "committed");
+            assert_eq!(store.apply_mutation(&mut ws, id).unwrap(), recovered);
+            assert!(!root.join("a.md").exists());
+            assert_eq!(
+                std::fs::read(root.join("folder/b.md")).unwrap(),
+                after.as_bytes()
+            );
+            assert_eq!(std::fs::read(root.join(asset)).unwrap(), image);
+            let moved = ws.read("folder/b.md").unwrap().entry;
+            assert_eq!(moved.file_id, entry.file_id);
+            assert_eq!(moved.revision, entry.revision + 1);
+            assert_eq!(moved.hash, hash(after.as_bytes()));
+            let mut query = ws
+                .db
+                .prepare(
+                    "SELECT file_id,revision,path,hash,operation FROM outbox WHERE operation_id=?1",
+                )
+                .unwrap();
+            let rows: Vec<_> = query
+                .query_map([id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap();
+            assert_eq!(
+                rows,
+                vec![(
+                    entry.file_id,
+                    moved.revision,
+                    moved.path,
+                    moved.hash.clone(),
+                    "put".to_owned()
+                )]
+            );
+            let recovered_draft = store.get(&draft.id).unwrap();
+            assert_eq!(recovered_draft.path, "folder/b.md");
+            if later_typing {
+                assert_eq!(recovered_draft.content, "later typing");
+                assert_eq!(recovered_draft.base_hash, entry.hash);
+            } else {
+                assert_eq!(recovered_draft.content, after);
+                assert_eq!(recovered_draft.base_hash, moved.hash);
+            }
+        }
     }
 
     #[test]

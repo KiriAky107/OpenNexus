@@ -182,6 +182,7 @@ impl Workspace {
             CREATE TABLE IF NOT EXISTS file_ops (id TEXT PRIMARY KEY,kind TEXT NOT NULL,path TEXT NOT NULL,destination TEXT NOT NULL,hash TEXT NOT NULL,content BLOB NOT NULL,state TEXT NOT NULL DEFAULT 'pending');
             CREATE TABLE IF NOT EXISTS directory_ops(id TEXT PRIMARY KEY,path TEXT NOT NULL,destination TEXT NOT NULL,kind TEXT NOT NULL,manifest TEXT NOT NULL,operations TEXT NOT NULL,state TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS outbox (operation_id TEXT PRIMARY KEY,file_id TEXT NOT NULL,revision INTEGER NOT NULL,path TEXT NOT NULL,hash TEXT NOT NULL,operation TEXT NOT NULL,content BLOB NOT NULL,state TEXT NOT NULL DEFAULT 'pending');
+            CREATE TABLE IF NOT EXISTS file_op_result_hashes (operation_id TEXT PRIMARY KEY,hash TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS operations (operation_id TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,state TEXT NOT NULL,result TEXT);
             CREATE TABLE IF NOT EXISTS sync_bindings (id TEXT PRIMARY KEY,endpoint TEXT NOT NULL,remote_vault TEXT NOT NULL,account TEXT NOT NULL,state TEXT NOT NULL,cursor INTEGER NOT NULL DEFAULT 0);
             CREATE UNIQUE INDEX IF NOT EXISTS sync_active ON sync_bindings(state) WHERE state='active';
@@ -1192,15 +1193,18 @@ impl Workspace {
     }
 
     fn apply_file_op(&mut self, id: &str) -> Result<()> {
-        let (kind, path, destination, expected, content, origin): (
+        let (kind, path, destination, expected, content, origin, result_hash): (
             String,
             String,
             String,
             String,
             Vec<u8>,
             String,
+            String,
         ) = self.db.query_row(
-            "SELECT kind,path,destination,hash,content,origin FROM file_ops WHERE id=?1",
+            "SELECT kind,path,destination,hash,content,origin,
+                    COALESCE((SELECT hash FROM file_op_result_hashes WHERE operation_id=file_ops.id),hash)
+             FROM file_ops WHERE id=?1",
             [id],
             |r| {
                 Ok((
@@ -1210,16 +1214,17 @@ impl Workspace {
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
                 ))
             },
         )?;
-        if self.payload_ref(id)?.is_none() {
+        if self.payload_ref(id)?.is_none() && result_hash == expected {
             self.store_payload(id, &content)?;
         }
         let (digest, size) = self
             .payload_ref(id)?
             .ok_or_else(|| HostError::new("SYNC_SPOOL_CORRUPT"))?;
-        if digest != expected || !(0..=100 * 1024 * 1024).contains(&size) {
+        if digest != result_hash || !(0..=100 * 1024 * 1024).contains(&size) {
             return Err(HostError::new("SYNC_SPOOL_CORRUPT"));
         }
         let mut payload =
@@ -1240,7 +1245,7 @@ impl Workspace {
             trash.join(id)
         };
         let target_conflict = target.exists()
-            && (linked(&target)? || crate::payloads::hash_file(&target)? != expected);
+            && (linked(&target)? || crate::payloads::hash_file(&target)? != result_hash);
         if source_conflict || target_conflict {
             let tx = self.db.transaction()?;
             tx.execute("UPDATE file_ops SET state='conflict' WHERE id=?1", [id])?;
@@ -1287,8 +1292,8 @@ impl Workspace {
                 params![destination, previous.file_id],
             )?;
             tx.execute(
-                "UPDATE files SET path=?1,revision=revision+1 WHERE id=?2",
-                params![destination, previous.file_id],
+                "UPDATE files SET path=?1,revision=revision+1,hash=?3 WHERE id=?2",
+                params![destination, previous.file_id, result_hash],
             )?;
             if origin == "local" {
                 tx.execute("INSERT INTO outbox SELECT ?1,id,revision,path,hash,'put',?2,'pending' FROM files WHERE id=?3", params![id,b"".as_slice(),previous.file_id])?;
@@ -1341,11 +1346,16 @@ impl Workspace {
             }
         }
         tx.execute("INSERT INTO sync_observed SELECT id,path,hash,deleted FROM files WHERE id=?1 ON CONFLICT(file_id) DO UPDATE SET path=excluded.path,hash=excluded.hash,deleted=excluded.deleted",[&previous.file_id])?;
+        tx.execute(
+            "DELETE FROM file_op_result_hashes WHERE operation_id=?1",
+            [id],
+        )?;
         tx.execute("DELETE FROM file_ops WHERE id=?1", [id])?;
         let mut result = previous;
         result.revision += 1;
         if kind == "rename" {
             result.path = destination;
+            result.hash = result_hash;
         } else {
             result.deleted = true;
         }
