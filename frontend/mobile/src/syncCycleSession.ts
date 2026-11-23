@@ -226,14 +226,18 @@ export function createCycleSession(native: NativeCycle, newId: () => string = ()
     if (reply.kind !== 'result' || reply.response.kind !== 'decision') return invalid()
     const value = decision(reply.response.decision, sequence)
     if (value && state.original && (!value.fingerprint || !sameResolution(state.original, { target: expected, ...value, fingerprint: value.fingerprint }))) return invalid()
-    if (value && state.decision && ['operation_id', 'rename_id', 'copy_id', 'retire_id', 'restore_id'].some(key => value[key as keyof SyncDecision] !== state.decision?.[key as keyof SyncDecision])) return invalid()
+    const previous = state.decision
+    if (previous?.sequence === sequence && (!value || previous.state === 'completed' && value.state !== 'completed')) return invalid()
+    if (value && previous && ['operation_id', 'rename_id', 'copy_id', 'retire_id', 'restore_id'].some(key => value[key as keyof SyncDecision] !== previous[key as keyof SyncDecision])) return invalid()
     state.decision = value; state.originalChecked = true; state.originalMissing = !value
     if (value?.fingerprint) state.original = { target: expected, sequence, choice: value.choice, destination: value.destination, expected_hash: value.expected_hash, fingerprint: value.fingerprint }
     return value
   }
   function readDecision(sequence = state.original?.sequence ?? state.decision?.sequence ?? state.review?.sequence ?? 0) {
-    if (!owner || !integer(sequence, 1) || state.original && sequence !== state.original.sequence) return Promise.resolve(false)
+    if (!owner || disposed || state.busy || state.cycling || !integer(sequence, 1)
+      || state.original && sequence !== state.original.sequence) return Promise.resolve(false)
     const expected = copy(owner)
+    state.originalChecked = false; state.originalMissing = false
     return read({ action: 'run', request: { action: 'decision', target: expected, sequence } }, reply => {
       receiveDecision(reply, sequence, expected); return true
     })

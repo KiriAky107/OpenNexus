@@ -167,6 +167,10 @@ describe('native foreground cycle view session', () => {
     expect(await session.resume(frozen)).toBe(false)
     await session.readDecision(); expect(session.state.originalMissing).toBe(true)
     expect(saved).toEqual({ action: 'resolve', ...frozen })
+    native.mockRejectedValueOnce(new Error('SYNC_NETWORK_ERROR'))
+    expect(await session.readDecision()).toBe(false); expect(session.state.originalMissing).toBe(false)
+    expect(await session.resume(frozen)).toBe(false); expect(writes).toBe(1)
+    expect(await session.readDecision()).toBe(true)
     await session.resume(frozen); expect(writes).toBe(2)
   })
 
@@ -230,6 +234,29 @@ describe('native foreground cycle view session', () => {
     native.mockResolvedValueOnce(decisionReply(old)); await session.readDecision()
     native.mockResolvedValueOnce(decisionReply({ ...old, copy_id: ids[10]! })); expect(await session.readDecision()).toBe(false)
     expect(session.state.decision).toEqual(old); expect(session.state.error).toBe('SYNC_RESPONSE_INVALID')
+    expect(session.state.originalChecked).toBe(false)
+    expect(await session.resume(frozen)).toBe(false)
+  })
+
+  it('keeps known decision IDs and completed state when a reread is missing or regresses', async () => {
+    const frozen: Resolution = { target: owner, sequence: 3, choice: 'remote', destination: '', expected_hash: 'a'.repeat(64), fingerprint: 'b'.repeat(64) }
+    const completed = { ...originalDecision(frozen), state: 'completed' } as const
+    for (const [known, contradictory] of [
+      [originalDecision(frozen), null],
+      [completed, originalDecision(frozen)],
+    ] as const) {
+      const native = driver()
+      const { session } = await ready(native)
+      native.mockResolvedValueOnce(decisionReply(known))
+      expect(await session.readDecision(3)).toBe(true)
+      native.mockResolvedValueOnce(decisionReply(contradictory))
+      expect(await session.readDecision()).toBe(false)
+      expect(session.state.decision).toEqual(known)
+      expect(session.state.originalChecked).toBe(false)
+      expect(session.state.originalMissing).toBe(false)
+      expect(await session.resume(frozen)).toBe(false)
+      expect(native.mock.calls).toHaveLength(3)
+    }
   })
 
   it('rejects wrong target status, oversized pages and fabricated progress before replacing valid data', async () => {
