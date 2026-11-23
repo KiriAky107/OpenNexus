@@ -17,6 +17,7 @@ export function syncError(cause: unknown) {
   switch (code) {
     case 'SYNC_BUSY': message = t('同步任务正在处理，请稍后重试。', 'A sync task is in progress. Try again shortly.'); break
     case 'CREDENTIALS_LOCKED': case 'CREDENTIALS_UNAVAILABLE': message = t('请先解锁本机凭据保险库。', 'Unlock the device credential vault first.'); break
+    case 'SYNC_SESSION_EXPIRED': message = t('本机同步会话已过期。请在「同步账户」中选择「刷新会话」。', 'This device’s sync session has expired. Open Sync account and select Refresh session.'); break
     case 'SYNC_LOGIN_REQUIRED': case 'SESSION_EXPIRED': case 'AUTH_FAILED': message = t('登录或设备授权已失效，请重新登录。', 'Sign-in or device authorization expired. Sign in again.'); break
     case 'QUOTA_EXCEEDED': message = t('远端存储配额不足，请调整配额或清理远端历史后重试。', 'Remote storage quota is insufficient. Adjust it or clean up remote history, then retry.'); break
     case 'SYNC_NETWORK_ERROR': message = t('连接服务失败，请检查网络与服务地址。', 'Cannot reach the service. Check the network and service address.'); break
