@@ -123,11 +123,12 @@ const blank = () => ({ busy: false, cycling: false, stopping: false, error: '', 
 
 export function createCycleSession(native: NativeCycle, newId: () => string = () => crypto.randomUUID()) {
   const state = reactive(blank())
-  let owner: SyncTarget | null = null, epoch = 0, disposed = false, activityRead = 0, stoppedInvocation = ''
+  let owner: SyncTarget | null = null, epoch = 0, disposed = false, activityRead = 0
+  let stopResult: Extract<CycleReply, { kind: 'stopped' }>['state'] | null = null
   function context(next: SyncTarget) {
     const value = target(next)
     if (owner && sameTarget(owner, value)) return
-    owner = value; epoch++; activityRead++; stoppedInvocation = ''; Object.assign(state, blank())
+    owner = value; epoch++; activityRead++; stopResult = null; Object.assign(state, blank())
   }
   const current = (version: number) => !disposed && version === epoch
   function failure(error: unknown) { state.error = machine(error instanceof Error ? error.message : error) }
@@ -165,7 +166,7 @@ export function createCycleSession(native: NativeCycle, newId: () => string = ()
     const value: CycleObservation = snapshot.observation
     if (!sameTarget(target(value.target), owner) || value.invocation_id !== state.invocationId) return false
     if (!integer(value.generation, 1)) return invalid()
-    if (stoppedInvocation === value.invocation_id) return false
+    if (stopResult && (stopResult !== 'finished' || value.activity.running)) return false
     if (value.generation < state.nativeGeneration || value.generation === state.nativeGeneration && state.activity && !state.activity.running && value.activity.running) return false
     state.activity = activity(value.activity); state.nativeGeneration = value.generation; state.cycling = value.activity.running
     if (value.error) state.error = machine(value.error)
@@ -192,11 +193,11 @@ export function createCycleSession(native: NativeCycle, newId: () => string = ()
       || state.original && !state.originalChecked) return false
     const expected = copy(owner), id = newId(), version = epoch
     if (!uuid(id)) { state.error = 'SYNC_ACTIVITY_ID_INVALID'; return false }
-    state.invocationId = id; stoppedInvocation = ''; state.nativeGeneration = 0; state.activity = null; state.cycleChecked = false
+    state.invocationId = id; stopResult = null; state.nativeGeneration = 0; state.activity = null; state.cycleChecked = false
     state.busy = true; state.cycling = true; state.error = ''; state.review = null; activityRead++
     try {
       const reply = await native({ action: 'run', request: { action: 'now', target: expected }, invocation_id: id })
-      if (!current(version) || id !== state.invocationId || stoppedInvocation === id) return false
+      if (!current(version) || id !== state.invocationId || stopResult) return false
       if (reply.kind === 'activity') { observe(reply.snapshot); state.cycleUnknown = true; return true }
       if (reply.kind !== 'result' || reply.response.kind !== 'status') return invalid()
       state.status = status(reply.response.status, expected, 0); state.cycleUnknown = false; state.cycleChecked = true
@@ -204,9 +205,9 @@ export function createCycleSession(native: NativeCycle, newId: () => string = ()
       if (observed) state.activity = { ...observed, running: false, phase: 'complete' }
       return true
     } catch (error) {
-      if (current(version) && id === state.invocationId) { failure(error); state.cycleUnknown = true; state.cycleChecked = false }
+      if (current(version) && id === state.invocationId && !stopResult) { failure(error); state.cycleUnknown = true; state.cycleChecked = false }
       return false
-    } finally { if (current(version) && id === state.invocationId) { state.busy = false; state.cycling = stoppedInvocation !== id && (state.activity?.running ?? false) } }
+    } finally { if (current(version) && id === state.invocationId) { state.busy = false; state.cycling = !stopResult && (state.activity?.running ?? false) } }
   }
   async function stop() {
     if (!owner || !state.invocationId || disposed || state.stopping) return false
@@ -216,9 +217,9 @@ export function createCycleSession(native: NativeCycle, newId: () => string = ()
       const reply = await native({ action: 'stop', target: expected, invocation_id: id })
       if (!current(version) || id !== state.invocationId) return false
       if (reply.kind !== 'stopped' || !['cancelled', 'finished', 'inactive'].includes(reply.state)) return invalid()
-      if (reply.state !== 'finished') stoppedInvocation = id
+      stopResult = reply.state; activityRead++
       if (reply.state === 'cancelled' && state.activity) state.activity = { ...state.activity, running: false, phase: 'cancelled' }
-      else if (reply.state === 'inactive') state.activity = null
+      else if (reply.state === 'inactive' || state.activity?.running) state.activity = null
       state.cycling = false; state.cycleUnknown = true; state.cycleChecked = false; return true
     } catch (error) { if (current(version) && id === state.invocationId) failure(error); return false }
     finally { if (current(version) && id === state.invocationId) state.stopping = false }
@@ -288,7 +289,7 @@ export function createCycleSession(native: NativeCycle, newId: () => string = ()
     state.review = null; state.original = null; state.decision = null; state.originalChecked = false; state.originalMissing = false
     return true
   }
-  function clear() { epoch++; activityRead++; stoppedInvocation = ''; Object.assign(state, blank()) }
+  function clear() { epoch++; activityRead++; stopResult = null; Object.assign(state, blank()) }
   function dispose() { clear(); disposed = true; owner = null }
   return { state, context, readStatus, readOriginals, now, stop, readActivity, event, readReview, readDecision, freeze, confirm, resume, keepOriginal, clear, dispose }
 }

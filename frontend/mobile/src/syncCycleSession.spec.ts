@@ -90,6 +90,82 @@ describe('native foreground cycle view session', () => {
     expect(native.mock.calls.filter(([command]) => command.action === 'stop')).toEqual([[{ action: 'stop', target: owner, invocation_id: ids[9] }]])
   })
 
+  it('requires fresh queue status after a finished Stop and still reads the original terminal activity', async () => {
+    let finish!: (reply: CycleReply) => void
+    let finishRead!: (reply: CycleReply) => void
+    const native = driver(async command => {
+      if (command.action === 'stop') return { kind: 'stopped', state: 'finished' }
+      if (command.action === 'activity') return new Promise(resolve => { finishRead = resolve })
+      if (command.request.action === 'now') return new Promise(resolve => { finish = resolve })
+      return statusReply()
+    })
+    const { session } = await ready(native), pending = session.now()
+    expect(session.event(snapshot())).toBe(true)
+    const oldRead = session.readActivity()
+    expect(await session.stop()).toBe(true)
+    expect(session.state.activity).toBeNull()
+    expect(session.event(snapshot(true, 2))).toBe(false)
+    finishRead({ kind: 'activity', snapshot: { state: 'inactive' } })
+    expect(await oldRead).toBe(false)
+
+    finish(statusReply({ ...originalStatus(), queued_jobs: 0 }))
+    expect(await pending).toBe(false)
+    expect(session.state.status?.queued_jobs).toBe(2)
+    expect(session.state.cycleUnknown).toBe(true)
+    expect(session.state.cycling).toBe(false)
+    expect(await session.now()).toBe(false)
+
+    const currentRead = session.readActivity()
+    finishRead({ kind: 'activity', snapshot: snapshot(false) })
+    expect(await currentRead).toBe(true)
+    expect(session.state.activity?.phase).toBe('complete')
+    expect(session.state.cycleChecked).toBe(false)
+    expect(await session.readStatus()).toBe(true)
+    expect(session.state.cycleChecked).toBe(true)
+    expect(native.mock.calls.map(([command]) => command.action === 'run' ? command.request.action : command.action))
+      .toEqual(['status', 'now', 'activity', 'stop', 'activity', 'status'])
+  })
+
+  it('keeps the known Stop outcome when the original Now rejects late', async () => {
+    for (const stopped of ['cancelled', 'inactive'] as const) {
+      let fail!: (error: Error) => void
+      const native = driver(async command => {
+        if (command.action === 'stop') return { kind: 'stopped', state: stopped }
+        if (command.action === 'run' && command.request.action === 'now') return new Promise((_, reject) => { fail = reject })
+        return statusReply()
+      })
+      const { session } = await ready(native), pending = session.now()
+      session.event(snapshot())
+      expect(await session.stop()).toBe(true)
+      fail(new Error('SYNC_NETWORK_ERROR'))
+      expect(await pending).toBe(false)
+      expect(session.state.error).toBe('')
+      expect(session.state.cycleUnknown).toBe(true)
+      expect(session.state.cycleChecked).toBe(false)
+      expect(session.state.activity?.phase).toBe(stopped === 'cancelled' ? 'cancelled' : undefined)
+      expect(native.mock.calls).toHaveLength(3)
+    }
+  })
+
+  it('keeps observing the original cycle when the Stop reply is unknown', async () => {
+    let finish!: (reply: CycleReply) => void
+    const native = driver(async command => {
+      if (command.action === 'stop') throw new Error('SYNC_NETWORK_ERROR')
+      if (command.action === 'run' && command.request.action === 'now') return new Promise(resolve => { finish = resolve })
+      return statusReply()
+    })
+    const { session } = await ready(native), pending = session.now()
+    expect(await session.stop()).toBe(false)
+    expect(session.event(snapshot())).toBe(true)
+    expect(session.state.activity?.phase).toBe('pull')
+    expect(session.state.cycleChecked).toBe(false)
+    finish(statusReply())
+    expect(await pending).toBe(true)
+    expect(session.state.activity?.phase).toBe('complete')
+    expect(session.state.cycleChecked).toBe(true)
+    expect(native.mock.calls).toHaveLength(3)
+  })
+
   it('does not regress generations or reopen terminal activity and ignores ownerless events', async () => {
     let finish!: (reply: CycleReply) => void
     const native = driver(async command => command.action === 'run' && command.request.action === 'now'
