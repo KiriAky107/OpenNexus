@@ -34,3 +34,16 @@ it('guides local session expiry to refresh and server expiry to sign-in', () => 
     appLocale.value = previousLocale
   }
 })
+it('guides device ownership errors to read-only queue checks in both languages', () => {
+  const previousLocale = appLocale.value
+  try {
+    appLocale.value = 'zh-CN'
+    expect(syncError('SYNC_OPERATION_DEVICE_CHANGED')).toBe('这项待续传操作属于原设备身份，当前登录无法继续。请先只读查询队列与原记录。 (SYNC_OPERATION_DEVICE_CHANGED)')
+    expect(syncError('SYNC_OPERATION_DEVICE_UNKNOWN')).toBe('无法确认这项待续传操作的原设备身份。请先只读查询队列与原记录。 (SYNC_OPERATION_DEVICE_UNKNOWN)')
+    appLocale.value = 'en'
+    expect(syncError('SYNC_OPERATION_DEVICE_CHANGED')).toBe('This transfer belongs to the original device identity. The current sign-in cannot resume it. Read the queue and original records. (SYNC_OPERATION_DEVICE_CHANGED)')
+    expect(syncError('SYNC_OPERATION_DEVICE_UNKNOWN')).toBe('The original device identity for this transfer could not be confirmed. Read the queue and original records. (SYNC_OPERATION_DEVICE_UNKNOWN)')
+  } finally {
+    appLocale.value = previousLocale
+  }
+})

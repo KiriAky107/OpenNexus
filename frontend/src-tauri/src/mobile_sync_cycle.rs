@@ -185,6 +185,10 @@ pub enum Response {
 /// credentials never become command errors or activity error metadata.
 pub fn public_error(error: SyncError) -> String {
     match error.code.as_str() {
+        // Only workspace guards can identify the original issuing device.
+        "SYNC_OPERATION_DEVICE_CHANGED" | "SYNC_OPERATION_DEVICE_UNKNOWN" if error.status == 0 => {
+            error.code
+        }
         "SYNC_TARGET_INVALID"
         | "SYNC_PAGE_INVALID"
         | "SYNC_NOT_BOUND"
@@ -501,6 +505,21 @@ pub async fn execute<S: SecretStore>(
 mod tests {
     use super::*;
     use crate::workspace::hash;
+
+    #[test]
+    fn native_cycle_exposes_only_local_operation_device_errors() {
+        for code in ["SYNC_OPERATION_DEVICE_CHANGED", "SYNC_OPERATION_DEVICE_UNKNOWN"] {
+            assert_eq!(public_error(SyncError::new(code)), code);
+            assert_eq!(
+                public_error(SyncError {
+                    code: code.into(),
+                    status: 409,
+                    retry_after: None,
+                }),
+                "SYNC_CONNECTION_FAILED"
+            );
+        }
+    }
 
     fn target(ws: &Workspace, binding: &Binding) -> Target {
         Target {
