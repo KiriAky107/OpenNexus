@@ -301,6 +301,10 @@ impl Workspace {
         }).optional()?;
         if let Some(job) = own.filter(|job| !matches!(job.state.as_str(), "archived" | "conflict"))
         {
+            // An incoming revision cannot freeze the original outgoing base.
+            if job.base_revision.is_none() {
+                return Err(HostError::new("SYNC_RESPONSE_INVALID"));
+            }
             self.sync_ack_checked(
                 &job,
                 &serde_json::to_value(&revision)

@@ -338,6 +338,87 @@ fn sync_inbox_accepted_conflict_keeps_both_payloads_and_original_local_queue_bef
 }
 
 #[test]
+fn sync_inbox_rejects_an_unfrozen_local_operation_before_ack() {
+    let (_root, mut ws, binding) = setup();
+    let operation = Uuid::new_v4().to_string();
+    let bytes = b"local exact";
+    let entry = ws
+        .write_operation("original.md", "", bytes, "local", &operation)
+        .unwrap();
+    ws.sync_capture(&binding.id).unwrap();
+    let mut received = revision(&entry.file_id, "original.md", bytes, 1);
+    received.operation_id = operation.clone();
+    stage(&mut ws, &binding, &received, bytes);
+    let original_ids = ids(&ws, &binding, 1);
+
+    assert_eq!(
+        ws.sync_apply_pending(&binding.id).unwrap_err().code,
+        "SYNC_RESPONSE_INVALID"
+    );
+    let queued = ws.sync_next(&binding.id).unwrap().unwrap();
+    assert_eq!(queued.operation_id, operation);
+    assert_eq!(queued.state, "pending");
+    assert_eq!(queued.base_revision, None);
+    assert_eq!(ws.pending_count().unwrap(), 1);
+    assert_eq!(rows(&ws, "sync_heads"), 0);
+    assert_eq!(ws.sync_binding().unwrap().unwrap().cursor, 0);
+    assert_eq!(ws.sync_boundary(&binding.id).unwrap(), Some(1));
+    assert_eq!(ids(&ws, &binding, 1), original_ids);
+    let (outbox, inbox): (String, String) = ws
+        .db
+        .query_row(
+            "SELECT (SELECT state FROM outbox WHERE operation_id=?1), \
+             (SELECT state FROM sync_inbox WHERE binding=?2 AND sequence=1)",
+            params![operation, binding.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(outbox, "queued");
+    assert_eq!(inbox, "pending");
+}
+
+#[test]
+fn sync_inbox_finishes_a_frozen_ack_after_stop_without_replacing_ids() {
+    let (_root, mut ws, binding) = setup();
+    let operation = Uuid::new_v4().to_string();
+    let bytes = b"local exact";
+    let entry = ws
+        .write_operation("original.md", "", bytes, "local", &operation)
+        .unwrap();
+    ws.sync_capture(&binding.id).unwrap();
+    let job = ws.sync_next(&binding.id).unwrap().unwrap();
+    let payload = ws.sync_commit_payload(&job).unwrap();
+    let mut received = revision(&entry.file_id, "original.md", bytes, 1);
+    received.operation_id = operation.clone();
+    stage(&mut ws, &binding, &received, bytes);
+    let original_ids = ids(&ws, &binding, 1);
+
+    assert_eq!(
+        ws.sync_apply_pending_checked(
+            &binding.id,
+            &StopAfter {
+                commits: Cell::new(0),
+                after: 2,
+            },
+        )
+        .unwrap_err()
+        .code,
+        "SYNC_FOREGROUND_CHANGED"
+    );
+    assert!(ws.sync_next(&binding.id).unwrap().is_none());
+    assert_eq!(ws.pending_count().unwrap(), 0);
+    assert_eq!(ws.sync_binding().unwrap().unwrap().cursor, 0);
+
+    assert!(ws.sync_apply_pending(&binding.id).unwrap());
+    assert!(!ws.sync_apply_pending(&binding.id).unwrap());
+    assert_eq!(ids(&ws, &binding, 1), original_ids);
+    assert_eq!(ws.sync_binding().unwrap().unwrap().cursor, 1);
+    assert_eq!(ws.sync_boundary(&binding.id).unwrap(), None);
+    assert_eq!(ws.sync_commit_payload(&job).unwrap(), payload);
+    assert_eq!(rows(&ws, "sync_heads"), 1);
+}
+
+#[test]
 fn sync_ack_freeze_during_stop_retains_original_body_and_requires_new_foreground_before_ack() {
     let (_root, mut ws, binding) = setup();
     let operation = Uuid::new_v4().to_string();
