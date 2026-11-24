@@ -694,7 +694,10 @@ impl SyncClient {
                         .ok_or_else(|| SyncError::new("SYNC_RESPONSE_INVALID"))?
                 }
                 Err(error)
-                    if matches!(error.code.as_str(), "UPLOAD_EXPIRED" | "UPLOAD_DAMAGED") =>
+                    if matches!(
+                        (error.status, error.code.as_str()),
+                        (404, "UPLOAD_EXPIRED") | (409, "UPLOAD_DAMAGED")
+                    ) =>
                 {
                     upload_id = None
                 }

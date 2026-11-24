@@ -57,13 +57,13 @@ mod tests {
     };
     use zeroize::Zeroizing;
 
-    fn origin(responses: Vec<Value>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    fn origin(responses: Vec<(u16, Value)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         listener.set_nonblocking(true).unwrap();
         let thread = std::thread::spawn(move || {
             let mut requests = Vec::new();
-            for body in responses {
+            for (status, body) in responses {
                 let deadline = Instant::now() + Duration::from_secs(8);
                 let mut stream = loop {
                     match listener.accept() {
@@ -90,7 +90,7 @@ mod tests {
                 }
                 requests.push(String::from_utf8(request).unwrap());
                 let data = serde_json::to_vec(&body).unwrap();
-                write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",data.len()).unwrap();
+                write!(stream,"HTTP/1.1 {status} Test response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",data.len()).unwrap();
                 stream.write_all(&data).unwrap();
             }
             requests
@@ -105,13 +105,13 @@ mod tests {
 
     #[tokio::test]
     async fn incomplete_original_window_never_pushes_or_replaces_the_pending_local_operation() {
-        let mut responses = vec![handshake()];
+        let mut responses = vec![(200, handshake())];
         for sequence in 1..=10 {
-            responses.push(json!({"boundary":11,"items":[{
+            responses.push((200, json!({"boundary":11,"items":[{
                 "vault_id":"remote","sequence":sequence,"file_id":format!("remote-file-{sequence:06}"),
                 "base_revision":0,"path":format!("remote-{sequence}.md"),"operation":"delete",
                 "hash":null,"size":0,"operation_id":uuid::Uuid::new_v4().to_string()
-            }]}));
+            }]})));
         }
         let (endpoint, server) = origin(responses);
         let root = tempfile::tempdir().unwrap();
@@ -162,7 +162,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_new_upload_id_does_not_change_the_original_job() {
-        let (endpoint, server) = origin(vec![json!({"complete":false,"upload_id":""})]);
+        let (endpoint, server) = origin(vec![(200, json!({"complete":false,"upload_id":""}))]);
         let root = tempfile::tempdir().unwrap();
         let mut ws = Workspace::open(root.path()).unwrap();
         ws.write("original.md", "", b"retained", "local").unwrap();
@@ -193,10 +193,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upload_status_must_match_the_error_code_before_replacement() {
+        let (endpoint, server) = origin(vec![(503, json!({"error":{"code":"UPLOAD_EXPIRED"}}))]);
+        let root = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::open(root.path()).unwrap();
+        ws.write("original.md", "", b"retained", "local").unwrap();
+        let binding = ws.sync_bind_empty(&endpoint, "remote", "account").unwrap();
+        let original = ws.sync_next(&binding.id).unwrap().unwrap();
+        ws.sync_upload(&original, Some("original-upload")).unwrap();
+        let workspace = Arc::new(Mutex::new(ws));
+        let client =
+            SyncClient::new(&endpoint, Zeroizing::new("owned-test-only".into()), true).unwrap();
+
+        let error = client.push_one(&workspace, &binding).await.unwrap_err();
+        assert_eq!(error.status, 503);
+        assert_eq!(error.code, "UPLOAD_EXPIRED");
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /sync/v1/vaults/remote/uploads/original-upload "));
+        workspace
+            .access(|ws| {
+                let pending = ws.sync_next(&binding.id)?.unwrap();
+                assert_eq!(pending.operation_id, original.operation_id);
+                assert_eq!(pending.upload_id.as_deref(), Some("original-upload"));
+                assert_eq!(pending.base_revision, original.base_revision);
+                assert_eq!(ws.sync_binding()?.unwrap().cursor, 0);
+                assert_eq!(ws.pending_count()?, 1);
+                assert_eq!(ws.read("original.md")?.content, "retained");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn incompatible_service_refuses_before_discovery_or_any_local_attempt() {
         let mut incompatible = handshake();
         incompatible["encryption"] = json!("e2ee");
-        let (endpoint, server) = origin(vec![incompatible]);
+        let (endpoint, server) = origin(vec![(200, incompatible)]);
         let root = tempfile::tempdir().unwrap();
         let mut ws = Workspace::open(root.path()).unwrap();
         let binding = ws.sync_bind_empty(&endpoint, "remote", "account").unwrap();
