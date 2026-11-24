@@ -226,6 +226,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cached_upload_rejects_a_conflicting_digest_before_freezing_the_job() {
+        for digest in [json!("0".repeat(64)), Value::Null, json!(123)] {
+            let (endpoint, server) =
+                origin(vec![(200, json!({"complete":true,"content_hash":digest}))]);
+            let root = tempfile::tempdir().unwrap();
+            let mut ws = Workspace::open(root.path()).unwrap();
+            ws.write("original.md", "", b"retained", "local").unwrap();
+            let binding = ws.sync_bind_empty(&endpoint, "remote", "account").unwrap();
+            let original = ws.sync_next(&binding.id).unwrap().unwrap();
+            let workspace = Arc::new(Mutex::new(ws));
+            let client =
+                SyncClient::new(&endpoint, Zeroizing::new("owned-test-only".into()), true).unwrap();
+
+            let error = client.push_one(&workspace, &binding).await.unwrap_err();
+            assert_eq!(error.code, "SYNC_RESPONSE_INVALID");
+            let requests = server.join().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].starts_with("POST /sync/v1/vaults/remote/uploads "));
+            workspace
+                .access(|ws| {
+                    let pending = ws.sync_next(&binding.id)?.unwrap();
+                    assert_eq!(pending.operation_id, original.operation_id);
+                    assert_eq!(pending.base_revision, original.base_revision);
+                    assert_eq!(pending.upload_id, original.upload_id);
+                    assert_eq!(ws.sync_binding()?.unwrap().cursor, 0);
+                    assert_eq!(ws.pending_count()?, 1);
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn incompatible_service_refuses_before_discovery_or_any_local_attempt() {
         let mut incompatible = handshake();
         incompatible["encryption"] = json!("e2ee");

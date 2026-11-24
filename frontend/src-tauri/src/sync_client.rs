@@ -713,6 +713,12 @@ impl SyncClient {
                 )
                 .await?;
             if response["complete"] == true {
+                if response
+                    .get("content_hash")
+                    .is_some_and(|digest| digest.as_str() != Some(job.hash.as_str()))
+                {
+                    return Err(SyncError::new("SYNC_RESPONSE_INVALID"));
+                }
                 let mut transfer = Transfer::new(
                     Direction::Upload,
                     &job.path,
