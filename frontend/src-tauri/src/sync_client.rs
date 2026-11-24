@@ -720,16 +720,14 @@ impl SyncClient {
                 self.report(Event::Transfer(transfer));
                 return Ok(());
             }
-            upload_id = Some(
-                response["upload_id"]
-                    .as_str()
-                    .ok_or_else(|| SyncError::new("SYNC_RESPONSE_INVALID"))?
-                    .into(),
-            );
-            workspace.access(|ws| ws.sync_upload(job, upload_id.as_deref()))?;
+            let id = response["upload_id"]
+                .as_str()
+                .ok_or_else(|| SyncError::new("SYNC_RESPONSE_INVALID"))?;
+            identifier(id)?;
+            workspace.access(|ws| ws.sync_upload(job, Some(id)))?;
+            upload_id = Some(id.to_owned());
         }
         let id = upload_id.ok_or_else(|| SyncError::new("SYNC_RESPONSE_INVALID"))?;
-        identifier(&id)?;
         let resumed = offset;
         let mut transfer = Transfer::new(
             Direction::Upload,
