@@ -21,6 +21,7 @@ export function syncError(cause: unknown) {
     case 'SYNC_LOGIN_REQUIRED': case 'SESSION_EXPIRED': case 'AUTH_FAILED': message = t('登录或设备授权已失效，请重新登录。', 'Sign-in or device authorization expired. Sign in again.'); break
     case 'SYNC_OPERATION_DEVICE_CHANGED': message = t('这项待续传操作属于原设备身份，当前登录无法继续。请先只读查询队列与原记录。', 'This transfer belongs to the original device identity. The current sign-in cannot resume it. Read the queue and original records.'); break
     case 'SYNC_OPERATION_DEVICE_UNKNOWN': message = t('无法确认这项待续传操作的原设备身份。请先只读查询队列与原记录。', 'The original device identity for this transfer could not be confirmed. Read the queue and original records.'); break
+    case 'RATE_LIMITED': message = t('同步请求过于频繁。请稍后只读查询队列与原记录，再手动继续同步。', 'Too many sync requests. Wait a moment, then read the queue and original records before continuing sync manually.'); break
     case 'QUOTA_EXCEEDED': message = t('远端存储配额不足，请调整配额或清理远端历史后重试。', 'Remote storage quota is insufficient. Adjust it or clean up remote history, then retry.'); break
     case 'SYNC_NETWORK_ERROR': message = t('连接服务失败，请检查网络与服务地址。', 'Cannot reach the service. Check the network and service address.'); break
     case 'SYNC_IO_FAILED': case 'SYNC_SPOOL_FAILED': message = t('本地读写失败，请检查磁盘空间和文件访问权限。', 'Local file access failed. Check disk space and file permissions.'); break

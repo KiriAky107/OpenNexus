@@ -47,3 +47,15 @@ it('guides device ownership errors to read-only queue checks in both languages',
     appLocale.value = previousLocale
   }
 })
+
+it('guides rate-limited sync to read original records before continuing manually', () => {
+  const previousLocale = appLocale.value
+  try {
+    appLocale.value = 'zh-CN'
+    expect(syncError(new Error('RATE_LIMITED'))).toBe('同步请求过于频繁。请稍后只读查询队列与原记录，再手动继续同步。 (RATE_LIMITED)')
+    appLocale.value = 'en'
+    expect(syncError('RATE_LIMITED')).toBe('Too many sync requests. Wait a moment, then read the queue and original records before continuing sync manually. (RATE_LIMITED)')
+  } finally {
+    appLocale.value = previousLocale
+  }
+})
