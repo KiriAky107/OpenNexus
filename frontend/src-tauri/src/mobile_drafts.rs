@@ -497,20 +497,25 @@ impl DraftStore {
         if intent.state != "prepared" {
             return Err(HostError::new("SAVE_REQUIRES_REVIEW"));
         }
-        if ws.operation(operation_id)?.is_none() {
-            if let Some(file_id) = &intent.file_id {
+        let new_file_id = match (ws.operation(operation_id)?, &intent.file_id) {
+            (None, Some(file_id)) => {
                 ws.tree()?;
                 if ws.path_for_id(file_id)? != intent.path {
                     return Err(HostError::new("FILE_IDENTITY_CHANGED"));
                 }
+                None
             }
-        }
-        match ws.write_operation(
+            // The workspace journals this identity and retires any tombstone at the path.
+            (None, None) => Some(Uuid::new_v4().to_string()),
+            (Some(_), _) => None,
+        };
+        match ws.write_with_identity(
             &intent.path,
             &intent.expected,
             intent.content.as_bytes(),
             "local",
             operation_id,
+            new_file_id.as_deref(),
         ) {
             Ok(_) => self.observe_save(ws, operation_id),
             Err(error) => {
@@ -772,6 +777,68 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn first_save_at_deleted_path_uses_new_identity_and_keeps_original_delete() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        std::fs::create_dir(&root).unwrap();
+        let mut ws = Workspace::open(&root).unwrap();
+        let path = "a.md";
+        let original = ws.write(path, "", b"original", "local").unwrap();
+        let binding = ws
+            .sync_bind_empty("https://sync.example", "owned-vault", "owned-account")
+            .unwrap();
+        let initial_put = ws.sync_next(&binding.id).unwrap().unwrap();
+        let mut initial_receipt = ws.sync_commit_payload(&initial_put).unwrap();
+        initial_receipt["vault_id"] = serde_json::json!(binding.remote_vault);
+        initial_receipt["sequence"] = serde_json::json!(1);
+        initial_receipt["hash"] = initial_receipt["content_hash"].clone();
+        ws.sync_ack(&initial_put, &initial_receipt).unwrap();
+
+        ws.delete(path, &original.hash).unwrap();
+        ws.sync_capture(&binding.id).unwrap();
+        let delete = ws.sync_next(&binding.id).unwrap().unwrap();
+        assert_eq!(delete.file_id, original.file_id);
+        assert_eq!(delete.operation, "delete");
+        let mut delete_receipt = ws.sync_commit_payload(&delete).unwrap();
+        assert_eq!(delete_receipt["base_revision"], 1);
+        delete_receipt["vault_id"] = serde_json::json!(binding.remote_vault);
+        delete_receipt["sequence"] = serde_json::json!(2);
+        delete_receipt["hash"] = serde_json::Value::Null;
+
+        let mut store = DraftStore::open(temp.path()).unwrap();
+        let draft = store.create_with_content(&ws, path, "replacement").unwrap();
+        let intent = store
+            .prepare_save(&ws, &draft.id, &draft.edit_session, draft.generation)
+            .unwrap();
+        assert!(intent.file_id.is_none());
+        let saved = store.apply_save(&mut ws, &intent.operation_id).unwrap();
+        assert_eq!(saved.operation_id, intent.operation_id);
+        let replacement = ws.read(path).unwrap();
+        assert_ne!(replacement.entry.file_id, original.file_id);
+        assert_eq!(replacement.content, "replacement");
+        assert_eq!(
+            store.get(&draft.id).unwrap().file_id.as_deref(),
+            Some(replacement.entry.file_id.as_str())
+        );
+        let retired_path = format!(".ainote/retired/{}", original.file_id);
+        let retired = ws.entry(&retired_path).unwrap().unwrap();
+        assert!(retired.deleted);
+        assert_eq!(retired.file_id, original.file_id);
+
+        ws.sync_capture(&binding.id).unwrap();
+        ws.sync_ack(&delete, &delete_receipt).unwrap();
+        let pending = ws.sync_next(&binding.id).unwrap().unwrap();
+        assert_eq!(pending.operation_id, intent.operation_id);
+        assert_eq!(pending.file_id, replacement.entry.file_id);
+        assert_eq!(pending.path, path);
+        assert_eq!(
+            ws.sync_commit_payload(&pending).unwrap()["base_revision"],
+            0
+        );
+        assert_eq!(ws.read(path).unwrap().content, "replacement");
     }
 
     #[test]
