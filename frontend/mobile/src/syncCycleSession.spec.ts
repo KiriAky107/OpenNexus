@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createCycleSession } from './syncCycleSession'
-import type { CycleCommand, CycleReply, CycleSnapshot, CycleStatus, NativeCycle, Resolution, SyncDecision, SyncTarget } from './syncCycleTypes'
+import type { AttemptPage, CycleCommand, CycleReply, CycleSnapshot, CycleStatus, NativeCycle, Resolution, SyncDecision, SyncTarget } from './syncCycleTypes'
 import type { SyncConflictReview } from '../../src/contracts/sync'
 
 const ids = Array.from({ length: 12 }, (_, index) => `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`)
@@ -44,6 +44,61 @@ const snapshot = (running = true, generation = 1): CycleSnapshot => ({ state: 'k
     uploaded_revisions: 1, received_revisions: 2, started_at: 100, finished_at: running ? null : 101 } } })
 
 describe('native foreground cycle view session', () => {
+  it('reaches the original transfer after twenty attempts without checking the queue for a write', async () => {
+    const operationIds = Array.from({ length: 21 }, (_, i) => `00000000-0000-4000-8001-${String(i + 1).padStart(12, '0')}`)
+    const rows = operationIds.map(operation_id => ({ operation_id, path: 'notes/a.md', attempts: 1, outcome: 'failed' as const, error: 'SYNC_NETWORK_ERROR', state: 'queued' }))
+    let page: AttemptPage = { vault_id: owner.vault_id, binding_id: owner.binding_id, after_operation_id: null, limit: 20, items: rows.slice(0, 20), next_after_operation_id: operationIds[19]! }
+    const requests: CycleCommand[] = []
+    const session = createCycleSession(async command => {
+      requests.push(command)
+      return { kind: 'result', response: { kind: 'attempts', page } }
+    }, () => { throw new Error('Read must not allocate an invocation') })
+    session.context(owner)
+    expect(await session.readAttempts()).toBe(true)
+    const after = session.state.attemptPage!.next_after_operation_id!
+    expect(after).toBe(operationIds[19])
+    expect(await session.readAttempts(operationIds[0]!)).toBe(false)
+    page = { ...page, after_operation_id: after, next_after_operation_id: null, items: rows.slice(20) }
+    for (const invalid of [
+      { ...page, binding_id: ids[11]! },
+      { ...page, after_operation_id: null },
+      { ...page, items: [rows[19]!] },
+      { ...page, items: [{ ...rows[20]!, state: 'archived' }] },
+      { ...page, items: [{ ...rows[20]!, state: 'acked' }] },
+      { ...page, next_after_operation_id: operationIds[20]! },
+    ]) {
+      const valid = page
+      page = invalid
+      expect(await session.readAttempts(after)).toBe(false)
+      expect(session.state.attemptPage?.next_after_operation_id).toBe(after)
+      page = valid
+    }
+    expect(await session.readAttempts(after)).toBe(true)
+    expect(session.state.attemptPage?.items).toEqual(rows.slice(20))
+    expect(session.state.attemptPage?.next_after_operation_id).toBe(null)
+    expect(session.state.status).toBe(null)
+    expect(session.state.cycleChecked).toBe(false)
+    expect(await session.now()).toBe(false)
+    expect(requests).toEqual([
+      { action: 'run', request: { action: 'attempts', target: owner, after_operation_id: null, limit: 20 } },
+      ...Array.from({ length: 7 }, () => ({ action: 'run', request: { action: 'attempts', target: owner, after_operation_id: after, limit: 20 } })),
+    ])
+  })
+
+  it('drops a pending attempt page on an owner switch', async () => {
+    let answer!: (reply: CycleReply) => void
+    const session = createCycleSession(() => new Promise(resolve => { answer = resolve }))
+    session.context(owner)
+    const pending = session.readAttempts()
+    session.context({ ...owner, expected: { ...owner.expected, revision: owner.expected.revision + 1 } })
+    answer({ kind: 'result', response: { kind: 'attempts', page: {
+      vault_id: owner.vault_id, binding_id: owner.binding_id, after_operation_id: null, limit: 20, items: [], next_after_operation_id: null,
+    } } })
+    expect(await pending).toBe(false)
+    expect(session.state.attemptPage).toBe(null)
+    expect(session.state.cycleChecked).toBe(false)
+  })
+
   it('requires a current read before a manual cycle and never turns reads or language rerenders into network actions', async () => {
     const native = driver(), newId = vi.fn(() => ids[9]!), session = createCycleSession(native, newId)
     session.context(owner); expect(await session.now()).toBe(false); expect(newId).not.toHaveBeenCalled()

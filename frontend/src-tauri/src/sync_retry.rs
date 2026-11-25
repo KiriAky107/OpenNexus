@@ -1,6 +1,6 @@
 //! 绑定范围内的重试决定在重启后仍然有效；系统时钟变化后也会约束实际经过时间。
 use crate::workspace::{Result, Workspace};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::Serialize;
 
 #[derive(Default, Debug, Serialize)]
@@ -33,6 +33,27 @@ pub(crate) fn start_attempt(db: &Connection, job: &crate::sync_state::Job) -> Re
     db.execute("INSERT INTO sync_attempts VALUES (?1,?2,1,'running',NULL) ON CONFLICT(binding,operation_id) DO UPDATE SET attempts=MIN(attempts+1,2147483647),outcome='running',error=NULL", params![job.binding, job.operation_id])?;
     Ok(())
 }
+#[derive(Serialize)]
+pub(crate) struct SyncAttempt {
+    pub(crate) operation_id: String,
+    path: String,
+    attempts: i64,
+    outcome: String,
+    error: Option<String>,
+    state: String,
+}
+
+pub(crate) fn attempt_row(row: &Row<'_>) -> rusqlite::Result<SyncAttempt> {
+    Ok(SyncAttempt {
+        operation_id: row.get(0)?,
+        path: row.get(1)?,
+        attempts: row.get(2)?,
+        outcome: row.get(3)?,
+        error: row.get(4)?,
+        state: row.get(5)?,
+    })
+}
+
 impl Workspace {
     pub fn sync_attempt_start(&self, job: &crate::sync_state::Job) -> Result<()> {
         self.check_job(job)?;
@@ -67,7 +88,8 @@ impl Workspace {
     pub fn sync_attempts(&self, binding: &str) -> Result<Vec<serde_json::Value>> {
         self.check_binding(binding)?;
         let mut statement = self.db.prepare("SELECT a.operation_id,j.path,a.attempts,a.outcome,a.error,j.state FROM sync_attempts a JOIN sync_jobs j ON j.binding=a.binding AND j.operation_id=a.operation_id WHERE a.binding=?1 AND j.state NOT IN ('acked','archived') ORDER BY a.rowid LIMIT 20")?;
-        let rows = statement.query_map([binding], |row| Ok(serde_json::json!({"operation_id":row.get::<_,String>(0)?,"path":row.get::<_,String>(1)?,"attempts":row.get::<_,i64>(2)?,"outcome":row.get::<_,String>(3)?,"error":row.get::<_,Option<String>>(4)?,"state":row.get::<_,String>(5)?})))?;
+        let rows =
+            statement.query_map([binding], |row| Ok(serde_json::json!(attempt_row(row)?)))?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 

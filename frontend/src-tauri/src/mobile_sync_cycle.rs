@@ -7,6 +7,7 @@ use crate::{
     sync_client::{SyncError, WorkspaceAccess},
     sync_inbox::RemoteRevision,
     sync_progress::Event,
+    sync_retry::{attempt_row, SyncAttempt},
     sync_review::ConflictReview,
     sync_state::Binding,
     workspace::Workspace,
@@ -30,6 +31,11 @@ pub enum Request {
     Status {
         target: Target,
         after: i64,
+        limit: usize,
+    },
+    Attempts {
+        target: Target,
+        after_operation_id: Option<String>,
         limit: usize,
     },
     Now {
@@ -61,6 +67,7 @@ impl Request {
     pub fn target(&self) -> &Target {
         match self {
             Self::Status { target, .. }
+            | Self::Attempts { target, .. }
             | Self::Now { target }
             | Self::Review { target, .. }
             | Self::Decision { target, .. }
@@ -87,6 +94,13 @@ impl Request {
         }
         match self {
             Self::Status { after, limit, .. } if *after < 0 || !(1..=20).contains(limit) => {
+                Err(SyncError::new("SYNC_PAGE_INVALID"))
+            }
+            Self::Attempts {
+                after_operation_id,
+                limit,
+                ..
+            } if !valid_attempt_page(after_operation_id.as_deref(), *limit) => {
                 Err(SyncError::new("SYNC_PAGE_INVALID"))
             }
             Self::Originals { before, limit, .. }
@@ -118,6 +132,12 @@ impl Request {
         }
     }
 }
+fn valid_attempt_page(after_operation_id: Option<&str>, limit: usize) -> bool {
+    (1..=20).contains(&limit)
+        && after_operation_id
+            .is_none_or(|id| uuid::Uuid::parse_str(id).is_ok_and(|value| value.to_string() == id))
+}
+
 fn digest(value: &str) -> bool {
     value.len() == 64
         && value
@@ -173,9 +193,20 @@ pub struct OriginalDecisionPage {
     pub next_before: Option<i64>,
 }
 #[derive(Serialize)]
+pub struct AttemptPage {
+    vault_id: String,
+    binding_id: String,
+    after_operation_id: Option<String>,
+    limit: usize,
+    items: Vec<SyncAttempt>,
+    next_after_operation_id: Option<String>,
+}
+
+#[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Response {
     Status { status: Status },
+    Attempts { page: AttemptPage },
     Review { review: Box<ConflictReview> },
     Decision { decision: Option<Decision> },
     Originals { page: OriginalDecisionPage },
@@ -291,6 +322,43 @@ fn originals(
         next_before,
     })
 }
+fn attempts(
+    ws: &Workspace,
+    target: &Target,
+    after_operation_id: Option<String>,
+    limit: usize,
+) -> crate::workspace::Result<AttemptPage> {
+    bound(ws, target)?;
+    if !valid_attempt_page(after_operation_id.as_deref(), limit) {
+        return Err(crate::workspace::HostError::new("SYNC_PAGE_INVALID"));
+    }
+    let mut statement = ws.db.prepare("SELECT a.operation_id,j.path,a.attempts,a.outcome,a.error,j.state FROM sync_attempts a JOIN sync_jobs j ON j.binding=a.binding AND j.operation_id=a.operation_id WHERE a.binding=?1 AND a.operation_id>?2 AND j.state NOT IN ('acked','archived') ORDER BY a.operation_id LIMIT ?3")?;
+    let mut items = statement
+        .query_map(
+            params![
+                target.binding_id,
+                after_operation_id.as_deref().unwrap_or_default(),
+                (limit + 1) as i64
+            ],
+            attempt_row,
+        )?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let next_after_operation_id = if items.len() > limit {
+        items.truncate(limit);
+        items.last().map(|item| item.operation_id.clone())
+    } else {
+        None
+    };
+    Ok(AttemptPage {
+        vault_id: target.vault_id.clone(),
+        binding_id: target.binding_id.clone(),
+        after_operation_id,
+        limit,
+        items,
+        next_after_operation_id,
+    })
+}
+
 fn status(
     ws: &Workspace,
     target: &Target,
@@ -411,6 +479,21 @@ pub async fn execute<S: SecretStore>(
                 Request::Status { after, limit, .. } => Ok(Response::Status {
                     status: current_status(&port, target, after, limit).await?,
                 }),
+                Request::Attempts {
+                    after_operation_id,
+                    limit,
+                    ..
+                } => {
+                    let binding = target.binding_id.clone();
+                    let page = port
+                        .work(&binding, move |ws, lease, _| {
+                            let value = attempts(ws, &target, after_operation_id, limit)?;
+                            lease.check()?;
+                            Ok(value)
+                        })
+                        .await?;
+                    Ok(Response::Attempts { page })
+                }
                 Request::Now { .. } => {
                     let original = target.clone();
                     let binding = port

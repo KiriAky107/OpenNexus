@@ -1,6 +1,6 @@
 import { reactive } from 'vue'
 import type { SyncActivity, SyncConflictReview, SyncContent } from '../../src/contracts/sync'
-import type { CycleCommand, CycleObservation, CycleReply, CycleSnapshot, CycleStatus, NativeCycle, OriginalDecisionPage, Resolution, SyncDecision, SyncTarget } from './syncCycleTypes'
+import type { AttemptPage, CycleCommand, CycleObservation, CycleReply, CycleSnapshot, CycleStatus, NativeCycle, OriginalDecisionPage, Resolution, SyncAttempt, SyncDecision, SyncTarget } from './syncCycleTypes'
 
 const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
 const integer = (value: number, minimum = 0) => Number.isSafeInteger(value) && value >= minimum
@@ -30,6 +30,27 @@ function target(value: SyncTarget): SyncTarget {
     || !text(value.expected.endpoint) || !value.expected.endpoint.startsWith('https://') || !text(value.expected.account, 320)) return invalid()
   return copy(value)
 }
+function attempt(value: SyncAttempt): SyncAttempt {
+  if (!value || !uuid(value.operation_id) || !text(value.path) || !integer(value.attempts, 1)
+    || !['running', 'interrupted', 'failed', 'succeeded'].includes(value.outcome) || !text(value.state, 32)
+    || value.error !== null && (typeof value.error !== 'string' || value.error.length > 80)) return invalid()
+  const { operation_id, path, attempts, outcome, error, state } = value
+  return { operation_id, path, attempts, outcome, error: error === null ? null : machine(error), state }
+}
+function attemptPage(value: AttemptPage, owner: SyncTarget, after: string | null): AttemptPage {
+  if (!value || value.vault_id !== owner.vault_id || value.binding_id !== owner.binding_id || value.after_operation_id !== after
+    || value.limit !== 20 || !Array.isArray(value.items) || value.items.length > 20) return invalid()
+  let previous = after
+  const items = value.items.map(row => {
+    const item = attempt(row)
+    if ((previous !== null && item.operation_id <= previous) || item.state === 'acked' || item.state === 'archived') return invalid()
+    previous = item.operation_id
+    return item
+  })
+  const next = value.next_after_operation_id
+  if (next !== null && (items.length !== 20 || next !== previous)) return invalid()
+  return { vault_id: owner.vault_id, binding_id: owner.binding_id, after_operation_id: after, limit: value.limit, items, next_after_operation_id: next }
+}
 function status(value: CycleStatus, owner: SyncTarget, after: number): CycleStatus {
   if (value.vault_id !== owner.vault_id || value.binding.id !== owner.binding_id
     || value.binding.endpoint !== owner.expected.endpoint || value.binding.account !== owner.expected.account
@@ -52,14 +73,8 @@ function status(value: CycleStatus, owner: SyncTarget, after: number): CycleStat
     previous = conflict.sequence
   }
   if (value.next_after !== null && (value.conflicts.length !== 20 || value.next_after !== previous)) return invalid()
-  for (const attempt of value.attempts) {
-    if (!uuid(attempt.operation_id) || !text(attempt.path) || !integer(attempt.attempts, 1)
-      || !['running', 'interrupted', 'failed', 'succeeded'].includes(attempt.outcome) || !text(attempt.state, 32)
-      || attempt.error !== null && (typeof attempt.error !== 'string' || attempt.error.length > 80)) return invalid()
-  }
-  const result = copy(value)
-  result.attempts = result.attempts.map(item => ({ ...item, error: item.error === null ? null : machine(item.error) }))
-  return result
+  const attempts = value.attempts.map(attempt)
+  return { ...copy(value), attempts }
 }
 function content(value: SyncContent): void {
   if (typeof value.exists !== 'boolean' || value.hash !== '' && !digest(value.hash) || !integer(value.byte_size)
@@ -119,7 +134,7 @@ const sameResolution = (a: Resolution, b: Resolution) => sameTarget(a.target, b.
 const blank = () => ({ busy: false, cycling: false, stopping: false, error: '', status: null as CycleStatus | null,
   activity: null as SyncActivity | null, invocationId: '', nativeGeneration: 0, cycleUnknown: false, cycleChecked: false,
   review: null as SyncConflictReview | null, decision: null as SyncDecision | null, original: null as Resolution | null,
-  originalChecked: false, originalMissing: false, originals: null as OriginalDecisionPage | null })
+  originalChecked: false, originalMissing: false, originals: null as OriginalDecisionPage | null, attemptPage: null as AttemptPage | null })
 
 export function createCycleSession(native: NativeCycle, newId: () => string = () => crypto.randomUUID()) {
   const state = reactive(blank())
@@ -146,6 +161,17 @@ export function createCycleSession(native: NativeCycle, newId: () => string = ()
     return read({ action: 'run', request: { action: 'status', target: expected, after, limit: 20 } }, reply => {
       if (reply.kind !== 'result' || reply.response.kind !== 'status') return invalid()
       state.status = status(reply.response.status, expected, after); state.cycleChecked = true
+      if (after === 0) state.attemptPage = null
+      return true
+    })
+  }
+  function readAttempts(after: string | null = null) {
+    if (!owner || state.stopping
+      || after !== null && (!uuid(after) || after !== state.attemptPage?.next_after_operation_id)) return Promise.resolve(false)
+    const expected = copy(owner)
+    return read({ action: 'run', request: { action: 'attempts', target: expected, after_operation_id: after, limit: 20 } }, reply => {
+      if (reply.kind !== 'result' || reply.response.kind !== 'attempts') return invalid()
+      state.attemptPage = attemptPage(reply.response.page, expected, after)
       return true
     })
   }
@@ -193,7 +219,7 @@ export function createCycleSession(native: NativeCycle, newId: () => string = ()
       || state.original && !state.originalChecked) return false
     const expected = copy(owner), id = newId(), version = epoch
     if (!uuid(id)) { state.error = 'SYNC_ACTIVITY_ID_INVALID'; return false }
-    state.invocationId = id; stopResult = null; state.nativeGeneration = 0; state.activity = null; state.cycleChecked = false
+    state.invocationId = id; stopResult = null; state.nativeGeneration = 0; state.activity = null; state.cycleChecked = false; state.attemptPage = null
     state.busy = true; state.cycling = true; state.error = ''; state.review = null; activityRead++
     try {
       const reply = await native({ action: 'run', request: { action: 'now', target: expected }, invocation_id: id })
@@ -291,5 +317,5 @@ export function createCycleSession(native: NativeCycle, newId: () => string = ()
   }
   function clear() { epoch++; activityRead++; stopResult = null; Object.assign(state, blank()) }
   function dispose() { clear(); disposed = true; owner = null }
-  return { state, context, readStatus, readOriginals, now, stop, readActivity, event, readReview, readDecision, freeze, confirm, resume, keepOriginal, clear, dispose }
+  return { state, context, readStatus, readAttempts, readOriginals, now, stop, readActivity, event, readReview, readDecision, freeze, confirm, resume, keepOriginal, clear, dispose }
 }

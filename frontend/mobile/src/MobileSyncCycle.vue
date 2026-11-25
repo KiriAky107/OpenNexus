@@ -14,6 +14,7 @@ const emit = defineEmits<{ busy: [value: boolean] }>()
 const session = createCycleSession(mobileSyncCycle), state = session.state
 const confirmation = ref<{ kind: 'new' | 'resume'; frozen: Resolution } | null>(null), destination = ref(''), listenerError = ref(false)
 const blocked = computed(() => state.busy || state.cycling || state.stopping)
+const attempts = computed(() => state.attemptPage?.items ?? state.status?.attempts ?? [])
 const identity = computed(() => JSON.stringify([props.target.vault_id, props.target.binding_id, props.target.expected.revision,
   props.target.expected.operation_id, props.target.expected.generation, props.target.expected.endpoint, props.target.expected.account]))
 function choiceLabel(value: Resolution['choice']) {
@@ -82,8 +83,13 @@ defineExpose({ handleBack: close })
     <SyncActivity :activity="state.activity" :last-success="state.status?.last_cycle_success" :error="state.error" />
     <template v-if="state.status">
       <p>{{ t('待捕获记录', 'Uncaptured records') }} {{ state.status.pending_outbox }} · {{ t('队列任务', 'Queued jobs') }} {{ state.status.queued_jobs }} · {{ t('待审核冲突', 'Conflicts to review') }} {{ state.status.open_conflicts }} · {{ t('待完成原决策', 'Unfinished original decisions') }} {{ state.status.pending_decisions }}</p>
-      <section v-if="state.status.attempts.length" class="records" :aria-label="t('原传输尝试', 'Original transfer attempts')">
-        <article v-for="item in state.status.attempts" :key="item.operation_id"><p>{{ item.path }}</p><code>{{ item.operation_id }}</code><p>{{ outcome(item.outcome) }} · {{ item.attempts }}</p><p v-if="item.error">{{ syncError(item.error) }}</p></article>
+      <section v-if="state.status.queued_jobs || attempts.length || state.attemptPage" class="records" :aria-label="t('原传输尝试', 'Original transfer attempts')">
+        <article v-for="item in attempts" :key="item.operation_id"><p>{{ item.path }}</p><code>{{ item.operation_id }}</code><p>{{ outcome(item.outcome) }} · {{ item.attempts }}</p><p v-if="item.error">{{ syncError(item.error) }}</p></article>
+        <p v-if="state.attemptPage && !attempts.length" role="status">{{ t('此页没有待处理的传输尝试。', 'No pending transfer attempts on this page.') }}</p>
+        <div class="actions">
+          <button class="button-secondary" :disabled="blocked" @click="session.readAttempts()">{{ state.attemptPage ? t('读取传输尝试首页', 'Read first attempt page') : t('浏览待处理的传输尝试', 'Browse pending transfer attempts') }}</button>
+          <button v-if="state.attemptPage?.next_after_operation_id" class="button-secondary" :disabled="blocked" @click="session.readAttempts(state.attemptPage.next_after_operation_id)">{{ t('下一页传输尝试', 'Next attempt page') }}</button>
+        </div>
       </section>
       <section class="records" :aria-label="t('待审核冲突', 'Conflicts to review')">
         <article v-for="conflict in state.status.conflicts" :key="conflict.sequence"><p>{{ conflict.local_path }} → {{ conflict.remote.path }}</p>

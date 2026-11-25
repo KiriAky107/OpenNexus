@@ -15,6 +15,10 @@ export interface SyncAttempt {
   operation_id: string; path: string; attempts: number; outcome: 'running' | 'interrupted' | 'failed' | 'succeeded'
   error: string | null; state: string
 }
+export interface AttemptPage {
+  vault_id: string; binding_id: string; after_operation_id: string | null; limit: number
+  items: SyncAttempt[]; next_after_operation_id: string | null
+}
 export interface CycleStatus {
   vault_id: string; binding: MobileBinding; paused: boolean; incoming_boundary: number | null
   pending_outbox: number; queued_jobs: number; open_conflicts: number; pending_decisions: number
@@ -33,12 +37,14 @@ export interface OriginalDecisionPage {
 }
 export type CycleRequest =
   | { action: 'status'; target: SyncTarget; after: number; limit: number }
+  | { action: 'attempts'; target: SyncTarget; after_operation_id: string | null; limit: number }
   | { action: 'now'; target: SyncTarget }
   | { action: 'review' | 'decision'; target: SyncTarget; sequence: number }
   | { action: 'originals'; target: SyncTarget; before: number | null; limit: number }
   | ({ action: 'resolve' } & Resolution)
 export type CycleResult =
   | { kind: 'status'; status: CycleStatus }
+  | { kind: 'attempts'; page: AttemptPage }
   | { kind: 'review'; review: SyncConflictReview }
   | { kind: 'decision'; decision: SyncDecision | null }
   | { kind: 'originals'; page: OriginalDecisionPage }
