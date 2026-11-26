@@ -748,6 +748,104 @@ mod tests {
         assert_eq!(ws.db.total_changes(), before);
     }
     #[test]
+    fn native_sync_cycle_attempt_page_is_bounded_scoped_and_readonly() {
+        let root = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::open(root.path()).unwrap();
+        let binding = ws
+            .sync_bind_download("https://sync.example/", "owned", "reader")
+            .unwrap();
+        let original = target(&ws, &binding);
+        let foreign = uuid::Uuid::new_v4().to_string();
+        let operation = |index| format!("00000000-0000-4000-8000-{index:012}");
+        let pending = (1..=21)
+            .rev()
+            .map(|index| (binding.id.as_str(), index, "pending"));
+        let excluded = [
+            (binding.id.as_str(), 22, "acked"),
+            (binding.id.as_str(), 23, "archived"),
+            (foreign.as_str(), 21, "pending"),
+        ];
+        for (owner, index, state) in pending.chain(excluded) {
+            let id = operation(index);
+            ws.db.execute(
+                "INSERT INTO sync_jobs (binding,operation_id,file_id,path,hash,size,operation,state) VALUES (?1,?2,?3,?4,?5,1,'put',?6)",
+                params![owner, id, uuid::Uuid::new_v4().to_string(), format!("note-{index}.md"), hash(b"a"), state],
+            ).unwrap();
+            ws.db
+                .execute(
+                    "INSERT INTO sync_attempts VALUES (?1,?2,1,'failed','SYNC_NETWORK_ERROR')",
+                    params![owner, id],
+                )
+                .unwrap();
+        }
+
+        let changes = ws.db.total_changes();
+        let cursor = ws.sync_binding().unwrap().unwrap().cursor;
+        let request = serde_json::from_value::<Request>(serde_json::json!({
+            "action": "attempts", "target": original, "after_operation_id": null, "limit": 20,
+        }))
+        .unwrap();
+        request.validate().unwrap();
+        let Request::Attempts {
+            target,
+            after_operation_id,
+            limit,
+        } = request
+        else {
+            panic!("expected the attempt page request");
+        };
+        let first = attempts(&ws, &target, after_operation_id, limit).unwrap();
+        assert_eq!(first.vault_id, original.vault_id);
+        assert_eq!(first.binding_id, original.binding_id);
+        assert_eq!(
+            first
+                .items
+                .iter()
+                .map(|item| item.operation_id.clone())
+                .collect::<Vec<_>>(),
+            (1..=20).map(operation).collect::<Vec<_>>()
+        );
+        let after = first.next_after_operation_id.unwrap();
+        assert_eq!(after, operation(20));
+        let second = attempts(&ws, &original, Some(after.clone()), 20).unwrap();
+        assert_eq!(second.items.len(), 1);
+        assert_eq!(second.items[0].operation_id, operation(21));
+        assert!(second.next_after_operation_id.is_none());
+        let wire = serde_json::to_value(Response::Attempts { page: second }).unwrap();
+        assert_eq!(wire["kind"], "attempts");
+        assert_eq!(wire["page"]["after_operation_id"], after);
+        assert_eq!(wire["page"]["items"][0]["path"], "note-21.md");
+        assert_eq!(wire["page"]["items"][0]["state"], "pending");
+        assert_eq!(wire["page"]["items"][0]["error"], "SYNC_NETWORK_ERROR");
+        assert!(wire["page"]["next_after_operation_id"].is_null());
+
+        for (after, limit) in [(Some("invalid"), 20), (None, 0), (None, 21)] {
+            let after = after.map(str::to_owned);
+            let request_error = Request::Attempts {
+                target: original.clone(),
+                after_operation_id: after.clone(),
+                limit,
+            }
+            .validate()
+            .err()
+            .unwrap();
+            assert_eq!(request_error.code, "SYNC_PAGE_INVALID");
+            assert_eq!(
+                attempts(&ws, &original, after, limit).err().unwrap().code,
+                "SYNC_PAGE_INVALID"
+            );
+        }
+        let mut stale = original.clone();
+        stale.binding_id = foreign;
+        assert_eq!(
+            attempts(&ws, &stale, None, 20).err().unwrap().code,
+            "SYNC_BINDING_CHANGED"
+        );
+        assert_eq!(ws.db.total_changes(), changes);
+        assert_eq!(ws.sync_binding().unwrap().unwrap().cursor, cursor);
+    }
+
+    #[test]
     fn native_sync_cycle_decision_query_retains_five_original_ids_without_applying_or_replacing() {
         let root = tempfile::tempdir().unwrap();
         let mut ws = Workspace::open(root.path()).unwrap();
