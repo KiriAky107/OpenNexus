@@ -57,6 +57,26 @@ it('reuses desktop activity and verified content, renders original text safely a
   expect(vi.mocked(mobileSyncCycle).mock.calls.every(([command]) => command.action === 'run' && ['status', 'decision', 'review'].includes(command.request.action))).toBe(true)
 })
 
+it('explains matching content with different file identities before the user chooses', async () => {
+  const base = vi.mocked(mobileSyncCycle).getMockImplementation()!
+  vi.mocked(mobileSyncCycle).mockImplementation(async command => {
+    const reply = await base(command)
+    if (reply.kind !== 'result' || reply.response.kind !== 'review') return reply
+    const review = reply.response.review
+    return { kind: 'result', response: { kind: 'review', review: {
+      ...review, local_file_id: ids[5]!, incoming: review.local, base: null,
+    } } }
+  })
+  wrapper = mount(MobileSyncCycle, { props: { target } }); await flushPromises()
+  await button('读取原决策与正文差异')
+  expect(wrapper.text()).toContain('两边内容相同，文件编号不同，仍需选择。')
+  expect(wrapper.text()).toContain('原路径会使用远端文件编号。')
+  appLocale.value = 'en'; await flushPromises()
+  expect(wrapper.text()).toContain('The contents match and the file IDs differ.')
+  expect(wrapper.text()).toContain('Save local copy and use remote also saves a copy')
+  expect(vi.mocked(mobileSyncCycle).mock.calls.map(([command]) => command.action === 'run' && command.request.action)).toEqual(['status', 'decision', 'review'])
+})
+
 it('keeps frozen body across language changes and reads a lost original before explicit retry', async () => {
   wrapper = mount(MobileSyncCycle, { props: { target } }); await flushPromises()
   await button('读取原决策与正文差异'); await button('采用远端')

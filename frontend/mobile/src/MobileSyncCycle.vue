@@ -15,6 +15,12 @@ const session = createCycleSession(mobileSyncCycle), state = session.state
 const confirmation = ref<{ kind: 'new' | 'resume'; frozen: Resolution } | null>(null), destination = ref(''), listenerError = ref(false)
 const blocked = computed(() => state.busy || state.cycling || state.stopping)
 const attempts = computed(() => state.attemptPage?.items ?? state.status?.attempts ?? [])
+const sameContentDifferentFiles = computed(() => {
+  const review = state.review
+  return !!review && !!review.local_file_id && !!review.file_id && review.local_file_id !== review.file_id
+    && review.local_path === review.remote.path && review.local.exists && review.incoming.exists
+    && !!review.local.hash && review.local.hash === review.incoming.hash
+})
 const identity = computed(() => JSON.stringify([props.target.vault_id, props.target.binding_id, props.target.expected.revision,
   props.target.expected.operation_id, props.target.expected.generation, props.target.expected.endpoint, props.target.expected.account]))
 function choiceLabel(value: Resolution['choice']) {
@@ -110,7 +116,9 @@ defineExpose({ handleBack: close })
       <button v-if="state.originals.next_before !== null" class="button-secondary" :disabled="blocked" @click="session.readOriginals(state.originals.next_before!)">{{ t('更早的原决策', 'Earlier original decisions') }}</button>
     </section>
     <section v-if="state.review" class="review">
-      <h4>{{ state.review.local_path }}</h4><SyncConflictContent :review="state.review" />
+      <h4>{{ state.review.local_path }}</h4>
+      <p v-if="sameContentDifferentFiles">{{ t('两边内容相同，文件编号不同，仍需选择。原路径会使用远端文件编号。「保留本地」保留本地内容，「采用远端」使用远端版本。「另存本地副本并采用远端」还会在指定路径保存一份本地内容。', 'The contents match and the file IDs differ. The original path will use the remote file ID. Keep local keeps the local content. Use remote uses the remote version. Save local copy and use remote also saves a copy of the local content at the path you enter.') }}</p>
+      <SyncConflictContent :review="state.review" />
       <p>{{ t('应用前会重新核对正文和摘要。草稿不会作为已保存内容上传，也不会因同步被丢弃。', 'Content and hashes are checked again before applying. Drafts are neither uploaded as saved content nor discarded by sync.') }}</p>
       <div class="actions"><button class="button-secondary" :disabled="blocked" @click="freeze('local')">{{ t('保留本地', 'Keep local') }}</button><button class="button-secondary" :disabled="blocked" @click="freeze('remote')">{{ t('采用远端', 'Use remote') }}</button></div>
       <label>{{ t('副本相对路径', 'Relative copy path') }}<input v-model="destination" :disabled="blocked" placeholder="attachments/note-copy.md" /></label><button class="button-secondary" :disabled="blocked || !destination" @click="freeze('copy')">{{ t('另存本地副本并采用远端', 'Save local copy and use remote') }}</button>
