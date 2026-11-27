@@ -208,10 +208,16 @@ fn sync_resolution_copy_finishes_accepted_original_then_waits_before_overwrite()
 }
 
 #[test]
-fn sync_resolution_accepted_replace_waits_before_final_archival_and_resumes_same_ids() {
+fn sync_resolution_accepted_replace_preserves_later_same_file_save_on_resume() {
     for choice in ["local", "remote"] {
         let (root, mut ws, binding, _) = fixture(b"local");
         ws.sync_capture(&binding).unwrap();
+        let older_job = ws.sync_next(&binding).unwrap();
+        assert!(older_job.is_none(), "the conflict blocks the captured job");
+        let older_operation: String = ws
+            .db
+            .query_row("SELECT operation_id FROM sync_jobs", [], |row| row.get(0))
+            .unwrap();
         let before = rows(&ws, "operations");
         assert_eq!(
             ws.sync_resolve_checked(&binding, 2, choice, "", &hash(b"local"), &StopAfter::new(2))
@@ -226,21 +232,85 @@ fn sync_resolution_accepted_replace_waits_before_final_archival_and_resumes_same
             "committed"
         );
         assert_eq!(ws.sync_conflicts(&binding).unwrap().len(), 1);
+
+        let committed = ws.read("original.md").unwrap();
+        assert_eq!(
+            committed.content,
+            if choice == "local" {
+                "local"
+            } else {
+                "incoming"
+            }
+        );
+        let later_operation = Uuid::new_v4().to_string();
+        let later = ws
+            .write_operation(
+                "original.md",
+                &committed.entry.hash,
+                b"later edit",
+                "local",
+                &later_operation,
+            )
+            .unwrap();
+        assert_eq!(later.file_id, committed.entry.file_id);
+        assert!(later.revision > committed.entry.revision);
+        if choice == "local" {
+            ws.sync_capture(&binding).unwrap();
+        }
+
         drop(ws);
         let mut ws = Workspace::open(root.path()).unwrap();
         ws.sync_resume_resolutions_checked(&binding, &UnscopedCommit)
             .unwrap();
+        ws.sync_resume_resolutions_checked(&binding, &UnscopedCommit)
+            .unwrap();
         assert_eq!(ids(&ws, &binding, 2), original);
-        assert_eq!(rows(&ws, "operations"), before + 1);
+        assert_eq!(rows(&ws, "operations"), before + 2);
         assert!(ws.sync_conflicts(&binding).unwrap().is_empty());
         assert_eq!(
             fs::read(root.path().join("original.md")).unwrap(),
+            b"later edit"
+        );
+
+        let outbox_state = |operation: &str| -> String {
+            ws.db
+                .query_row(
+                    "SELECT state FROM outbox WHERE operation_id=?1",
+                    [operation],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(outbox_state(&older_operation), "archived");
+        assert_eq!(
+            outbox_state(&later_operation),
             if choice == "local" {
-                b"local".as_slice()
+                "queued"
             } else {
-                b"incoming".as_slice()
+                "pending"
             }
         );
+        let job_state = |operation: &str| -> String {
+            ws.db
+                .query_row(
+                    "SELECT state FROM sync_jobs WHERE binding=?1 AND operation_id=?2",
+                    params![binding, operation],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(job_state(&older_operation), "archived");
+        if choice == "local" {
+            assert_eq!(outbox_state(&original[0]), "queued");
+            assert_eq!(job_state(&original[0]), "pending");
+            assert_eq!(job_state(&later_operation), "pending");
+        } else {
+            ws.sync_capture(&binding).unwrap();
+            assert_eq!(
+                ws.sync_next(&binding).unwrap().unwrap().operation_id,
+                later_operation
+            );
+        }
     }
 }
 

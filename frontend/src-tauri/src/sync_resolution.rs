@@ -209,6 +209,7 @@ impl Workspace {
         }
         // 记录冲突时local_path被冻结。部分解析后根据文件标识重新计算可以选择不同的文件。
         let path = stored_path;
+        let mut absent_delete_revision = None;
         if !self
             .operation(&operation)?
             .is_some_and(|value| value["state"] == "committed")
@@ -331,6 +332,17 @@ impl Workspace {
                         (&operation, "remote"),
                         guard,
                     )?;
+                } else {
+                    // An already absent remote delete has no write receipt.
+                    // Take its bound only while applying the verified absence.
+                    absent_delete_revision = self
+                        .db
+                        .query_row(
+                            "SELECT revision FROM files WHERE id=?1",
+                            [&revision.file_id],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
                 }
             } else {
                 if !target_collision
@@ -372,13 +384,23 @@ impl Workspace {
                 )?;
             }
         }
+        // Use the durable receipt, since a later save can advance the live row
+        // while this decision still awaits its final transaction.
+        let primary_revision = self
+            .operation(&operation)?
+            .filter(|value| {
+                value["state"] == "committed" && value["result"]["file_id"] == revision.file_id
+            })
+            .and_then(|value| value["result"]["revision"].as_i64())
+            .or(absent_delete_revision);
         let retired = self.operation(&retire)?.and_then(|value| {
-            (value["state"] == "committed" && value["result"]["deleted"] == true)
-                .then(|| value["result"]["file_id"].as_str().map(str::to_owned))
-                .flatten()
+            let result = &value["result"];
+            let id = result["file_id"].as_str()?;
+            (value["state"] == "committed" && result["deleted"] == true && id != revision.file_id)
+                .then(|| (id.to_owned(), result["revision"].as_i64()))
         });
         let mut restored_retired = false;
-        if let Some(retired_id) = retired.as_deref().filter(|id| *id != revision.file_id) {
+        if let Some((retired_id, _)) = retired.as_ref() {
             let remote_head: Option<(String, String)> = self
                 .db
                 .query_row(
@@ -402,7 +424,7 @@ impl Workspace {
                         &head_path,
                         "",
                         (&head_hash, size),
-                        ("remote", &restore, Some(retired_id)),
+                        ("remote", &restore, Some(retired_id.as_str())),
                         guard,
                     )?;
                 }
@@ -411,7 +433,7 @@ impl Workspace {
         }
         check()?;
         let tx = self.db.transaction()?;
-        if let Some(retired) = retired.filter(|id| id != &revision.file_id) {
+        if let Some((retired, retired_revision)) = retired {
             if !restored_retired {
                 tx.execute(
                     "UPDATE file_aliases SET file_id=?1 WHERE file_id=?2",
@@ -422,11 +444,25 @@ impl Workspace {
                     params![retired, revision.file_id],
                 )?;
             }
-            tx.execute("UPDATE outbox SET state='archived' WHERE file_id=?1 AND state IN ('pending','queued')",[&retired])?;
-            tx.execute("UPDATE sync_jobs SET state='archived' WHERE binding=?1 AND file_id=?2 AND state!='acked'",params![binding,retired])?;
+            if let Some(through_revision) = retired_revision {
+                Self::archive_resolution_jobs(
+                    &tx,
+                    binding,
+                    &retired,
+                    through_revision,
+                    &operation,
+                )?;
+            }
         }
-        tx.execute("UPDATE outbox SET state='archived' WHERE file_id=?1 AND state IN ('pending','queued') AND operation_id!=?2",params![revision.file_id,operation])?;
-        tx.execute("UPDATE sync_jobs SET state='archived' WHERE binding=?1 AND file_id=?2 AND state!='acked' AND operation_id!=?3",params![binding,revision.file_id,operation])?;
+        if let Some(through_revision) = primary_revision {
+            Self::archive_resolution_jobs(
+                &tx,
+                binding,
+                &revision.file_id,
+                through_revision,
+                &operation,
+            )?;
+        }
         tx.execute(
             "UPDATE sync_conflicts SET state='resolved' WHERE binding=?1 AND sequence=?2",
             params![binding, sequence],
@@ -438,6 +474,31 @@ impl Workspace {
         guard.commit(tx)?;
         Ok(())
     }
+    fn archive_resolution_jobs(
+        tx: &rusqlite::Transaction<'_>,
+        binding: &str,
+        file_id: &str,
+        through_revision: i64,
+        primary_operation: &str,
+    ) -> Result<()> {
+        tx.execute(
+            "UPDATE outbox SET state='archived'
+             WHERE file_id=?1 AND revision<=?2 AND operation_id!=?3
+               AND state IN ('pending','queued')",
+            params![file_id, through_revision, primary_operation],
+        )?;
+        // Jobs inherit the local revision from their original outbox row.
+        tx.execute(
+            "UPDATE sync_jobs SET state='archived'
+             WHERE binding=?1 AND file_id=?2 AND state!='acked' AND operation_id!=?4
+               AND operation_id IN (
+                   SELECT operation_id FROM outbox WHERE file_id=?2 AND revision<=?3
+               )",
+            params![binding, file_id, through_revision, primary_operation],
+        )?;
+        Ok(())
+    }
+
     fn sync_resolution_write(
         &mut self,
         path: &str,
