@@ -338,6 +338,77 @@ fn sync_inbox_accepted_conflict_keeps_both_payloads_and_original_local_queue_bef
 }
 
 #[test]
+fn sync_inbox_keeps_committed_move_conflict_after_local_revert() {
+    let (root, mut ws, binding) = setup();
+    let file_id = Uuid::new_v4().to_string();
+    let old = b"original body";
+    let local = b"local edit after move";
+    let remote = b"new remote body";
+    let target = "nested/note.md";
+    let previous = revision(&file_id, "note.md", old, 1);
+    stage(&mut ws, &binding, &previous, old);
+    assert!(ws.sync_apply_pending(&binding.id).unwrap());
+
+    let incoming = revision(&file_id, target, remote, 2);
+    stage(&mut ws, &binding, &incoming, remote);
+    let original_ids = ids(&ws, &binding, 2);
+    ws.mutate_with_origin(
+        "rename",
+        "note.md",
+        target,
+        previous.hash.as_deref().unwrap(),
+        &original_ids.1,
+        "remote",
+    )
+    .unwrap();
+    let target_path = root.path().join(target);
+    fs::write(&target_path, local).unwrap();
+    let stop = StopAfter {
+        commits: Cell::new(0),
+        after: 1,
+    };
+    assert_eq!(
+        ws.sync_apply_pending_checked(&binding.id, &stop)
+            .unwrap_err()
+            .code,
+        "SYNC_FOREGROUND_CHANGED"
+    );
+    assert_eq!(ws.sync_binding().unwrap().unwrap().cursor, 1);
+
+    fs::write(&target_path, old).unwrap();
+    drop(ws);
+    let mut ws = Workspace::open(root.path()).unwrap();
+    assert!(ws.sync_apply_pending(&binding.id).unwrap());
+    assert!(!ws.sync_apply_pending(&binding.id).unwrap());
+    assert_eq!(ws.sync_binding().unwrap().unwrap().cursor, 2);
+    assert_eq!(ids(&ws, &binding, 2), original_ids);
+    assert!(ws.operation(&original_ids.0).unwrap().is_none());
+    assert_eq!(fs::read(target_path).unwrap(), old);
+    assert_eq!(ws.entry(target).unwrap().unwrap().file_id, file_id);
+    assert_eq!(rows(&ws, "outbox"), 0);
+    let (inbox_state, conflict_state, local_hash): (String, String, String) = ws
+        .db
+        .query_row(
+            "SELECT i.state,c.state,c.local_hash FROM sync_inbox i JOIN sync_conflicts c \
+             ON c.binding=i.binding AND c.sequence=i.sequence WHERE i.binding=?1 AND i.sequence=2",
+            [&binding.id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(inbox_state, "conflict");
+    assert_eq!(conflict_state, "open");
+    assert_eq!(local_hash, hash(local));
+    assert_eq!(
+        fs::read(ws.sync_spool(&local_hash).unwrap()).unwrap(),
+        local
+    );
+    assert_eq!(
+        fs::read(ws.sync_spool(incoming.hash.as_deref().unwrap()).unwrap()).unwrap(),
+        remote
+    );
+}
+
+#[test]
 fn sync_inbox_rejects_an_unfrozen_local_operation_before_ack() {
     let (_root, mut ws, binding) = setup();
     let operation = Uuid::new_v4().to_string();

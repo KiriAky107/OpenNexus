@@ -296,6 +296,22 @@ impl Workspace {
             self.sync_finish_checked(binding, &revision, "excluded", guard)?;
             return Ok(true);
         }
+        let existing_conflict: Option<(String, String, String)> = self
+            .db
+            .query_row(
+                "SELECT file_id,remote,state FROM sync_conflicts WHERE binding=?1 AND sequence=?2",
+                params![binding, revision.sequence],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some((file_id, remote, state)) = existing_conflict {
+            if file_id != revision.file_id || remote != encoded || state != "open" {
+                return Err(HostError::new("SYNC_CONFLICT_CHANGED"));
+            }
+            // The conflict commit can survive a stop before the cursor commit.
+            self.sync_finish_checked(binding, &revision, "conflict", guard)?;
+            return Ok(true);
+        }
         let own: Option<Job> = self.db.query_row("SELECT binding,operation_id,file_id,path,hash,size,operation,state,base_revision,upload_id FROM sync_jobs WHERE binding=?1 AND operation_id=?2", params![binding,revision.operation_id], |r| {
             Ok(Job { binding:r.get(0)?,operation_id:r.get(1)?,file_id:r.get(2)?,path:r.get(3)?,hash:r.get(4)?,size:r.get(5)?,operation:r.get(6)?,state:r.get(7)?,base_revision:r.get(8)?,upload_id:r.get(9)? })
         }).optional()?;
