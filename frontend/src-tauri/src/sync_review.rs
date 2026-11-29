@@ -423,7 +423,7 @@ impl Workspace {
             params![binding, sequence],
             |row| row.get(0),
         )?;
-        if frozen {
+        let receipt = if frozen {
             let saved: Option<(String,String,String,String)> = self.db.query_row(
                 "SELECT fingerprint,expected,choice,destination FROM sync_review_receipts WHERE binding=?1 AND sequence=?2",
                 params![binding,sequence],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional()?;
@@ -437,14 +437,12 @@ impl Workspace {
             {
                 return Err(HostError::new("SYNC_RESOLUTION_CHANGED"));
             }
+            None
         } else {
             let review = self.sync_conflict_review_checked(binding, sequence, guard)?;
             if review.fingerprint != fingerprint || review.local.hash != expected {
                 return Err(HostError::new("SYNC_CONFLICT_CHANGED"));
             }
-            // Before any file changes, persist the exact reviewed decision.
-            // If publication fails no resolution is created. A lost reply can
-            // resume the original operation; it cannot approve another choice.
             let guards: Vec<ReviewGuard> = std::iter::once(ReviewGuard {
                 path: review.local_path,
                 file_id: review.local_file_id,
@@ -458,13 +456,15 @@ impl Workspace {
             .collect();
             let guards = serde_json::to_string(&guards)
                 .map_err(|_| HostError::new("SYNC_RESPONSE_INVALID"))?;
-            guard.check()?;
-            let tx = self.db.transaction()?;
-            tx.execute("INSERT INTO sync_review_receipts VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(binding,sequence) DO UPDATE SET fingerprint=excluded.fingerprint,expected=excluded.expected,choice=excluded.choice,destination=excluded.destination,guards=excluded.guards",
-                params![binding,sequence,fingerprint,expected,choice,destination,guards])?;
-            guard.commit(tx)?;
-        }
-        self.sync_resolve_checked(binding, sequence, choice, destination, expected, guard)
+            Some((fingerprint, guards))
+        };
+        self.sync_resolve_with_receipt_checked(
+            binding,
+            sequence,
+            (choice, destination, expected),
+            receipt,
+            guard,
+        )
     }
 
     /// Only this decision's committed journal phases may change the reviewed

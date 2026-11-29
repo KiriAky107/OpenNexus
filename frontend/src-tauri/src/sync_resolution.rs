@@ -51,6 +51,23 @@ impl Workspace {
         expected: &str,
         guard: &impl CommitGuard,
     ) -> Result<()> {
+        self.sync_resolve_with_receipt_checked(
+            binding,
+            sequence,
+            (choice, destination, expected),
+            None,
+            guard,
+        )
+    }
+    pub(crate) fn sync_resolve_with_receipt_checked(
+        &mut self,
+        binding: &str,
+        sequence: i64,
+        decision: (&str, &str, &str),
+        receipt: Option<(&str, String)>,
+        guard: &impl CommitGuard,
+    ) -> Result<()> {
+        let (choice, destination, expected) = decision;
         let check = || guard.check();
         check()?;
         self.check_binding(binding)?;
@@ -117,6 +134,12 @@ impl Workspace {
             }
             check()?;
             let tx = self.db.transaction()?;
+            if let Some((fingerprint, guards)) = receipt {
+                // A receipt left by an older version can be replaced only with
+                // a fresh review and the first numbered decision, atomically.
+                tx.execute("INSERT INTO sync_review_receipts VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(binding,sequence) DO UPDATE SET fingerprint=excluded.fingerprint,expected=excluded.expected,choice=excluded.choice,destination=excluded.destination,guards=excluded.guards",
+                    params![binding,sequence,fingerprint,expected,choice,destination,guards])?;
+            }
             tx.execute(
                 "INSERT INTO sync_resolutions (binding,sequence,choice,destination,expected,operation_id,rename_id,copy_id,state,retire_id,restore_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'pending',?9,?10)",
                 params![

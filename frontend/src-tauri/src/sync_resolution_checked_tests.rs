@@ -131,6 +131,32 @@ fn sync_resolution_refused_decision_or_review_receipt_leaves_no_file_intent() {
 }
 
 #[test]
+fn sync_resolution_numbered_intent_failure_rolls_back_review_receipt() {
+    let (root, mut ws, binding, _) = fixture(b"local");
+    let review = ws.sync_conflict_review(&binding, 2).unwrap();
+    ws.db
+        .execute_batch(
+            "CREATE TRIGGER refuse_numbered_intent BEFORE INSERT ON sync_resolutions
+             BEGIN SELECT RAISE(ABORT,'refused fixture intent'); END;",
+        )
+        .unwrap();
+    let before = rows(&ws, "operations");
+    assert!(ws
+        .sync_resolve_reviewed_checked(
+            &binding,
+            2,
+            ("copy", "copy.md", &review.local.hash, &review.fingerprint),
+            &UnscopedCommit,
+        )
+        .is_err());
+    assert_eq!(rows(&ws, "sync_review_receipts"), 0);
+    assert_eq!(rows(&ws, "sync_resolutions"), 0);
+    assert_eq!(rows(&ws, "operations"), before);
+    assert_eq!(fs::read(root.path().join("original.md")).unwrap(), b"local");
+    assert!(!root.path().join("copy.md").exists());
+}
+
+#[test]
 fn sync_resolution_review_cancels_between_chunks_without_changing_original_state() {
     struct Cancel(Cell<usize>);
     impl CommitGuard for Cancel {
@@ -316,7 +342,7 @@ fn sync_resolution_accepted_replace_preserves_later_same_file_save_on_resume() {
 
 #[test]
 fn sync_resolution_reviewed_collision_resumes_each_accepted_phase_without_new_decision() {
-    for limit in 2..=6 {
+    for limit in 1..=5 {
         let (root, mut ws, binding, mut remote) = fixture(b"local");
         ws.write("target.md", "", b"occupant", "local").unwrap();
         remote.sequence = 3;
@@ -380,7 +406,7 @@ fn sync_resolution_partial_review_still_refuses_later_human_source_changes() {
             &binding,
             2,
             ("copy", "copy.md", &review.local.hash, &review.fingerprint),
-            &StopAfter::new(3)
+            &StopAfter::new(2)
         )
         .unwrap_err()
         .code,
