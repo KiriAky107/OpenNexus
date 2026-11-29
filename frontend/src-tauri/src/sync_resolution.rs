@@ -263,14 +263,23 @@ impl Workspace {
                 return Err(HostError::new("REVISION_CONFLICT"));
             }
             if choice == "copy" {
-                let size = fs::metadata(self.sync_spool(&expected)?)?.len();
-                self.sync_resolution_write(
-                    &destination,
-                    "",
-                    (&expected, size),
-                    ("local", &copy, None),
-                    guard,
-                )?;
+                let preserved = match self.operation(&copy)? {
+                    Some(receipt) if receipt["state"] == "committed" => {
+                        serde_json::from_value(receipt["result"].clone())
+                            .map_err(|_| HostError::new("SYNC_RESOLUTION_CHANGED"))?
+                    }
+                    _ => {
+                        let size = fs::metadata(self.sync_spool(&expected)?)?.len();
+                        self.sync_resolution_write(
+                            &destination,
+                            "",
+                            (&expected, size),
+                            ("local", &copy, None),
+                            guard,
+                        )?
+                    }
+                };
+                self.sync_check_resolution_copy(&preserved, &destination, &expected, &check)?;
             }
             let target_collision = target_retired
                 || (path == revision.path
@@ -529,7 +538,7 @@ impl Workspace {
         payload: (&str, u64),
         original: (&str, &str, Option<&str>),
         guard: &impl CommitGuard,
-    ) -> Result<()> {
+    ) -> Result<Entry> {
         let (origin, operation, identity) = original;
         let prepared = self.prepare_write_checked(
             path,
@@ -542,8 +551,7 @@ impl Workspace {
             operation,
             (identity, &|| guard.check()),
         )?;
-        prepared.accept_guarded(guard)?.complete()?;
-        Ok(())
+        prepared.accept_guarded(guard)?.complete()
     }
     fn sync_resolution_mutate(
         &mut self,

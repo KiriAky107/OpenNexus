@@ -431,6 +431,59 @@ fn sync_resolution_partial_review_still_refuses_later_human_source_changes() {
 }
 
 #[test]
+fn sync_resolution_does_not_replace_original_after_preserved_copy_changes() {
+    for alteration in ["missing", "edited", "other_id"] {
+        let (root, mut ws, binding, _) = fixture(b"local");
+        let review = ws.sync_conflict_review(&binding, 2).unwrap();
+        assert_eq!(
+            ws.sync_resolve_reviewed_checked(
+                &binding,
+                2,
+                ("copy", "copy.md", &review.local.hash, &review.fingerprint),
+                &StopAfter::new(2)
+            )
+            .unwrap_err()
+            .code,
+            "SYNC_FOREGROUND_CHANGED"
+        );
+        let original = ids(&ws, &binding, 2);
+        let receipt = ws.operation(&original[2]).unwrap().unwrap();
+        assert_eq!(receipt["state"], "committed");
+        let copy_path = root.path().join("copy.md");
+        match alteration {
+            "missing" => fs::remove_file(&copy_path).unwrap(),
+            "edited" => fs::write(&copy_path, b"human edited the copy").unwrap(),
+            "other_id" => {
+                ws.db
+                    .execute(
+                        "UPDATE files SET id=?1 WHERE path='copy.md'",
+                        [Uuid::new_v4().to_string()],
+                    )
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let copy_before = fs::read(&copy_path).ok();
+        let copy_id = ws.entry("copy.md").unwrap().unwrap().file_id;
+        let outbox = rows(&ws, "outbox");
+        assert_eq!(
+            ws.sync_resume_resolutions_checked(&binding, &UnscopedCommit)
+                .unwrap_err()
+                .code,
+            "SYNC_CONFLICT_CHANGED"
+        );
+        assert_eq!(state(&ws, &binding, 2), "pending");
+        assert_eq!(ids(&ws, &binding, 2), original);
+        assert_eq!(ws.operation(&original[2]).unwrap().unwrap(), receipt);
+        assert!(ws.operation(&original[0]).unwrap().is_none());
+        assert_eq!(rows(&ws, "outbox"), outbox);
+        assert_eq!(fs::read(root.path().join("original.md")).unwrap(), b"local");
+        assert_eq!(fs::read(copy_path).ok(), copy_before);
+        assert_eq!(ws.entry("copy.md").unwrap().unwrap().file_id, copy_id);
+    }
+}
+
+#[test]
 fn sync_resolution_local_delete_intent_is_guarded_and_keeps_original_receipt_on_reopen() {
     let (root, mut ws, binding, mut remote) = fixture(b"local");
     // Finish the first conflict, then a local delete conflicts with a new remote put.

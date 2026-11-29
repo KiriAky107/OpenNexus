@@ -467,6 +467,28 @@ impl Workspace {
         )
     }
 
+    pub(crate) fn sync_check_resolution_copy(
+        &self,
+        copy: &Entry,
+        destination: &str,
+        expected: &str,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        check()?;
+        if copy.path != destination || copy.hash != expected || copy.deleted || copy.is_folder {
+            return Err(HostError::new("SYNC_RESOLUTION_CHANGED"));
+        }
+        self.resolve(destination)?;
+        let current = read_checked(&self.root, destination, false, true, check)?;
+        if !current.exists
+            || current.hash != copy.hash
+            || self.sync_review_file_id(destination)?.as_deref() != Some(copy.file_id.as_str())
+        {
+            return Err(HostError::new("SYNC_CONFLICT_CHANGED"));
+        }
+        check()
+    }
+
     /// Only this decision's committed journal phases may change the reviewed
     /// paths. A partial retry must still protect every later human edit.
     pub(crate) fn sync_check_review_paths_checked(
