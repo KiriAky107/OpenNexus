@@ -420,7 +420,7 @@ fn sync_resolution_copy_cannot_claim_the_occupants_alternate_restore_path() {
     let occupant = RemoteRevision {
         sequence: 2,
         file_id: Uuid::new_v4().to_string(),
-        path: "notes/Résumé.md".into(),
+        path: "notes/Résumé.md/part.md".into(),
         hash: Some(ws.sync_store_bytes(b"recreated content").unwrap()),
         size: 17,
         operation_id: Uuid::new_v4().to_string(),
@@ -435,6 +435,8 @@ fn sync_resolution_copy_cannot_claim_the_occupants_alternate_restore_path() {
         occupant.hash.as_deref().unwrap(),
     )
     .unwrap();
+    let restore_parent = root.path().join("notes/Résumé.md");
+    fs::remove_dir(&restore_parent).unwrap();
     incoming.sequence = 3;
     incoming.base_revision = 1;
     incoming.operation = "delete".into();
@@ -458,8 +460,12 @@ fn sync_resolution_copy_cannot_claim_the_occupants_alternate_restore_path() {
     let before = tables.map(|table| rows(&ws, table));
     for destination in [
         occupant.path.as_str(),
-        "notes//RÉSUMÉ.md",
+        "notes//RÉSUMÉ.md/part.md",
+        "notes/Re\u{301}sume\u{301}.md/part.md",
+        "notes/Résumé.md",
         "notes/Re\u{301}sume\u{301}.md",
+        "notes/Résumé.md/part.md/nested-copy.md",
+        "notes/RÉSUMÉ.md/PART.md/nested-copy.md",
     ] {
         let guard = StopAfter::new(usize::MAX);
         assert_eq!(
@@ -476,6 +482,7 @@ fn sync_resolution_copy_cannot_claim_the_occupants_alternate_restore_path() {
         assert_eq!(guard.commits.get(), 0);
         assert_eq!(tables.map(|table| rows(&ws, table)), before);
         assert!(!root.path().join(destination).exists());
+        assert!(!restore_parent.exists());
         assert_eq!(
             ws.read(&incoming.path).unwrap().entry.file_id,
             occupant.file_id
@@ -486,15 +493,11 @@ fn sync_resolution_copy_cannot_claim_the_occupants_alternate_restore_path() {
         );
     }
 
+    let sibling = "notes/Résumé.md/part.md-copy.md";
     ws.sync_resolve_reviewed_checked(
         &binding,
         3,
-        (
-            "copy",
-            "notes/saved-copy.md",
-            &review.local.hash,
-            &review.fingerprint,
-        ),
+        ("copy", sibling, &review.local.hash, &review.fingerprint),
         &UnscopedCommit,
     )
     .unwrap();
@@ -503,10 +506,7 @@ fn sync_resolution_copy_cannot_claim_the_occupants_alternate_restore_path() {
     let restored = ws.read(&occupant.path).unwrap();
     assert_eq!(restored.entry.file_id, occupant.file_id);
     assert_eq!(restored.content, "recreated content");
-    assert_eq!(
-        ws.read("notes/saved-copy.md").unwrap().content,
-        "recreated content"
-    );
+    assert_eq!(ws.read(sibling).unwrap().content, "recreated content");
 }
 
 #[test]

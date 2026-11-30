@@ -6,10 +6,31 @@ use crate::{
     workspace::{Entry, HostError, Result, Workspace},
 };
 use rusqlite::{params, OptionalExtension};
-use std::fs;
+use std::{fs, path::Path};
 use unicode_casefold::UnicodeCaseFold;
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
+
+fn copy_overlaps_restore_path(copy: &Path, restore: &Path) -> bool {
+    if copy.starts_with(restore) || restore.starts_with(copy) {
+        return true;
+    }
+    // Both paths may be absent. Compare equivalent portable spellings by component.
+    let copy = copy
+        .to_string_lossy()
+        .nfc()
+        .case_fold()
+        .nfc()
+        .collect::<String>();
+    let restore = restore
+        .to_string_lossy()
+        .nfc()
+        .case_fold()
+        .nfc()
+        .collect::<String>();
+    Path::new(&copy).starts_with(Path::new(&restore))
+        || Path::new(&restore).starts_with(Path::new(&copy))
+}
 
 impl Workspace {
     pub(crate) fn sync_conflict_local_path(&self, revision: &RemoteRevision) -> Result<String> {
@@ -148,16 +169,7 @@ impl Workspace {
                 };
                 if let Some((restore_path, _)) = restore_head {
                     let restore_path = self.resolve(&restore_path)?;
-                    // The copy path does not exist yet. Reserve equivalent
-                    // spellings in the portable sync namespace as well.
-                    if copy_path == restore_path
-                        || copy_path
-                            .to_string_lossy()
-                            .nfc()
-                            .case_fold()
-                            .nfc()
-                            .eq(restore_path.to_string_lossy().nfc().case_fold().nfc())
-                    {
+                    if copy_overlaps_restore_path(&copy_path, &restore_path) {
                         return Err(HostError::new("PATH_CONFLICT"));
                     }
                 }
