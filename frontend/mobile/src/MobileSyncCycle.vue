@@ -12,7 +12,10 @@ import type { Resolution, SyncTarget } from './syncCycleTypes'
 const props = defineProps<{ target: SyncTarget }>()
 const emit = defineEmits<{ busy: [value: boolean] }>()
 const session = createCycleSession(mobileSyncCycle), state = session.state
-const confirmation = ref<{ kind: 'new' | 'resume'; frozen: Resolution } | null>(null), destination = ref(''), listenerError = ref(false)
+type Confirmation =
+  | { kind: 'new'; frozen: Resolution; deletesRecreatedPath: boolean }
+  | { kind: 'resume'; frozen: Resolution }
+const confirmation = ref<Confirmation | null>(null), destination = ref(''), listenerError = ref(false)
 const blocked = computed(() => state.busy || state.cycling || state.stopping)
 const attempts = computed(() => state.attemptPage?.items ?? state.status?.attempts ?? [])
 const sameContentDifferentFiles = computed(() => {
@@ -21,6 +24,22 @@ const sameContentDifferentFiles = computed(() => {
     && review.local_path === review.remote.path && review.local.exists && review.incoming.exists
     && !!review.local.hash && review.local.hash === review.incoming.hash
 })
+const deletesRecreatedPath = computed(() => {
+  const review = state.review
+  return !!review && !!review.local_file_id && review.local_file_id !== review.file_id
+    && review.local_path === review.remote.path && review.local.exists
+    && review.remote.operation === 'delete' && !review.incoming.exists
+})
+function recreatedPathEffect(choice: Resolution['choice']) {
+  switch (choice) {
+    case 'local':
+      return t('在原路径保留本地正文，并使用远端已删除文件的编号。', 'Keep the local content at the original path under the deleted remote file’s ID.')
+    case 'remote':
+      return t('将当前本地文件从原路径移入本地回收位置。', 'Move the current file from the original path to local recovery storage.')
+    case 'copy':
+      return t('先把本地正文保存到指定副本路径，再从原路径移除当前文件。', 'Save the local content at the chosen copy path, then remove the current file from the original path.')
+  }
+}
 const identity = computed(() => JSON.stringify([props.target.vault_id, props.target.binding_id, props.target.expected.revision,
   props.target.expected.operation_id, props.target.expected.generation, props.target.expected.endpoint, props.target.expected.account]))
 function choiceLabel(value: Resolution['choice']) {
@@ -49,7 +68,7 @@ watch(blocked, value => emit('busy', value), { flush: 'sync' })
 function close() { if (!confirmation.value) return false; confirmation.value = null; return true }
 function freeze(choice: Resolution['choice']) {
   const frozen = session.freeze(choice, destination.value)
-  if (frozen) confirmation.value = { kind: 'new', frozen }
+  if (frozen) confirmation.value = { kind: 'new', frozen, deletesRecreatedPath: deletesRecreatedPath.value }
 }
 function resume() {
   if (state.original && state.originalChecked) confirmation.value = { kind: 'resume', frozen: JSON.parse(JSON.stringify(state.original)) as Resolution }
@@ -118,6 +137,12 @@ defineExpose({ handleBack: close })
     <section v-if="state.review" class="review">
       <h4>{{ state.review.local_path }}</h4>
       <p v-if="sameContentDifferentFiles">{{ t('两边内容相同，文件编号不同，仍需选择。原路径会使用远端文件编号。「保留本地」保留本地内容，「采用远端」使用远端版本。「另存本地副本并采用远端」还会在指定路径保存一份本地内容。', 'The contents match and the file IDs differ. The original path will use the remote file ID. Keep local keeps the local content. Use remote uses the remote version. Save local copy and use remote also saves a copy of the local content at the path you enter.') }}</p>
+      <template v-if="deletesRecreatedPath">
+        <p>{{ t('远端删除的是旧文件，目前此路径上是另一个本地文件。其他路径中的版本可能仍会保留。', 'The remote deletion applies to an older file. A different local file now uses this path. A version at another path may still be kept.') }}</p>
+        <ul>
+          <li v-for="choice in (['local', 'remote', 'copy'] as const)" :key="choice"><strong>{{ choiceLabel(choice) }}</strong> {{ recreatedPathEffect(choice) }}</li>
+        </ul>
+      </template>
       <SyncConflictContent :review="state.review" />
       <p>{{ t('应用前会重新核对正文和摘要。草稿不会作为已保存内容上传，也不会因同步被丢弃。', 'Content and hashes are checked again before applying. Drafts are neither uploaded as saved content nor discarded by sync.') }}</p>
       <div class="actions"><button class="button-secondary" :disabled="blocked" @click="freeze('local')">{{ t('保留本地', 'Keep local') }}</button><button class="button-secondary" :disabled="blocked" @click="freeze('remote')">{{ t('采用远端', 'Use remote') }}</button></div>
@@ -135,7 +160,9 @@ defineExpose({ handleBack: close })
     </section>
     <AppDialog v-if="confirmation" :label="t('审核同步冲突决策', 'Review sync conflict decision')" @close="close"><section class="modal-card confirmation">
       <h3>{{ t('审核同步冲突决策', 'Review sync conflict decision') }}</h3>
-      <p>{{ confirmation.kind === 'resume' ? t('只继续已读取的原决策和原内容，不替换编号或重新批准其他内容。', 'Continue only the read original decision and content, preserving IDs without approving other content.') : t('采用远端会替换已保存的本地内容。请核对本次选择、目标路径和已审核摘要。', 'Using remote replaces the saved local content. Check this choice, destination and reviewed digest.') }}</p>
+      <p v-if="confirmation.kind === 'resume'">{{ t('只继续已读取的原决策和原内容，不替换编号或重新批准其他内容。', 'Continue only the read original decision and content, preserving IDs without approving other content.') }}</p>
+      <p v-else-if="confirmation.deletesRecreatedPath">{{ recreatedPathEffect(confirmation.frozen.choice) }}</p>
+      <p v-else>{{ t('采用远端会替换已保存的本地内容。请核对本次选择、目标路径和已审核摘要。', 'Using remote replaces the saved local content. Check this choice, destination and reviewed digest.') }}</p>
       <dl><dt>{{ t('服务', 'Service') }}</dt><dd>{{ confirmation.frozen.target.expected.endpoint }}</dd><dt>{{ t('账户', 'Account') }}</dt><dd>{{ confirmation.frozen.target.expected.account }}</dd><dt>{{ t('选择', 'Choice') }}</dt><dd>{{ choiceLabel(confirmation.frozen.choice) }}</dd><dt>{{ t('副本路径', 'Copy path') }}</dt><dd>{{ confirmation.frozen.destination || '—' }}</dd><dt>{{ t('远端序号', 'Remote sequence') }}</dt><dd>{{ confirmation.frozen.sequence }}</dd><dt>{{ t('审核摘要', 'Review digest') }}</dt><dd><code>{{ confirmation.frozen.fingerprint }}</code></dd></dl>
       <div class="actions"><button class="button-secondary" @click="close">{{ t('取消', 'Cancel') }}</button><button class="button-primary" :disabled="blocked" @click="confirm">{{ t('确认此原内容', 'Confirm this original content') }}</button></div>
     </section></AppDialog>
@@ -143,7 +170,7 @@ defineExpose({ handleBack: close })
 </template>
 <style scoped>
 .mobile-sync-cycle,.records,.review,.confirmation { display:grid; gap:var(--space-sm); min-width:0; }
-h3,h4,p { margin:0; }
+h3,h4,p,ul { margin:0; }
 .records article,.review { padding:var(--space-md); border:1px solid var(--color-border-default); border-radius:var(--radius-md); background:var(--color-background-secondary); }
 .records article { display:grid; gap:var(--space-sm); }
 .actions { display:flex; flex-wrap:wrap; gap:8px; }

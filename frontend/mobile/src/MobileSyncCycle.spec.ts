@@ -77,9 +77,54 @@ it('explains matching content with different file identities before the user cho
   expect(vi.mocked(mobileSyncCycle).mock.calls.map(([command]) => command.action === 'run' && command.request.action)).toEqual(['status', 'decision', 'review'])
 })
 
+it('explains the effect of each recreated-path deletion choice before confirmation', async () => {
+  const base = vi.mocked(mobileSyncCycle).getMockImplementation()!
+  vi.mocked(mobileSyncCycle).mockImplementation(async command => {
+    const reply = await base(command)
+    if (reply.kind !== 'result') return reply
+    if (reply.response.kind === 'status') {
+      const snapshot = reply.response.status
+      return { kind: 'result', response: { kind: 'status', status: {
+        ...snapshot, conflicts: snapshot.conflicts.map(item => ({
+          ...item, remote: { ...item.remote, operation: 'delete', hash: null, size: 0 },
+        })),
+      } } }
+    }
+    if (reply.response.kind !== 'review') return reply
+    const review = reply.response.review
+    return { kind: 'result', response: { kind: 'review', review: {
+      ...review, local_file_id: ids[5]!, remote: { ...review.remote, operation: 'delete' },
+      incoming: { exists: false, text: null, hash: '', byte_size: 0, preview_bytes: 0, truncated: false },
+    } } }
+  })
+  wrapper = mount(MobileSyncCycle, { props: { target } }); await flushPromises()
+  await button('读取原决策与正文差异')
+  expect(wrapper.text()).toContain('远端删除的是旧文件，目前此路径上是另一个本地文件。')
+  expect(wrapper.text()).toContain('其他路径中的版本可能仍会保留。')
+  const choices = [
+    ['保留本地', '在原路径保留本地正文，并使用远端已删除文件的编号。'],
+    ['采用远端', '将当前本地文件从原路径移入本地回收位置。'],
+    ['另存本地副本并采用远端', '先把本地正文保存到指定副本路径，再从原路径移除当前文件。'],
+  ] as const
+  expect(wrapper.get('.review').findAll('li').map(item => item.text())).toEqual(choices.map(([label, effect]) => label + ' ' + effect))
+  await wrapper.get('input').setValue('notes/copy.md')
+  for (const [label, effect] of choices) {
+    await button(label)
+    expect(wrapper.get('dialog').get('p').text()).toBe(effect)
+    if (label === choices[2][0]) expect(wrapper.get('dialog').text()).toContain('notes/copy.md')
+    await button('取消')
+  }
+  await button('采用远端')
+  appLocale.value = 'en'; await flushPromises()
+  expect(wrapper.get('dialog').get('p').text()).toBe('Move the current file from the original path to local recovery storage.')
+  expect(wrapper.text()).toContain('A version at another path may still be kept.')
+  expect(vi.mocked(mobileSyncCycle).mock.calls.map(([command]) => command.action === 'run' && command.request.action)).toEqual(['status', 'decision', 'review'])
+})
+
 it('keeps frozen body across language changes and reads a lost original before explicit retry', async () => {
   wrapper = mount(MobileSyncCycle, { props: { target } }); await flushPromises()
   await button('读取原决策与正文差异'); await button('采用远端')
+  expect(wrapper.get('dialog').get('p').text()).toBe('采用远端会替换已保存的本地内容。请核对本次选择、目标路径和已审核摘要。')
   const codes = wrapper.get('dialog').findAll('code').map(node => node.text()), calls = vi.mocked(mobileSyncCycle).mock.calls.length
   appLocale.value = 'en'; await flushPromises()
   expect(wrapper.get('dialog').text()).toContain('Confirm this original content')
