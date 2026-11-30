@@ -398,6 +398,118 @@ fn sync_resolution_reviewed_collision_resumes_each_accepted_phase_without_new_de
 }
 
 #[test]
+fn sync_resolution_copy_cannot_claim_the_occupants_alternate_restore_path() {
+    let root = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::open(root.path()).unwrap();
+    let binding = ws
+        .sync_bind_download("https://sync.example/", "remote-vault", "account")
+        .unwrap()
+        .id;
+    let mut incoming = RemoteRevision {
+        vault_id: "remote-vault".into(),
+        sequence: 1,
+        file_id: Uuid::new_v4().to_string(),
+        base_revision: 0,
+        path: "notes/original.md".into(),
+        operation: "put".into(),
+        hash: Some(ws.sync_store_bytes(b"old content").unwrap()),
+        size: 11,
+        operation_id: Uuid::new_v4().to_string(),
+    };
+    receive(&mut ws, &binding, &incoming);
+    let occupant = RemoteRevision {
+        sequence: 2,
+        file_id: Uuid::new_v4().to_string(),
+        path: "notes/Résumé.md".into(),
+        hash: Some(ws.sync_store_bytes(b"recreated content").unwrap()),
+        size: 17,
+        operation_id: Uuid::new_v4().to_string(),
+        ..incoming.clone()
+    };
+    receive(&mut ws, &binding, &occupant);
+    ws.delete(&incoming.path, incoming.hash.as_deref().unwrap())
+        .unwrap();
+    ws.rename(
+        &occupant.path,
+        &incoming.path,
+        occupant.hash.as_deref().unwrap(),
+    )
+    .unwrap();
+    incoming.sequence = 3;
+    incoming.base_revision = 1;
+    incoming.operation = "delete".into();
+    incoming.hash = None;
+    incoming.size = 0;
+    incoming.operation_id = Uuid::new_v4().to_string();
+    receive(&mut ws, &binding, &incoming);
+
+    let review = ws.sync_conflict_review(&binding, 3).unwrap();
+    assert_eq!(
+        review.local_file_id.as_deref(),
+        Some(occupant.file_id.as_str())
+    );
+    assert!(!root.path().join(&occupant.path).exists());
+    let tables = [
+        "operations",
+        "outbox",
+        "sync_resolutions",
+        "sync_review_receipts",
+    ];
+    let before = tables.map(|table| rows(&ws, table));
+    for destination in [
+        occupant.path.as_str(),
+        "notes//RÉSUMÉ.md",
+        "notes/Re\u{301}sume\u{301}.md",
+    ] {
+        let guard = StopAfter::new(usize::MAX);
+        assert_eq!(
+            ws.sync_resolve_reviewed_checked(
+                &binding,
+                3,
+                ("copy", destination, &review.local.hash, &review.fingerprint),
+                &guard,
+            )
+            .unwrap_err()
+            .code,
+            "PATH_CONFLICT"
+        );
+        assert_eq!(guard.commits.get(), 0);
+        assert_eq!(tables.map(|table| rows(&ws, table)), before);
+        assert!(!root.path().join(destination).exists());
+        assert_eq!(
+            ws.read(&incoming.path).unwrap().entry.file_id,
+            occupant.file_id
+        );
+        assert_eq!(
+            fs::read(root.path().join(&incoming.path)).unwrap(),
+            b"recreated content"
+        );
+    }
+
+    ws.sync_resolve_reviewed_checked(
+        &binding,
+        3,
+        (
+            "copy",
+            "notes/saved-copy.md",
+            &review.local.hash,
+            &review.fingerprint,
+        ),
+        &UnscopedCommit,
+    )
+    .unwrap();
+    assert_eq!(state(&ws, &binding, 3), "completed");
+    assert!(!root.path().join(&incoming.path).exists());
+    let restored = ws.read(&occupant.path).unwrap();
+    assert_eq!(restored.entry.file_id, occupant.file_id);
+    assert_eq!(restored.content, "recreated content");
+    assert_eq!(
+        ws.read("notes/saved-copy.md").unwrap().content,
+        "recreated content"
+    );
+}
+
+#[test]
 fn sync_resolution_partial_review_still_refuses_later_human_source_changes() {
     let (root, mut ws, binding, _) = fixture(b"local");
     let review = ws.sync_conflict_review(&binding, 2).unwrap();

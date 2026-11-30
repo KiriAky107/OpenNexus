@@ -7,6 +7,8 @@ use crate::{
 };
 use rusqlite::{params, OptionalExtension};
 use std::fs;
+use unicode_casefold::UnicodeCaseFold;
+use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 impl Workspace {
@@ -99,8 +101,11 @@ impl Workspace {
                 return Err(HostError::new("SYNC_RESOLUTION_CHANGED"));
             }
         } else {
-            let stored_path: String = self.db.query_row("SELECT local_path FROM sync_conflicts WHERE binding=?1 AND sequence=?2 AND state='open'",params![binding,sequence],|r| r.get(0))?;
-            let path = stored_path;
+            let (path, remote): (String, String) = self.db.query_row(
+                "SELECT local_path,remote FROM sync_conflicts WHERE binding=?1 AND sequence=?2 AND state='open'",
+                params![binding, sequence],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
             let source = self.resolve(&path)?;
             let current = if source.is_file() {
                 let digest = crate::payloads::hash_file_checked(&source, &check)?;
@@ -113,11 +118,48 @@ impl Workspace {
                 return Err(HostError::new("REVISION_CONFLICT"));
             }
             if choice == "copy" {
-                if current.is_empty() || self.resolve(destination)?.exists() {
+                if current.is_empty() {
+                    return Err(HostError::new("PATH_CONFLICT"));
+                }
+                let copy_path = self.resolve(destination)?;
+                if copy_path.exists() {
                     return Err(HostError::new("PATH_CONFLICT"));
                 }
                 if !crate::sync_discovery::allowed(destination) {
                     return Err(HostError::new("SYNC_PATH_DENIED"));
+                }
+                let revision: RemoteRevision = serde_json::from_str(&remote)
+                    .map_err(|_| HostError::new("SYNC_RESPONSE_INVALID"))?;
+                let restore_head = if path == revision.path {
+                    match self.entry(&path)? {
+                        Some(occupant)
+                            if !occupant.deleted && occupant.file_id != revision.file_id =>
+                        {
+                            self.sync_alternate_restore_head(
+                                binding,
+                                &occupant.file_id,
+                                &revision.path,
+                            )?
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some((restore_path, _)) = restore_head {
+                    let restore_path = self.resolve(&restore_path)?;
+                    // The copy path does not exist yet. Reserve equivalent
+                    // spellings in the portable sync namespace as well.
+                    if copy_path == restore_path
+                        || copy_path
+                            .to_string_lossy()
+                            .nfc()
+                            .case_fold()
+                            .nfc()
+                            .eq(restore_path.to_string_lossy().nfc().case_fold().nfc())
+                    {
+                        return Err(HostError::new("PATH_CONFLICT"));
+                    }
                 }
                 // 在冻结决定之前验证预期的记录路径。拼写错误不得留下不可更改、不适用的解决方案。
                 if crate::records::is_record(destination) {
@@ -159,6 +201,23 @@ impl Workspace {
         }
         self.sync_apply_resolution_checked(binding, sequence, guard)
     }
+    fn sync_alternate_restore_head(
+        &self,
+        binding: &str,
+        occupant_id: &str,
+        incoming_path: &str,
+    ) -> Result<Option<(String, String)>> {
+        let head: Option<(String, String)> = self
+            .db
+            .query_row(
+                "SELECT path,hash FROM sync_heads WHERE binding=?1 AND file_id=?2 AND hash!=''",
+                params![binding, occupant_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(head.filter(|(path, _)| path != incoming_path))
+    }
+
     pub fn sync_resume_resolutions(&mut self, binding: &str) -> Result<()> {
         self.sync_resume_resolutions_checked(binding, &UnscopedCommit)
     }
@@ -433,16 +492,8 @@ impl Workspace {
         });
         let mut restored_retired = false;
         if let Some((retired_id, _)) = retired.as_ref() {
-            let remote_head: Option<(String, String)> = self
-                .db
-                .query_row(
-                    "SELECT path,hash FROM sync_heads WHERE binding=?1 AND file_id=?2 AND hash!=''",
-                    params![binding, retired_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
             if let Some((head_path, head_hash)) =
-                remote_head.filter(|(head_path, _)| head_path != &revision.path)
+                self.sync_alternate_restore_head(binding, retired_id, &revision.path)?
             {
                 if !self
                     .operation(&restore)?
