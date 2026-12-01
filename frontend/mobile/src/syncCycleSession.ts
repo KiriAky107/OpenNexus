@@ -16,7 +16,7 @@ const safeCodes = new Set(['SYNC_CONNECTION_FAILED', 'SYNC_RESPONSE_INVALID', 'S
   'SYNC_ACTIVITY_BUSY', 'SYNC_ACTIVITY_LIMIT', 'SYNC_ACTIVITY_UNAVAILABLE', 'SYNC_ACTIVITY_RECONCILIATION_REQUIRED',
   'SYNC_OPERATION_DEVICE_CHANGED', 'SYNC_OPERATION_DEVICE_UNKNOWN',
   'SYNC_ACTIVITY_REQUEST_INVALID', 'SYNC_ACTIVITY_ID_INVALID', 'SYNC_ACTIVITY_OWNER_CHANGED', 'SYNC_WORKER_INTERRUPTED',
-  'SYNC_RESOLUTION_INVALID', 'SYNC_RESOLUTION_CHANGED', 'SYNC_CONFLICT_CHANGED', 'SYNC_REVIEW_CHANGED', 'SYNC_REVIEW_UNSAFE_FILE',
+  'SYNC_RESOLUTION_INVALID', 'SYNC_RESOLUTION_CHANGED', 'SYNC_CONFLICT_CHANGED', 'SYNC_REVIEW_CHANGED', 'SYNC_REVIEW_UNSAFE_FILE', 'PATH_CONFLICT',
   'SYNC_RESPONSE_TOO_LARGE', 'SYNC_TIME_INVALID', 'SYNC_ENDPOINT_INVALID', 'SYNC_LOGIN_INVALID', 'SYNC_LOGIN_REQUIRED',
   'MOBILE_HOST_REQUIRED', 'SYNC_PLATFORM_UNSUPPORTED', 'MOBILE_STORAGE_UNAVAILABLE', 'HOST_BUSY', 'VAULT_CHANGED',
   'QUOTA_EXCEEDED', 'FILESYSTEM_ERROR', 'DATABASE_ERROR', 'SYNC_REMOTE_ERROR', 'REVISION_CONFLICT', 'RATE_LIMITED'])
@@ -134,7 +134,7 @@ const sameResolution = (a: Resolution, b: Resolution) => sameTarget(a.target, b.
 const blank = () => ({ busy: false, cycling: false, stopping: false, error: '', status: null as CycleStatus | null,
   activity: null as SyncActivity | null, invocationId: '', nativeGeneration: 0, cycleUnknown: false, cycleChecked: false,
   review: null as SyncConflictReview | null, decision: null as SyncDecision | null, original: null as Resolution | null,
-  originalChecked: false, originalMissing: false, originals: null as OriginalDecisionPage | null, attemptPage: null as AttemptPage | null })
+  originalChecked: false, originalMissing: false, copyPathConflict: false, originals: null as OriginalDecisionPage | null, attemptPage: null as AttemptPage | null })
 
 export function createCycleSession(native: NativeCycle, newId: () => string = () => crypto.randomUUID()) {
   const state = reactive(blank())
@@ -147,12 +147,14 @@ export function createCycleSession(native: NativeCycle, newId: () => string = ()
   }
   const current = (version: number) => !disposed && version === epoch
   function failure(error: unknown) { state.error = machine(error instanceof Error ? error.message : error) }
-  async function read<T>(request: CycleCommand, accept: (reply: CycleReply) => T): Promise<T | false> {
+  async function read<T>(request: CycleCommand, accept: (reply: CycleReply) => T, onFailure?: (code: string) => void): Promise<T | false> {
     if (disposed || !owner || state.busy || state.cycling) return false
     const version = epoch; state.busy = true; state.error = ''
     try { const reply = await native(copy(request)); return current(version) ? accept(reply) : false }
-    catch (error) { if (current(version)) failure(error); return false }
-    finally { if (current(version)) state.busy = false }
+    catch (error) {
+      if (current(version)) { failure(error); onFailure?.(state.error) }
+      return false
+    } finally { if (current(version)) state.busy = false }
   }
   function readStatus(after = 0) {
     if (!owner || disposed || state.busy || state.cycling || !integer(after)) return Promise.resolve(false)
@@ -291,10 +293,11 @@ export function createCycleSession(native: NativeCycle, newId: () => string = ()
     if (!owner) return Promise.resolve(false)
     const expected = copy(owner), frozen = copy(original)
     state.original = frozen; state.originalChecked = false; state.originalMissing = false; state.review = null
+    state.copyPathConflict = false
     return read({ action: 'run', request: { action: 'resolve', ...frozen } }, reply => {
       if (!receiveDecision(reply, frozen.sequence, expected)) return invalid()
       return true
-    })
+    }, code => { state.copyPathConflict = frozen.choice === 'copy' && code === 'PATH_CONFLICT' })
   }
   function confirm(frozen: Resolution) {
     if (!owner || disposed || state.busy || state.cycling || state.original || !sameTarget(frozen.target, owner)
@@ -307,12 +310,14 @@ export function createCycleSession(native: NativeCycle, newId: () => string = ()
   function resume(frozen: Resolution) {
     if (!owner || disposed || state.busy || state.cycling || !state.original || !state.originalChecked
       || state.decision?.state === 'completed' || !sameTarget(frozen.target, owner) || !sameResolution(frozen, state.original)
+      || state.originalMissing && state.copyPathConflict
       || !state.originalMissing && state.decision?.fingerprint !== frozen.fingerprint) return Promise.resolve(false)
     return send(frozen)
   }
   function keepOriginal() {
     if (state.busy || state.cycling || state.original && !state.originalChecked) return false
     state.review = null; state.original = null; state.decision = null; state.originalChecked = false; state.originalMissing = false
+    state.copyPathConflict = false
     return true
   }
   function clear() { epoch++; activityRead++; stopResult = null; Object.assign(state, blank()) }

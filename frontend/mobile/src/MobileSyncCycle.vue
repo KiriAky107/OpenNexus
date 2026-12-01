@@ -17,6 +17,7 @@ type Confirmation =
   | { kind: 'resume'; frozen: Resolution }
 const confirmation = ref<Confirmation | null>(null), destination = ref(''), listenerError = ref(false)
 const blocked = computed(() => state.busy || state.cycling || state.stopping)
+const reselectCopyPath = computed(() => state.copyPathConflict && state.originalChecked && state.originalMissing)
 const attempts = computed(() => state.attemptPage?.items ?? state.status?.attempts ?? [])
 const sameContentDifferentFiles = computed(() => {
   const review = state.review
@@ -72,6 +73,12 @@ function freeze(choice: Resolution['choice']) {
 }
 function resume() {
   if (state.original && state.originalChecked) confirmation.value = { kind: 'resume', frozen: JSON.parse(JSON.stringify(state.original)) as Resolution }
+}
+async function reviewAnotherCopyPath() {
+  const original = state.original
+  if (blocked.value || !original || !reselectCopyPath.value || !session.keepOriginal()) return
+  destination.value = ''
+  await session.readReview(original.sequence)
 }
 async function confirm() {
   const original = confirmation.value
@@ -150,13 +157,16 @@ defineExpose({ handleBack: close })
     </section>
     <section v-if="state.original || state.decision" class="review" :aria-label="t('原冲突决策', 'Original conflict decision')">
       <h4>{{ t('原冲突决策', 'Original conflict decision') }}</h4>
-      <p v-if="state.originalMissing">{{ t('未找到此原决策。可审核原内容后明确重试。', 'This original decision was not found. Review the original content before explicitly retrying.') }}</p>
+      <p v-if="reselectCopyPath">{{ t('已确认未保存原决策。请重新审核并选择另一条副本路径。', 'The original decision was not saved. Review the conflict and choose another copy path.') }}</p>
+      <p v-else-if="state.copyPathConflict && !state.originalChecked">{{ t('副本路径发生冲突。请先只读查询原决策。', 'The copy path conflicts. Read the original decision before continuing.') }}</p>
+      <p v-else-if="state.originalMissing">{{ t('未找到此原决策。可审核原内容后明确重试。', 'This original decision was not found. Review the original content before explicitly retrying.') }}</p>
       <p v-if="state.decision?.state === 'completed'">{{ t('本机原决策已完成，上传状态请另行读取队列。', 'The original local decision completed. Read the queue separately for upload status.') }}</p>
       <p v-if="state.decision?.fingerprint === null" role="alert">{{ t('旧决策没有冻结审核摘要，不能从此页面自动重建或替换。原编号已保留。', 'This legacy decision has no frozen review digest. This page cannot rebuild or replace it automatically. Its original IDs are retained.') }}</p>
       <template v-if="state.decision"><p>{{ choiceLabel(state.decision.choice) }} · {{ state.decision.destination }}</p><dl><template v-for="key in (['operation_id', 'rename_id', 'copy_id', 'retire_id', 'restore_id'] as const)" :key="key"><dt>{{ idLabel(key) }}</dt><dd><code>{{ state.decision[key] }}</code></dd></template></dl></template>
       <div class="actions"><button class="button-secondary" :disabled="blocked" @click="session.readDecision()">{{ t('只读查询原决策', 'Read original decision') }}</button>
-        <button v-if="state.original && state.originalChecked && state.decision?.state !== 'completed'" class="button-secondary" :disabled="blocked" @click="resume">{{ t('审核并继续原决策', 'Review and continue original decision') }}</button>
-        <button class="button-secondary" :disabled="blocked || !!state.original && !state.originalChecked" @click="session.keepOriginal">{{ t('保留原记录并返回', 'Keep original record and return') }}</button></div>
+        <button v-if="state.original && state.originalChecked && !reselectCopyPath && state.decision?.state !== 'completed'" class="button-secondary" :disabled="blocked" @click="resume">{{ t('审核并继续原决策', 'Review and continue original decision') }}</button>
+        <button v-if="reselectCopyPath" class="button-secondary" :disabled="blocked" @click="reviewAnotherCopyPath">{{ t('返回并重选副本路径', 'Go back and choose another copy path') }}</button>
+        <button v-else class="button-secondary" :disabled="blocked || !!state.original && !state.originalChecked" @click="session.keepOriginal">{{ t('保留原记录并返回', 'Keep original record and return') }}</button></div>
     </section>
     <AppDialog v-if="confirmation" :label="t('审核同步冲突决策', 'Review sync conflict decision')" @close="close"><section class="modal-card confirmation">
       <h3>{{ t('审核同步冲突决策', 'Review sync conflict decision') }}</h3>

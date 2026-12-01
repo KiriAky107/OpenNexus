@@ -216,8 +216,10 @@ pub enum Response {
 /// credentials never become command errors or activity error metadata.
 pub fn public_error(error: SyncError) -> String {
     match error.code.as_str() {
-        // Only workspace guards can identify the original issuing device.
-        "SYNC_OPERATION_DEVICE_CHANGED" | "SYNC_OPERATION_DEVICE_UNKNOWN" if error.status == 0 => {
+        // Only the local workspace can identify these conflicts.
+        "SYNC_OPERATION_DEVICE_CHANGED" | "SYNC_OPERATION_DEVICE_UNKNOWN" | "PATH_CONFLICT"
+            if error.status == 0 =>
+        {
             error.code
         }
         "SYNC_TARGET_INVALID"
@@ -590,8 +592,12 @@ mod tests {
     use crate::workspace::hash;
 
     #[test]
-    fn native_cycle_exposes_only_local_operation_device_errors() {
-        for code in ["SYNC_OPERATION_DEVICE_CHANGED", "SYNC_OPERATION_DEVICE_UNKNOWN"] {
+    fn native_cycle_exposes_workspace_conflicts_only_from_the_local_host() {
+        for code in [
+            "SYNC_OPERATION_DEVICE_CHANGED",
+            "SYNC_OPERATION_DEVICE_UNKNOWN",
+            "PATH_CONFLICT",
+        ] {
             assert_eq!(public_error(SyncError::new(code)), code);
             assert_eq!(
                 public_error(SyncError {

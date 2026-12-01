@@ -142,6 +142,75 @@ it('keeps frozen body across language changes and reads a lost original before e
   expect(vi.mocked(mobileSyncCycle).mock.calls.at(-1)![0]).toEqual(original)
 })
 
+it('reopens review for another copy path only after a read verifies no original decision', async () => {
+  const base = vi.mocked(mobileSyncCycle).getMockImplementation()!
+  let rejected = false
+  let lookupUnavailable = true
+  vi.mocked(mobileSyncCycle).mockImplementation(async command => {
+    if (command.action === 'run' && command.request.action === 'resolve') {
+      rejected = true
+      throw 'PATH_CONFLICT'
+    }
+    if (command.action === 'run' && command.request.action === 'decision' && rejected && lookupUnavailable) throw 'SYNC_NETWORK_ERROR'
+    return base(command)
+  })
+
+  wrapper = mount(MobileSyncCycle, { props: { target } }); await flushPromises()
+  await button('读取原决策与正文差异')
+  await wrapper.get('input').setValue('notes/conflict-copy.md')
+  await button('另存本地副本并采用远端')
+  await button('确认此原内容')
+  expect(wrapper.text()).toContain('副本路径发生冲突。请先只读查询原决策。')
+  expect(wrapper.text()).toContain('目标路径与现有文件或本次恢复所需的位置冲突。')
+  await button('只读查询原决策')
+  expect(wrapper.findAll('button').find(node => node.text() === '返回并重选副本路径')).toBeUndefined()
+  expect(wrapper.findAll('button').find(node => node.text() === '审核并继续原决策')).toBeUndefined()
+
+  lookupUnavailable = false
+  await button('只读查询原决策')
+  expect(wrapper.text()).toContain('已确认未保存原决策。请重新审核并选择另一条副本路径。')
+  appLocale.value = 'en'; await flushPromises()
+  expect(wrapper.text()).toContain('The original decision was not saved. Review the conflict and choose another copy path.')
+  expect(wrapper.findAll('button').find(node => node.text() === 'Review and continue original decision')).toBeUndefined()
+  await button('Go back and choose another copy path')
+  expect((wrapper.get('input').element as HTMLInputElement).value).toBe('')
+  await wrapper.get('input').setValue('notes/another-copy.md')
+  await button('Save local copy and use remote')
+  expect(wrapper.get('dialog').text()).toContain('notes/another-copy.md')
+  expect(vi.mocked(mobileSyncCycle).mock.calls.map(([command]) => command.action === 'run' && command.request.action))
+    .toEqual(['status', 'decision', 'review', 'resolve', 'decision', 'decision', 'decision', 'review'])
+})
+
+it('keeps the five original IDs and frozen destination if a copy path conflict already has a decision', async () => {
+  const base = vi.mocked(mobileSyncCycle).getMockImplementation()!
+  let rejected = false
+  vi.mocked(mobileSyncCycle).mockImplementation(async command => {
+    if (command.action === 'run' && command.request.action === 'resolve') {
+      rejected = true
+      throw 'PATH_CONFLICT'
+    }
+    if (command.action === 'run' && command.request.action === 'decision' && rejected) {
+      return { kind: 'result', response: { kind: 'decision', decision: {
+        sequence: 3, choice: 'copy', destination: 'notes/original-copy.md', expected_hash: 'a'.repeat(64), fingerprint: 'b'.repeat(64),
+        operation_id: ids[4]!, rename_id: ids[5]!, copy_id: ids[6]!, retire_id: ids[7]!, restore_id: ids[8]!, state: 'pending',
+      } } }
+    }
+    return base(command)
+  })
+  wrapper = mount(MobileSyncCycle, { props: { target } }); await flushPromises()
+  await button('读取原决策与正文差异')
+  await wrapper.get('input').setValue('notes/original-copy.md')
+  await button('另存本地副本并采用远端')
+  await button('确认此原内容')
+  await button('只读查询原决策')
+  const original = wrapper.get('[aria-label="原冲突决策"]')
+  expect(original.findAll('code').map(node => node.text())).toEqual(ids.slice(4, 9))
+  expect(wrapper.findAll('button').find(node => node.text() === '返回并重选副本路径')).toBeUndefined()
+  await button('审核并继续原决策')
+  expect(wrapper.get('dialog').text()).toContain('notes/original-copy.md')
+  expect(vi.mocked(mobileSyncCycle).mock.calls.filter(([command]) => command.action === 'run' && command.request.action === 'resolve')).toHaveLength(1)
+})
+
 it('closes a frozen review on identity change and releases exactly the owning event listener on unmount', async () => {
   wrapper = mount(MobileSyncCycle, { props: { target } }); await flushPromises()
   await button('读取原决策与正文差异'); await button('保留本地')
