@@ -110,6 +110,65 @@ it('shows the recorded completion when a listed pending decision just finished l
   expect(native.mock.calls.map(([command]) => command.action === 'run' && command.request.action)).toEqual(['status', 'originals', 'decision'])
 })
 
+it('clears a stale continuation when refreshed history confirms the matching completion', async () => {
+  for (const openBeforeRefresh of [false, true]) {
+    const original: SyncDecision = { ...decision(), state: 'pending' }
+    const native = driver(original)
+    const base = native.getMockImplementation()!
+    let refreshed = false
+    native.mockImplementation(async command => command.action === 'run' && command.request.action === 'originals'
+      ? reply(page([refreshed ? { ...original, state: 'completed' } : original]))
+      : base(command))
+    vi.mocked(mobileSyncCycle).mockImplementation(native); vi.mocked(mobileOnSyncActivity).mockResolvedValue(() => undefined)
+    wrapper = mount(MobileSyncCycle, { props: { target: owner } }); await flushPromises()
+    await button('读取原决策记录')
+    await button('读取此原决策')
+    if (openBeforeRefresh) await button('审核并继续原决策')
+    refreshed = true
+    // Trigger the read through the component while the jsdom dialog is open.
+    await button('读取原决策记录')
+    expect(wrapper.find('dialog').exists()).toBe(false)
+    expect(wrapper.text()).toContain('本机原决策已完成')
+    expect(wrapper.findAll('button').find(node => node.text() === '审核并继续原决策')).toBeUndefined()
+    expect(native.mock.calls.map(([command]) => command.action === 'run' && command.request.action))
+      .toEqual(['status', 'originals', 'decision', 'originals'])
+    wrapper.unmount(); wrapper = undefined
+  }
+})
+
+it('only blocks a frozen resume for an exact matching history completion', async () => {
+  const original: SyncDecision = { ...decision(), state: 'pending' }
+  const completed: SyncDecision = { ...original, state: 'completed' }
+  const cases = [
+    { items: [completed], confirmedComplete: true, checkResume: true },
+    { items: [], confirmedComplete: false, checkResume: true },
+    { items: [original], confirmedComplete: false, checkResume: true },
+    { items: [decision(3)], confirmedComplete: false, checkResume: true },
+    { items: [{ ...completed, destination: 'notes/different.md' }], confirmedComplete: false, checkResume: false },
+    { items: [{ ...completed, copy_id: uuid(999) }], confirmedComplete: false, checkResume: false },
+  ]
+  for (const { items, confirmedComplete, checkResume } of cases) {
+    const native = driver(original)
+    const base = native.getMockImplementation()!
+    native.mockImplementation(async command => {
+      if (command.action === 'run' && command.request.action === 'originals') return reply(page(items))
+      if (command.action === 'run' && command.request.action === 'resolve') return { kind: 'result', response: { kind: 'decision', decision: completed } }
+      return base(command)
+    })
+    const session = createCycleSession(native)
+    session.context(owner)
+    expect(await session.readDecision(original.sequence)).toBe(true)
+    const frozen = session.state.original!
+    expect(await session.readOriginals()).toBe(true)
+    expect(session.state.decision).toEqual(confirmedComplete ? completed : original)
+    if (checkResume) {
+      expect(await session.resume(frozen)).toBe(!confirmedComplete)
+      expect(native.mock.calls.filter(([command]) => command.action === 'run' && command.request.action === 'resolve'))
+        .toEqual(confirmedComplete ? [] : [[{ action: 'run', request: { action: 'resolve', ...frozen } }]])
+    }
+  }
+})
+
 it('keeps a legacy original read-only and escapes retained paths across language changes', async () => {
   appLocale.value = 'en'; const native = driver({ ...decision(), fingerprint: null, state: 'pending' })
   vi.mocked(mobileSyncCycle).mockImplementation(native); vi.mocked(mobileOnSyncActivity).mockResolvedValue(() => undefined)

@@ -66,13 +66,19 @@ function idLabel(value: string) {
 let disposed = false, unlisten: (() => void) | undefined
 watch(identity, () => { confirmation.value = null; destination.value = ''; session.context(props.target); void session.readStatus() }, { immediate: true })
 watch(blocked, value => emit('busy', value), { flush: 'sync' })
+watch(() => state.decision, decision => {
+  const pending = confirmation.value
+  if (decision?.state === 'completed' && pending?.kind === 'resume' && pending.frozen.sequence === decision.sequence) close()
+})
 function close() { if (!confirmation.value) return false; confirmation.value = null; return true }
 function freeze(choice: Resolution['choice']) {
   const frozen = session.freeze(choice, destination.value)
   if (frozen) confirmation.value = { kind: 'new', frozen, deletesRecreatedPath: deletesRecreatedPath.value }
 }
 function resume() {
-  if (state.original && state.originalChecked) confirmation.value = { kind: 'resume', frozen: JSON.parse(JSON.stringify(state.original)) as Resolution }
+  if (state.original && state.originalChecked && state.decision?.state !== 'completed') {
+    confirmation.value = { kind: 'resume', frozen: JSON.parse(JSON.stringify(state.original)) as Resolution }
+  }
 }
 async function reviewAnotherCopyPath() {
   const original = state.original

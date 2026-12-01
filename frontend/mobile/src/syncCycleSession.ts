@@ -107,6 +107,11 @@ function decision(value: SyncDecision | null, sequence: number): SyncDecision | 
     || !['pending', 'completed'].includes(value.state) || !ids.every(uuid) || new Set(ids).size !== 5) return invalid()
   return copy(value)
 }
+function sameDecision(a: SyncDecision, b: SyncDecision) {
+  return a.sequence === b.sequence && a.choice === b.choice && a.destination === b.destination
+    && a.expected_hash === b.expected_hash && a.fingerprint === b.fingerprint
+    && decisionIds.every(key => a[key] === b[key])
+}
 function originalPage(value: OriginalDecisionPage, expected: SyncTarget, before: number | null): OriginalDecisionPage {
   if (value.vault_id !== expected.vault_id || value.binding_id !== expected.binding_id || value.before !== before
     || value.limit !== 20 || !Array.isArray(value.items) || value.items.length > 20
@@ -184,7 +189,12 @@ export function createCycleSession(native: NativeCycle, newId: () => string = ()
     const expected = copy(owner)
     return read({ action: 'run', request: { action: 'originals', target: expected, before, limit: 20 } }, reply => {
       if (reply.kind !== 'result' || reply.response.kind !== 'originals') return invalid()
-      state.originals = originalPage(reply.response.page, expected, before)
+      const page = originalPage(reply.response.page, expected, before)
+      const current = state.decision
+      if (current?.state === 'pending' && page.items.some(item => item.state === 'completed' && sameDecision(item, current))) {
+        state.decision = { ...current, state: 'completed' }
+      }
+      state.originals = page
       return true
     })
   }
@@ -258,9 +268,7 @@ export function createCycleSession(native: NativeCycle, newId: () => string = ()
     const value = decision(reply.response.decision, sequence)
     if (value && state.original && (!value.fingerprint || !sameResolution(state.original, { target: expected, ...value, fingerprint: value.fingerprint }))) return invalid()
     const listed = state.originals?.items.find(item => item.sequence === sequence)
-    if (listed && (!value || value.choice !== listed.choice || value.destination !== listed.destination
-      || value.expected_hash !== listed.expected_hash || value.fingerprint !== listed.fingerprint
-      || decisionIds.some(key => value[key] !== listed[key])
+    if (listed && (!value || !sameDecision(listed, value)
       || listed.state === 'completed' && value.state !== 'completed')) return invalid()
     const previous = state.decision
     if (previous?.sequence === sequence && (!value || previous.state === 'completed' && value.state !== 'completed')) return invalid()
