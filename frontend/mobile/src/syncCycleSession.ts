@@ -97,9 +97,10 @@ function review(value: SyncConflictReview, owner: SyncTarget, sequence: number):
   }
   return copy(value)
 }
+const decisionIds = ['operation_id', 'rename_id', 'copy_id', 'retire_id', 'restore_id'] as const
 function decision(value: SyncDecision | null, sequence: number): SyncDecision | null {
   if (value === null) return null
-  const ids = [value.operation_id, value.rename_id, value.copy_id, value.retire_id, value.restore_id]
+  const ids = decisionIds.map(key => value[key])
   if (value.sequence !== sequence || !['local', 'remote', 'copy'].includes(value.choice) || !text(value.destination)
     || value.choice !== 'copy' && value.destination !== '' || value.choice === 'copy' && !value.destination
     || value.expected_hash !== '' && !digest(value.expected_hash) || value.fingerprint !== null && !digest(value.fingerprint)
@@ -256,9 +257,15 @@ export function createCycleSession(native: NativeCycle, newId: () => string = ()
     if (reply.kind !== 'result' || reply.response.kind !== 'decision') return invalid()
     const value = decision(reply.response.decision, sequence)
     if (value && state.original && (!value.fingerprint || !sameResolution(state.original, { target: expected, ...value, fingerprint: value.fingerprint }))) return invalid()
+    const listed = state.originals?.items.find(item => item.sequence === sequence)
+    if (listed && (!value || value.choice !== listed.choice || value.destination !== listed.destination
+      || value.expected_hash !== listed.expected_hash || value.fingerprint !== listed.fingerprint
+      || decisionIds.some(key => value[key] !== listed[key])
+      || listed.state === 'completed' && value.state !== 'completed')) return invalid()
     const previous = state.decision
     if (previous?.sequence === sequence && (!value || previous.state === 'completed' && value.state !== 'completed')) return invalid()
-    if (value && previous && ['operation_id', 'rename_id', 'copy_id', 'retire_id', 'restore_id'].some(key => value[key as keyof SyncDecision] !== previous[key as keyof SyncDecision])) return invalid()
+    if (value && previous && decisionIds.some(key => value[key] !== previous[key])) return invalid()
+    if (listed && value) listed.state = value.state
     state.decision = value; state.originalChecked = true; state.originalMissing = !value
     if (value?.fingerprint) state.original = { target: expected, sequence, choice: value.choice, destination: value.destination, expected_hash: value.expected_hash, fingerprint: value.fingerprint }
     return value

@@ -53,6 +53,63 @@ it('reads a completed original from a cold view with no open conflicts and never
   expect(native.mock.calls.map(([command]) => command.action === 'run' && command.request.action)).toEqual(['status', 'originals', 'decision'])
 })
 
+it('rejects history details that contradict the listed decision', async () => {
+  const listed = decision()
+  const variants = [
+    null,
+    { ...listed, choice: 'remote', destination: '' },
+    { ...listed, destination: 'notes/different-copy.md' },
+    { ...listed, expected_hash: 'c'.repeat(64) },
+    { ...listed, fingerprint: 'c'.repeat(64) },
+    { ...listed, fingerprint: null },
+    { ...listed, operation_id: uuid(100) },
+    { ...listed, rename_id: uuid(101) },
+    { ...listed, copy_id: uuid(102) },
+    { ...listed, retire_id: uuid(103) },
+    { ...listed, restore_id: uuid(104) },
+    { ...listed, state: 'pending' },
+  ] satisfies Array<SyncDecision | null>
+  for (const detail of variants) {
+    const native = vi.fn<NativeCycle>(async command => {
+      if (command.action !== 'run') throw new Error('Unexpected native action')
+      if (command.request.action === 'originals') return reply(page([listed]))
+      if (command.request.action === 'decision') return { kind: 'result', response: { kind: 'decision', decision: detail } }
+      throw new Error('Unexpected native request')
+    })
+    const session = createCycleSession(native)
+    session.context(owner)
+    expect(await session.readOriginals()).toBe(true)
+    expect(await session.readDecision(listed.sequence)).toBe(false)
+    expect(session.state.error).toBe('SYNC_RESPONSE_INVALID')
+    expect(session.state.originals?.items).toEqual([listed])
+    expect(session.state.originalChecked).toBe(false)
+    expect(session.state.originalMissing).toBe(false)
+    expect(session.state.original).toBeNull()
+    expect(session.state.decision).toBeNull()
+    expect(native.mock.calls.map(([command]) => command.action === 'run' && command.request.action)).toEqual(['originals', 'decision'])
+  }
+})
+
+it('shows the recorded completion when a listed pending decision just finished locally', async () => {
+  appLocale.value = 'en'
+  const original = decision()
+  const native = driver(original)
+  const base = native.getMockImplementation()!
+  native.mockImplementation(async command => command.action === 'run' && command.request.action === 'originals'
+    ? reply(page([{ ...original, state: 'pending' }]))
+    : base(command))
+  vi.mocked(mobileSyncCycle).mockImplementation(native); vi.mocked(mobileOnSyncActivity).mockResolvedValue(() => undefined)
+  wrapper = mount(MobileSyncCycle, { props: { target: owner } }); await flushPromises()
+  await button('Read original decisions')
+  expect(wrapper.get('[aria-label="Original decisions"]').text()).toContain('Original attempt retained')
+  await button('Read this original decision')
+  expect(wrapper.get('[aria-label="Original decisions"]').text()).toContain('Completed locally')
+  expect(wrapper.get('[aria-label="Original conflict decision"]').findAll('code').map(node => node.text()))
+    .toEqual([original.operation_id, original.rename_id, original.copy_id, original.retire_id, original.restore_id])
+  expect(wrapper.findAll('button').find(node => node.text() === 'Review and continue original decision')).toBeUndefined()
+  expect(native.mock.calls.map(([command]) => command.action === 'run' && command.request.action)).toEqual(['status', 'originals', 'decision'])
+})
+
 it('keeps a legacy original read-only and escapes retained paths across language changes', async () => {
   appLocale.value = 'en'; const native = driver({ ...decision(), fingerprint: null, state: 'pending' })
   vi.mocked(mobileSyncCycle).mockImplementation(native); vi.mocked(mobileOnSyncActivity).mockResolvedValue(() => undefined)
