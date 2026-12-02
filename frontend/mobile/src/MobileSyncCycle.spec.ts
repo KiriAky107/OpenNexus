@@ -142,6 +142,73 @@ it('keeps frozen body across language changes and reads a lost original before e
   expect(vi.mocked(mobileSyncCycle).mock.calls.at(-1)![0]).toEqual(original)
 })
 
+it('reads the original delete twice before reselecting a nested copy for a different file', async () => {
+  const originalPath = 'notes/original.md'
+  const destination = 'notes/Résumé.md/part.md/nested-copy.md'
+  const sequence = 3
+  const local = content('recreated content')
+  const fingerprint = 'b'.repeat(64)
+  const native = vi.mocked(mobileSyncCycle)
+  const base = native.getMockImplementation()!
+  native.mockImplementation(async command => {
+    if (command.action === 'run' && command.request.action === 'resolve') throw 'PATH_CONFLICT'
+    const reply = await base(command)
+    if (reply.kind !== 'result') return reply
+    if (reply.response.kind === 'status') {
+      const snapshot = reply.response.status
+      return { kind: 'result', response: { kind: 'status', status: {
+        ...snapshot, binding: { ...snapshot.binding, cursor: sequence },
+        conflicts: snapshot.conflicts.map(item => ({
+          ...item, local_path: originalPath, recorded_local_hash: local.hash,
+          remote: { ...item.remote, path: originalPath, operation: 'delete', hash: null, size: 0 },
+        })),
+      } } }
+    }
+    if (reply.response.kind !== 'review') return reply
+    const review = reply.response.review
+    return { kind: 'result', response: { kind: 'review', review: {
+      ...review, local_path: originalPath, local_file_id: ids[5]!, local, fingerprint,
+      remote: { ...review.remote, path: originalPath, operation: 'delete' },
+      incoming: { exists: false, text: null, hash: '', byte_size: 0, preview_bytes: 0, truncated: false },
+    } } }
+  })
+
+  wrapper = mount(MobileSyncCycle, { props: { target } }); await flushPromises()
+  await button('读取原决策与正文差异')
+  expect(wrapper.text()).toContain('远端删除的是旧文件，目前此路径上是另一个本地文件。')
+  await wrapper.get('input').setValue(destination)
+  await button('另存本地副本并采用远端')
+  const frozen = wrapper.get('dialog')
+  expect(frozen.text()).toContain(destination)
+  expect(frozen.get('code').text()).toBe(fingerprint)
+  await button('确认此原内容')
+
+  expect(wrapper.text()).toContain('副本路径发生冲突。请先只读查询原决策。')
+  expect(wrapper.findAll('button').some(item => item.text() === '返回并重选副本路径')).toBe(false)
+  const callsAfterConfirm = native.mock.calls.length
+  const decisionRead = { action: 'run', request: { action: 'decision', target, sequence } }
+  const reviewRead = { action: 'run', request: { action: 'review', target, sequence } }
+  expect(native.mock.calls.slice(1, callsAfterConfirm).map(([command]) => command)).toEqual([
+    decisionRead, reviewRead, {
+      action: 'run', request: {
+        action: 'resolve', target, sequence, choice: 'copy', destination, expected_hash: local.hash, fingerprint,
+      },
+    },
+  ])
+
+  await button('只读查询原决策')
+  expect(wrapper.text()).toContain('已确认未保存原决策。请重新审核并选择另一条副本路径。')
+  expect(wrapper.findAll('button').some(item => item.text() === '审核并继续原决策')).toBe(false)
+  expect(native.mock.calls.slice(callsAfterConfirm).map(([command]) => command)).toEqual([decisionRead])
+  await button('返回并重选副本路径')
+  expect(wrapper.text()).toContain('远端删除的是旧文件，目前此路径上是另一个本地文件。')
+  expect((wrapper.get('input').element as HTMLInputElement).value).toBe('')
+  expect(wrapper.find('dialog').exists()).toBe(false)
+  expect(native.mock.calls.slice(callsAfterConfirm).map(([command]) => command)).toEqual([
+    decisionRead, decisionRead, reviewRead,
+  ])
+})
+
 it('reopens review for another copy path only after a read verifies no original decision', async () => {
   const base = vi.mocked(mobileSyncCycle).getMockImplementation()!
   let rejected = false
