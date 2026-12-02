@@ -2,7 +2,10 @@ from copy import deepcopy
 from hashlib import sha256
 import unittest
 
-from android_sync_conflict_path_tree import validate_path_tree_revisions
+from android_sync_conflict_path_tree import (
+    validate_path_tree_preconditions,
+    validate_path_tree_revisions,
+)
 
 
 class CopyPathConflictFixture(unittest.TestCase):
@@ -95,6 +98,114 @@ class CopyPathConflictFixture(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_path_tree_revisions(self.vault, original, alternate, deleted)
 
+
+    binding = "7501fff9-d8d8-43a2-a560-3adb84ead763"
+
+    def preconditions(self):
+        _, alternate, deleted = self.receipts()
+        original_path = "notes/original.md"
+        alternate_path = "notes/Résumé.md/part.md"
+        return {
+            "sync_bindings": {
+                "id": self.binding, "remote_vault": self.vault, "state": "active", "cursor": 3,
+            },
+            "sync_heads": {
+                self.original_id: {
+                    "binding": self.binding, "file_id": self.original_id,
+                    "revision": 3, "path": original_path, "hash": "",
+                },
+                self.alternate_id: {
+                    "binding": self.binding, "file_id": self.alternate_id,
+                    "revision": 2, "path": alternate_path, "hash": alternate["hash"],
+                },
+            },
+            "files": {
+                "id": self.alternate_id, "path": original_path,
+                "hash": alternate["hash"], "revision": 4, "deleted": 0,
+            },
+            "sync_conflicts": {
+                "binding": self.binding, "sequence": 3, "file_id": self.original_id,
+                "local_path": original_path, "local_hash": alternate["hash"], "state": "open",
+            },
+            "sync_inbox": {
+                "binding": self.binding, "sequence": 3,
+                "operation_id": deleted["operation_id"], "state": "conflict",
+            },
+            "paths": {
+                original_path: {"kind": "regular", "hash": alternate["hash"], "size": 17},
+                "notes/Résumé.md": {"kind": "absent"},
+                alternate_path: {"kind": "absent"},
+                alternate_path + "/nested-copy.md": {"kind": "absent"},
+            },
+        }
+
+    def validate_preconditions(self, observation):
+        validate_path_tree_preconditions(self.vault, self.binding, *self.receipts(), observation)
+
+    def test_preconditions_match_both_heads_and_preserve_observations(self):
+        sample = self.preconditions()
+        before = deepcopy(sample)
+        self.validate_preconditions(sample)
+        self.assertEqual(sample, before)
+
+    def test_preconditions_revalidate_the_synthetic_receipts(self):
+        original, alternate, deleted = self.receipts()
+        with self.assertRaises(ValueError):
+            validate_path_tree_preconditions(
+                self.vault, self.binding, original, alternate,
+                dict(deleted, base_revision=2), self.preconditions(),
+            )
+
+    def test_preconditions_reject_foreign_binding_and_wrong_occupants(self):
+        for section, field, value in (
+            ("sync_bindings", "id", "64e1159f-cdae-4544-8c02-68d377747207"),
+            ("sync_bindings", "remote_vault", "9" * 32),
+            ("files", "id", self.original_id),
+            ("files", "deleted", 1),
+            ("files", "deleted", False),
+            ("sync_conflicts", "file_id", self.alternate_id),
+        ):
+            sample = self.preconditions()
+            sample[section][field] = value
+            with self.subTest(section=section, field=field, value=value), self.assertRaises(ValueError):
+                self.validate_preconditions(sample)
+        sample = self.preconditions()
+        sample["sync_heads"][self.alternate_id]["binding"] = "64e1159f-cdae-4544-8c02-68d377747207"
+        with self.assertRaises(ValueError):
+            self.validate_preconditions(sample)
+
+    def test_preconditions_reject_stale_or_mismatched_delete(self):
+        for section, field, value in (
+            ("sync_bindings", "cursor", 2),
+            ("sync_conflicts", "sequence", 2),
+            ("sync_conflicts", "state", "resolved"),
+            ("sync_inbox", "sequence", 2),
+            ("sync_inbox", "operation_id", "7" * 32),
+        ):
+            sample = self.preconditions()
+            sample[section][field] = value
+            with self.subTest(section=section, field=field), self.assertRaises(ValueError):
+                self.validate_preconditions(sample)
+        sample = self.preconditions()
+        sample["sync_heads"][self.original_id]["revision"] = 1
+        with self.assertRaises(ValueError):
+            self.validate_preconditions(sample)
+
+    def test_preconditions_require_explicit_physical_absence(self):
+        for path, kind in (
+            ("notes/Résumé.md", "directory"),
+            ("notes/Résumé.md/part.md", "regular"),
+            ("notes/Résumé.md/part.md/nested-copy.md", "symlink"),
+            ("notes/Résumé.md/part.md", "unknown"),
+        ):
+            sample = self.preconditions()
+            sample["paths"][path] = {"kind": kind}
+            with self.subTest(path=path, kind=kind), self.assertRaises(ValueError):
+                self.validate_preconditions(sample)
+        sample = self.preconditions()
+        del sample["paths"]["notes/Résumé.md/part.md"]
+        with self.assertRaises(ValueError):
+            self.validate_preconditions(sample)
 
 if __name__ == "__main__":
     unittest.main()
