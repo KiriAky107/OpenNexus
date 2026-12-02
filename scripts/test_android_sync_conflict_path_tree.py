@@ -4,6 +4,7 @@ import unittest
 
 from android_sync_conflict_path_tree import (
     validate_path_tree_preconditions,
+    validate_path_tree_rejection,
     validate_path_tree_revisions,
 )
 
@@ -206,6 +207,96 @@ class CopyPathConflictFixture(unittest.TestCase):
         del sample["paths"]["notes/Résumé.md/part.md"]
         with self.assertRaises(ValueError):
             self.validate_preconditions(sample)
+
+    def rejection_snapshot(self):
+        _, alternate, deleted = self.receipts()
+        scope = {"binding": self.binding, "sequence": deleted["sequence"], "rows": []}
+        return {
+            "preconditions": self.preconditions(),
+            "sync_resolutions": deepcopy(scope),
+            "sync_review_receipts": deepcopy(scope),
+            "operations": [
+                {"operation_id": "8" * 32, "fingerprint": "a" * 64, "state": "committed"},
+                {"operation_id": "9" * 32, "fingerprint": "b" * 64, "state": "committed"},
+            ],
+            "outbox": [{
+                "operation_id": "8" * 32, "file_id": self.alternate_id, "revision": 4,
+                "path": "notes/original.md", "hash": alternate["hash"],
+                "operation": "put", "state": "pending",
+            }],
+            "spool": {
+                "path": ".ainote/sync-spool/" + alternate["hash"], "kind": "regular",
+                "hash": alternate["hash"], "size": 17,
+            },
+        }
+
+    def validate_rejection(self, before, after):
+        validate_path_tree_rejection(self.vault, self.binding, *self.receipts(), before, after)
+
+    def test_rejection_comparison_ignores_row_order_and_keeps_its_inputs(self):
+        before = self.rejection_snapshot()
+        after = deepcopy(before)
+        after["operations"].reverse()
+        inputs = deepcopy((before, after))
+        self.validate_rejection(before, after)
+        self.assertEqual((before, after), inputs)
+
+    def test_rejection_rejects_orphan_receipt_or_recorded_decision_on_either_side(self):
+        for table in ("sync_resolutions", "sync_review_receipts"):
+            for index in (0, 1):
+                snapshots = (self.rejection_snapshot(), self.rejection_snapshot())
+                snapshots[index][table]["rows"].append({"unexpected": "nonempty"})
+                with self.subTest(table=table, index=index), self.assertRaises(ValueError):
+                    self.validate_rejection(*snapshots)
+
+    def test_rejection_requires_the_exact_scope_for_each_empty_table(self):
+        before = self.rejection_snapshot()
+        after = deepcopy(before)
+        after["sync_review_receipts"]["sequence"] = 2
+        with self.assertRaises(ValueError):
+            self.validate_rejection(before, after)
+        after = deepcopy(before)
+        after["sync_resolutions"]["binding"] = "64e1159f-cdae-4544-8c02-68d377747207"
+        with self.assertRaises(ValueError):
+            self.validate_rejection(before, after)
+
+    def test_rejection_rejects_new_operations_and_mutated_outbox_or_live_file(self):
+        before = self.rejection_snapshot()
+        after = deepcopy(before)
+        after["operations"].append(dict(after["operations"][0], operation_id="7" * 32))
+        with self.assertRaises(ValueError):
+            self.validate_rejection(before, after)
+        after = deepcopy(before)
+        after["outbox"][0]["state"] = "acked"
+        with self.assertRaises(ValueError):
+            self.validate_rejection(before, after)
+        after = deepcopy(before)
+        after["preconditions"]["files"]["revision"] += 1
+        with self.assertRaises(ValueError):
+            self.validate_rejection(before, after)
+
+    def test_rejection_rejects_even_matching_unbounded_or_duplicate_journals(self):
+        for count, duplicate in ((17, False), (2, True)):
+            before = self.rejection_snapshot()
+            first = before["operations"][0]
+            before["operations"] = [
+                dict(first, operation_id=first["operation_id"] if duplicate else f"{n:032d}")
+                for n in range(count)
+            ]
+            with self.subTest(count=count, duplicate=duplicate), self.assertRaises(ValueError):
+                self.validate_rejection(before, deepcopy(before))
+
+    def test_rejection_requires_preexisting_unchanged_occupant_spool(self):
+        for change in ({"size": 18}, {"kind": "absent"}, {"hash": "7" * 64}, {"path": ".ainote/sync-spool/other"}):
+            before = self.rejection_snapshot()
+            after = deepcopy(before)
+            after["spool"].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.validate_rejection(before, after)
+        before = self.rejection_snapshot()
+        del before["spool"]
+        with self.assertRaises(ValueError):
+            self.validate_rejection(before, self.rejection_snapshot())
 
 if __name__ == "__main__":
     unittest.main()

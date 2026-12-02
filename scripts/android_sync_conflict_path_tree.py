@@ -124,3 +124,59 @@ def validate_path_tree_preconditions(
     }, "original path")
     for path in _ABSENT_PATHS:
         _check_observed_row(paths[path], {"kind": "absent"}, "absent path")
+
+
+_JOURNAL_COLUMNS = {
+    "operations": ("operation_id", "fingerprint", "state"),
+    "outbox": ("operation_id", "file_id", "revision", "path", "hash", "operation", "state"),
+}
+_MAX_JOURNAL_ROWS = 16
+
+
+def _journal_by_operation(rows, name):
+    if type(rows) is not list or len(rows) > _MAX_JOURNAL_ROWS:
+        raise ValueError(f"Unbounded synthetic copy-path {name}")
+    indexed = {}
+    for row in rows:
+        if type(row) is not dict or row.keys() != set(_JOURNAL_COLUMNS[name]):
+            raise ValueError(f"Incomplete synthetic copy-path {name} row")
+        for field, value in row.items():
+            if field == "revision":
+                if type(value) is not int or not 1 <= value <= 2**63 - 1:
+                    raise ValueError("Invalid synthetic copy-path outbox revision")
+            elif type(value) is not str or len(value) > 256:
+                raise ValueError(f"Invalid synthetic copy-path {name} cell")
+        operation_id = row["operation_id"]
+        if not _ID.fullmatch(operation_id) or operation_id in indexed:
+            raise ValueError(f"Invalid synthetic copy-path {name} operation ID")
+        indexed[operation_id] = row
+    return indexed
+
+
+def validate_path_tree_rejection(
+    vault_id, binding_id, original, alternate, deleted, before, after,
+):
+    """Compare synthetic observations bounding an attempted copy at the reserved path."""
+    sections = {"preconditions", "sync_resolutions", "sync_review_receipts", "spool", *_JOURNAL_COLUMNS}
+    records = []
+    for snapshot in (before, after):
+        if type(snapshot) is not dict or snapshot.keys() != sections:
+            raise ValueError("Incomplete synthetic copy-path rejection observation")
+        validate_path_tree_preconditions(
+            vault_id, binding_id, original, alternate, deleted, snapshot["preconditions"],
+        )
+
+        scope = {"binding": binding_id, "sequence": deleted["sequence"], "rows": []}
+        _check_observed_row(snapshot["sync_resolutions"], scope, "empty decisions")
+        _check_observed_row(snapshot["sync_review_receipts"], scope, "empty review receipts")
+        digest = alternate["hash"]
+        _check_observed_row(snapshot["spool"], {
+            "path": ".ainote/sync-spool/" + digest,
+            "kind": "regular", "hash": digest, "size": alternate["size"],
+        }, "original digest spool")
+        records.append({
+            name: _journal_by_operation(snapshot[name], name) for name in _JOURNAL_COLUMNS
+        })
+
+    if before["preconditions"] != after["preconditions"] or records[0] != records[1]:
+        raise ValueError("Synthetic copy-path rejection changed the original observation")
