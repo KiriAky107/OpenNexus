@@ -3,6 +3,7 @@ from hashlib import sha256
 import unittest
 
 from android_sync_conflict_path_tree import (
+    next_path_tree_action,
     validate_path_tree_preconditions,
     validate_path_tree_rejection,
     validate_path_tree_revisions,
@@ -34,6 +35,56 @@ class CopyPathConflictFixture(unittest.TestCase):
             revision(2, self.alternate_id, "notes/Résumé.md/part.md", b"recreated content"),
             revision(3, self.original_id, "notes/original.md", b""),
         )
+
+    def test_next_action_uses_exact_paths_content_and_original_delete_id(self):
+        original, alternate, _ = self.receipts()
+        expected = (
+            ((), (1, "notes/original.md", "put", 0, b"old content", None)),
+            ((original,), (2, "notes/Résumé.md/part.md", "put", 0, b"recreated content", None)),
+            ((original, alternate), (3, "notes/original.md", "delete", 1, b"", self.original_id)),
+        )
+        for prefix, fields in expected:
+            with self.subTest(sequence=fields[0]):
+                before = deepcopy(prefix)
+                action = next_path_tree_action(self.vault, self.device, prefix)
+                self.assertEqual(
+                    (action.sequence, action.path, action.operation, action.base_revision,
+                     action.content, action.file_id),
+                    fields,
+                )
+                self.assertEqual(prefix, before)
+
+    def test_next_action_validates_vault_and_device_before_first_action(self):
+        for vault, device in ((None, self.device), (self.vault, ""), ("v" * 32, self.device)):
+            with self.subTest(vault=vault, device=device), self.assertRaises(ValueError):
+                next_path_tree_action(vault, device)
+
+    def test_next_action_rejects_foreign_publisher_and_path_alias(self):
+        original, alternate, _ = self.receipts()
+        for prefix in (
+            (dict(original, device_id="8" * 32),),
+            (original, dict(alternate, device_id="8" * 32)),
+            (original, dict(alternate, path="notes/Résumé.md")),
+        ):
+            with self.subTest(prefix=prefix), self.assertRaises(ValueError):
+                next_path_tree_action(self.vault, self.device, prefix)
+
+    def test_next_action_rejects_out_of_order_or_reused_receipts(self):
+        original, alternate, _ = self.receipts()
+        for prefix in (
+            (alternate,),
+            (original, original),
+            (original, dict(alternate, file_id=self.original_id)),
+            (original, dict(alternate, operation_id=original["operation_id"])),
+        ):
+            with self.subTest(prefix=prefix), self.assertRaises(ValueError):
+                next_path_tree_action(self.vault, self.device, prefix)
+
+    def test_next_action_rejects_completed_sequence_and_invalid_prefix_type(self):
+        original, alternate, deleted = self.receipts()
+        for prefix in ((original, alternate, deleted), [original], None):
+            with self.subTest(prefix=prefix), self.assertRaises(ValueError):
+                next_path_tree_action(self.vault, self.device, prefix)
 
     def test_receipts_fit_fixed_paths_and_preserve_input(self):
         receipts = self.receipts()

@@ -1,5 +1,6 @@
 """Validate synthetic inputs for the Android copy-path conflict fixture."""
 
+from dataclasses import dataclass, replace
 from hashlib import sha256
 import re
 
@@ -23,38 +24,75 @@ _REVISION_FIELDS = frozenset((
 ))
 
 
-def validate_path_tree_revisions(vault_id, original, alternate, deleted):
-    """Check the initial three revisions of the fixed empty-vault fixture.
+@dataclass(frozen=True, slots=True)
+class CopyPathAction:
+    sequence: int
+    path: str
+    operation: str
+    base_revision: int
+    content: bytes
+    file_id: str | None = None
 
-    Raises ValueError for an invalid sequence of synthetic receipts.
-    """
+
+_ACTIONS = (
+    CopyPathAction(1, ORIGINAL_PATH, "put", 0, ORIGINAL_CONTENT),
+    CopyPathAction(2, ALTERNATE_HEAD_PATH, "put", 0, ALTERNATE_CONTENT),
+    CopyPathAction(3, ORIGINAL_PATH, "delete", 1, b""),
+)
+
+
+def next_path_tree_action(vault_id, device_id, receipts=()):
+    """Describe the next fixed action after validating the observed receipt prefix."""
+    if type(device_id) is not str or not _ID.fullmatch(device_id):
+        raise ValueError("Invalid copy-path fixture device")
+    if type(receipts) is not tuple or len(receipts) >= len(_ACTIONS):
+        raise ValueError("No pending copy-path fixture action")
+    _validate_revision_prefix(vault_id, receipts)
+    if any(receipt["device_id"] != device_id for receipt in receipts):
+        raise ValueError("Unexpected copy-path fixture publisher")
+
+    action = _ACTIONS[len(receipts)]
+    if action.operation == "delete":
+        return replace(action, file_id=receipts[0]["file_id"])
+    return action
+
+
+def validate_path_tree_revisions(vault_id, original, alternate, deleted):
+    """Check the initial three revisions of the fixed empty-vault fixture."""
+    _validate_revision_prefix(vault_id, (original, alternate, deleted))
+
+
+def _validate_revision_prefix(vault_id, receipts):
     if type(vault_id) is not str or not _VAULT_ID.fullmatch(vault_id):
         raise ValueError("Invalid copy-path fixture vault")
 
-    expected = (
-        (original, ORIGINAL_PATH, "put", 0, ORIGINAL_CONTENT),
-        (alternate, ALTERNATE_HEAD_PATH, "put", 0, ALTERNATE_CONTENT),
-        (deleted, ORIGINAL_PATH, "delete", 1, b""),
-    )
-    for sequence, (receipt, path, operation, base, content) in enumerate(expected, 1):
+    for receipt, action in zip(receipts, _ACTIONS):
         if type(receipt) is not dict or not _REVISION_FIELDS.issubset(receipt):
             raise ValueError("Incomplete copy-path fixture revision")
 
         for field in ("device_id", "operation_id", "file_id"):
             if type(receipt[field]) is not str or not _ID.fullmatch(receipt[field]):
                 raise ValueError("Invalid copy-path fixture revision ID")
-        for field, value in (("sequence", sequence), ("base_revision", base), ("size", len(content))):
+        for field, value in (
+            ("sequence", action.sequence), ("base_revision", action.base_revision),
+            ("size", len(action.content)),
+        ):
             if type(receipt[field]) is not int or receipt[field] != value:
                 raise ValueError("Invalid copy-path fixture revision position or size")
 
-        digest = sha256(content).hexdigest() if operation == "put" else None
-        for field, value in (("vault_id", vault_id), ("path", path), ("operation", operation), ("hash", digest)):
+        digest = sha256(action.content).hexdigest() if action.operation == "put" else None
+        for field, value in (
+            ("vault_id", vault_id), ("path", action.path),
+            ("operation", action.operation), ("hash", digest),
+        ):
             if type(receipt[field]) is not type(value) or receipt[field] != value:
                 raise ValueError("Invalid copy-path fixture revision content or scope")
 
-    if original["file_id"] == alternate["file_id"] or original["file_id"] != deleted["file_id"]:
+    if len(receipts) >= 2 and receipts[0]["file_id"] == receipts[1]["file_id"]:
         raise ValueError("Invalid copy-path fixture file lineage")
-    if len({original["operation_id"], alternate["operation_id"], deleted["operation_id"]}) != 3:
+    if len(receipts) == 3 and receipts[0]["file_id"] != receipts[2]["file_id"]:
+        raise ValueError("Invalid copy-path fixture file lineage")
+    if len({receipt["operation_id"] for receipt in receipts}) != len(receipts):
         raise ValueError("Duplicate copy-path fixture operation")
 
 
