@@ -88,7 +88,17 @@ mod tests {
                     assert_eq!(stream.read(&mut byte).unwrap(), 1);
                     request.push(byte[0]);
                 }
-                requests.push(String::from_utf8(request).unwrap());
+                let request = String::from_utf8(request).unwrap();
+                let body_length = request
+                    .lines()
+                    .skip(1)
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("Content-Length"))
+                    .map_or(0, |(_, value)| value.trim().parse::<usize>().unwrap());
+                assert!(body_length <= 65536);
+                // Consume the request body before closing so a TCP reset cannot discard the reply.
+                stream.read_exact(&mut vec![0; body_length]).unwrap();
+                requests.push(request);
                 let data = serde_json::to_vec(&body).unwrap();
                 write!(stream,"HTTP/1.1 {status} Test response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",data.len()).unwrap();
                 stream.write_all(&data).unwrap();
