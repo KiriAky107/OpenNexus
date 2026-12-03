@@ -1,6 +1,9 @@
 package cc.kronecker.opennexus.testdriver;
 
+import android.app.UiAutomation;
+import android.os.Build;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -27,23 +30,25 @@ final class ReleaseSyncCopyPathReview {
     private static final String COPY_CHOICE = "Save local copy and use remote";
     private static final String PATH_LABEL = "Relative copy path";
     private static final String PATH_PLACEHOLDER = "attachments/note-copy.md";
+    private static final String APP = ReleaseScene.application(true);
+    private static final int MAX_ACTIVE_NODES = 2500;
     private static final int MAX_DIALOG_NODES = 128;
     private static final int MAX_PARENT_DEPTH = 8;
 
     private enum Phase { INITIAL, REVIEW, FROZEN, RECHECKED, REJECTED, RESELECT, CLOSED }
 
-    private final ReleaseSyncRuntimeProbe probe;
+    private final UiAutomation automation;
     private Phase phase = Phase.INITIAL;
     private boolean observing;
     private int window = -1;
     private String frozenDigest;
 
-    ReleaseSyncCopyPathReview(ReleaseSyncRuntimeProbe probe) {
-        this.probe = Objects.requireNonNull(probe);
+    ReleaseSyncCopyPathReview(UiAutomation automation) {
+        this.automation = Objects.requireNonNull(automation);
     }
 
     void observeRecreatedPath() {
-        observe(Phase.INITIAL, Phase.REVIEW, nodes -> requireVisibleInWindow(probe, nodes, window, WARNING));
+        observe(Phase.INITIAL, Phase.REVIEW, nodes -> requireVisibleInWindow(nodes, window, WARNING));
     }
 
     void observeFrozenCopy() {
@@ -59,7 +64,7 @@ final class ReleaseSyncCopyPathReview {
     private String displayedCopyDigest(List<AccessibilityNodeInfo> nodes) {
         List<AccessibilityNodeInfo> parents = new ArrayList<>();
         try {
-            AccessibilityNodeInfo confirm = requireVisibleInWindow(probe, nodes, window, CONFIRM);
+            AccessibilityNodeInfo confirm = requireVisibleInWindow(nodes, window, CONFIRM);
             if (!confirm.isEnabled()) throw refused();
 
             AccessibilityNodeInfo parent = confirm;
@@ -67,8 +72,8 @@ final class ReleaseSyncCopyPathReview {
                 parent = parent.getParent();
                 if (parent == null) break;
                 parents.add(parent);
-                requireOwned(probe, parent, window);
-                String digest = dialogDigest(probe, parent, window);
+                requireOwned(parent, window);
+                String digest = dialogDigest(parent, window);
                 if (digest != null) return digest;
             }
             throw refused();
@@ -80,31 +85,31 @@ final class ReleaseSyncCopyPathReview {
     // These snapshots describe visible UI. They cannot authorize or attest input or Native writes.
     void observeRejectedCopy() {
         observe(Phase.RECHECKED, Phase.REJECTED, nodes -> {
-            requireVisibleInWindow(probe, nodes, window, REJECTION_ALERT);
-            requireVisibleInWindow(probe, nodes, window, CHECK_ORIGINAL);
-            if (!requireVisibleInWindow(probe, nodes, window, READ_ORIGINAL).isEnabled()) throw refused();
-            requireAbsent(probe, nodes, window, RESELECT, RESUME, CONFIRM);
+            requireVisibleInWindow(nodes, window, REJECTION_ALERT);
+            requireVisibleInWindow(nodes, window, CHECK_ORIGINAL);
+            if (!requireVisibleInWindow(nodes, window, READ_ORIGINAL).isEnabled()) throw refused();
+            requireAbsent(nodes, window, RESELECT, RESUME, CONFIRM);
         });
     }
 
     void observeReselectAvailable() {
         observe(Phase.REJECTED, Phase.RESELECT, nodes -> {
-            requireVisibleInWindow(probe, nodes, window, MISSING_ORIGINAL);
-            if (!requireVisibleInWindow(probe, nodes, window, RESELECT).isEnabled()) throw refused();
-            requireAbsent(probe, nodes, window, CHECK_ORIGINAL, RESUME, CONFIRM);
+            requireVisibleInWindow(nodes, window, MISSING_ORIGINAL);
+            if (!requireVisibleInWindow(nodes, window, RESELECT).isEnabled()) throw refused();
+            requireAbsent(nodes, window, CHECK_ORIGINAL, RESUME, CONFIRM);
         });
     }
 
     void observeReopenedReview() {
         observe(Phase.RESELECT, Phase.CLOSED, nodes -> {
-            requireVisibleInWindow(probe, nodes, window, WARNING);
-            requireAbsent(probe, nodes, window, READ_ORIGINAL, RESELECT, RESUME, CONFIRM);
-            if (requireVisibleInWindow(probe, nodes, window, COPY_CHOICE).isEnabled()) throw refused();
+            requireVisibleInWindow(nodes, window, WARNING);
+            requireAbsent(nodes, window, READ_ORIGINAL, RESELECT, RESUME, CONFIRM);
+            if (requireVisibleInWindow(nodes, window, COPY_CHOICE).isEnabled()) throw refused();
 
             AccessibilityNodeInfo field = null;
             for (AccessibilityNodeInfo node : nodes) {
-                if (!sameWindow(probe, node, window) || !node.isVisibleToUser()
-                    || node.isPassword() || !node.isEditable() || !hasCopyPathLabel(probe, node, window)) continue;
+                if (!sameWindow(node, window) || !node.isVisibleToUser()
+                    || node.isPassword() || !node.isEditable() || !hasCopyPathLabel(node, window)) continue;
                 if (field != null) throw refused();
                 field = node;
             }
@@ -128,9 +133,9 @@ final class ReleaseSyncCopyPathReview {
         }
         observing = true;
         try {
-            List<AccessibilityNodeInfo> nodes = probe.nodes();
+            List<AccessibilityNodeInfo> nodes = readActiveNodes();
             try {
-                int observedWindow = activeWindow(probe, nodes);
+                int observedWindow = activeWindow(nodes);
                 if (window >= 0 && window != observedWindow) throw refused();
                 window = observedWindow;
                 inspect.accept(nodes);
@@ -151,11 +156,55 @@ final class ReleaseSyncCopyPathReview {
         }
     }
 
-    private static boolean hasCopyPathLabel(ReleaseSyncRuntimeProbe probe, AccessibilityNodeInfo field, int window) {
+    private List<AccessibilityNodeInfo> readActiveNodes() {
+        if (Build.VERSION.SDK_INT >= 34) automation.clearCache();
+        AccessibilityNodeInfo root = automation.getRootInActiveWindow();
+        if (root == null) throw refused();
+        List<AccessibilityNodeInfo> nodes = new ArrayList<>();
+        nodes.add(root);
+        boolean completed = false;
+        try {
+            int window = activeWindow(nodes);
+            requireActiveApplicationWindow(window);
+            for (int row = 0; row < nodes.size(); row++) {
+                AccessibilityNodeInfo node = nodes.get(row);
+                if (!sameWindow(node, window)) throw refused();
+                if (node.isPassword()) continue;
+                for (int index = 0; index < node.getChildCount(); index++) {
+                    if (nodes.size() >= MAX_ACTIVE_NODES - 1) throw refused();
+                    AccessibilityNodeInfo child = node.getChild(index);
+                    if (child == null) throw refused();
+                    nodes.add(child);
+                }
+            }
+            completed = true;
+            return nodes;
+        } finally {
+            if (!completed) recycle(nodes);
+        }
+    }
+
+    private void requireActiveApplicationWindow(int id) {
+        List<AccessibilityWindowInfo> windows = automation.getWindows();
+        int matches = 0;
+        try {
+            for (AccessibilityWindowInfo window : windows) {
+                if (window.getId() != id) continue;
+                if (!window.isActive() || !window.isFocused() || window.getDisplayId() != 0
+                    || window.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) throw refused();
+                matches++;
+            }
+            if (matches != 1) throw refused();
+        } finally {
+            for (AccessibilityWindowInfo window : windows) window.recycle();
+        }
+    }
+
+    private static boolean hasCopyPathLabel(AccessibilityNodeInfo field, int window) {
         AccessibilityNodeInfo label = field.getLabeledBy();
         if (label != null) {
             try {
-                return sameWindow(probe, label, window) && !label.isPassword() && !label.isEditable()
+                return sameWindow(label, window) && !label.isPassword() && !label.isEditable()
                     && AuthRuntimeProbe.label(label, PATH_LABEL);
             } finally {
                 label.recycle();
@@ -166,48 +215,47 @@ final class ReleaseSyncCopyPathReview {
         AccessibilityNodeInfo parent = field.getParent();
         if (parent == null) return false;
         try {
-            return sameWindow(probe, parent, window) && !parent.isPassword() && !parent.isEditable()
+            return sameWindow(parent, window) && !parent.isPassword() && !parent.isEditable()
                 && parent.getChildCount() == 1 && AuthRuntimeProbe.label(parent, PATH_LABEL);
         } finally {
             parent.recycle();
         }
     }
 
-    private static int activeWindow(ReleaseSyncRuntimeProbe probe, List<AccessibilityNodeInfo> nodes) {
-        if (nodes.isEmpty() || nodes.size() >= 2500) throw refused();
+    private static int activeWindow(List<AccessibilityNodeInfo> nodes) {
+        if (nodes.isEmpty() || nodes.size() >= MAX_ACTIVE_NODES) throw refused();
         AccessibilityNodeInfo root = nodes.get(0);
         int window = root.getWindowId();
         if (window < 0) throw refused();
-        requireOwned(probe, root, window);
+        requireOwned(root, window);
         return window;
     }
 
-    private static AccessibilityNodeInfo requireVisibleInWindow(ReleaseSyncRuntimeProbe probe,
-            List<AccessibilityNodeInfo> nodes, int window, String label) {
-        AccessibilityNodeInfo node = requireUniqueVisible(probe, nodes, label);
-        if (!sameWindow(probe, node, window)) throw refused();
+    private static AccessibilityNodeInfo requireVisibleInWindow(List<AccessibilityNodeInfo> nodes, int window, String label) {
+        AccessibilityNodeInfo node = requireUniqueVisible(nodes, label);
+        if (!sameWindow(node, window)) throw refused();
         return node;
     }
 
-    private static void requireAbsent(ReleaseSyncRuntimeProbe probe, List<AccessibilityNodeInfo> nodes,
+    private static void requireAbsent(List<AccessibilityNodeInfo> nodes,
                                       int window, String... labels) {
         for (AccessibilityNodeInfo node : nodes) {
-            if (!sameWindow(probe, node, window) || !node.isVisibleToUser() || node.isPassword() || node.isEditable())
+            if (!sameWindow(node, window) || !node.isVisibleToUser() || node.isPassword() || node.isEditable())
                 continue;
             for (String label : labels)
                 if (AuthRuntimeProbe.label(node, label)) throw refused();
         }
     }
 
-    private static boolean sameWindow(ReleaseSyncRuntimeProbe probe, AccessibilityNodeInfo node, int window) {
-        return node.getWindowId() == window && probe.APP.equals(AuthRuntimeProbe.text(node.getPackageName()));
+    private static boolean sameWindow(AccessibilityNodeInfo node, int window) {
+        return node.getWindowId() == window && APP.equals(AuthRuntimeProbe.text(node.getPackageName()));
     }
 
-    private static String dialogDigest(ReleaseSyncRuntimeProbe probe, AccessibilityNodeInfo root, int window) {
+    private static String dialogDigest(AccessibilityNodeInfo root, int window) {
         List<AccessibilityNodeInfo> children = new ArrayList<>();
         try {
             List<String> labels = new ArrayList<>();
-            collectLabels(probe, root, window, labels, children, 0);
+            collectLabels(root, window, labels, children, 0);
             if (!labels.contains(TITLE)) return null;
             String digest = fieldValue(labels, "Review digest");
             if (!labels.contains(COPY_EFFECT)
@@ -222,9 +270,9 @@ final class ReleaseSyncCopyPathReview {
         }
     }
 
-    private static void collectLabels(ReleaseSyncRuntimeProbe probe, AccessibilityNodeInfo node, int window,
+    private static void collectLabels(AccessibilityNodeInfo node, int window,
                                       List<String> labels, List<AccessibilityNodeInfo> children, int depth) {
-        requireOwned(probe, node, window);
+        requireOwned(node, window);
         CharSequence value = node.getText();
         if (value != null && value.length() > 0) {
             // Keep positions without keeping account, endpoint, or document text.
@@ -240,7 +288,7 @@ final class ReleaseSyncCopyPathReview {
             AccessibilityNodeInfo child = node.getChild(index);
             if (child == null) throw refused();
             children.add(child);
-            collectLabels(probe, child, window, labels, children, depth + 1);
+            collectLabels(child, window, labels, children, depth + 1);
         }
     }
 
@@ -250,13 +298,12 @@ final class ReleaseSyncCopyPathReview {
             ? labels.get(position + 1) : null;
     }
 
-    private static AccessibilityNodeInfo requireUniqueVisible(ReleaseSyncRuntimeProbe probe,
-            List<AccessibilityNodeInfo> nodes, String label) {
-        if (nodes.isEmpty() || nodes.size() >= 2500) throw refused();
+    private static AccessibilityNodeInfo requireUniqueVisible(List<AccessibilityNodeInfo> nodes, String label) {
+        if (nodes.isEmpty() || nodes.size() >= MAX_ACTIVE_NODES) throw refused();
         AccessibilityNodeInfo match = null;
         for (AccessibilityNodeInfo node : nodes) {
             if (!node.isVisibleToUser() || node.isPassword() || node.isEditable()
-                || !probe.APP.equals(AuthRuntimeProbe.text(node.getPackageName()))
+                || !APP.equals(AuthRuntimeProbe.text(node.getPackageName()))
                 || !AuthRuntimeProbe.label(node, label)) continue;
             if (match != null) throw refused();
             match = node;
@@ -265,9 +312,8 @@ final class ReleaseSyncCopyPathReview {
         return match;
     }
 
-    private static void requireOwned(ReleaseSyncRuntimeProbe probe, AccessibilityNodeInfo node, int window) {
-        probe.admitReviewPackage(node.getPackageName(), node.isPassword());
-        if (node.getWindowId() != window || node.isEditable()) throw refused();
+    private static void requireOwned(AccessibilityNodeInfo node, int window) {
+        if (!sameWindow(node, window) || node.isPassword() || node.isEditable()) throw refused();
     }
 
     private static void recycle(List<AccessibilityNodeInfo> nodes) {
