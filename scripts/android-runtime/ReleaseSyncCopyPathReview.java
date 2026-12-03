@@ -4,8 +4,10 @@ import android.view.accessibility.AccessibilityNodeInfo;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
+import java.util.function.Consumer;
 
-/** Observes an already-open release review for the owned recreated-path fixture. */
+/** Read-only continuity checks for the owned release recreated-path fixture. */
 final class ReleaseSyncCopyPathReview {
     private static final String WARNING = "The remote deletion applies to an older file. "
         + "A different local file now uses this path. A version at another path may still be kept.";
@@ -28,22 +30,36 @@ final class ReleaseSyncCopyPathReview {
     private static final int MAX_DIALOG_NODES = 128;
     private static final int MAX_PARENT_DEPTH = 8;
 
-    private ReleaseSyncCopyPathReview() {}
+    private enum Phase { INITIAL, REVIEW, FROZEN, RECHECKED, REJECTED, RESELECT, CLOSED }
 
-    static void observeRecreatedPath(ReleaseSyncRuntimeProbe probe) {
-        List<AccessibilityNodeInfo> nodes = probe.nodes();
-        try {
-            requireUniqueVisible(probe, nodes, WARNING);
-        } finally {
-            recycle(nodes);
-        }
+    private final ReleaseSyncRuntimeProbe probe;
+    private Phase phase = Phase.INITIAL;
+    private boolean observing;
+    private int window = -1;
+    private String frozenDigest;
+
+    ReleaseSyncCopyPathReview(ReleaseSyncRuntimeProbe probe) {
+        this.probe = Objects.requireNonNull(probe);
     }
 
-    static void observeFrozenCopy(ReleaseSyncRuntimeProbe probe) {
-        List<AccessibilityNodeInfo> nodes = probe.nodes();
+    void observeRecreatedPath() {
+        observe(Phase.INITIAL, Phase.REVIEW, nodes -> requireVisibleInWindow(probe, nodes, window, WARNING));
+    }
+
+    void observeFrozenCopy() {
+        observe(Phase.REVIEW, Phase.FROZEN, nodes -> frozenDigest = displayedCopyDigest(nodes));
+    }
+
+    void recheckFrozenCopy() {
+        observe(Phase.FROZEN, Phase.RECHECKED, nodes -> {
+            if (!frozenDigest.equals(displayedCopyDigest(nodes))) throw refused();
+        });
+    }
+
+    private String displayedCopyDigest(List<AccessibilityNodeInfo> nodes) {
         List<AccessibilityNodeInfo> parents = new ArrayList<>();
         try {
-            AccessibilityNodeInfo confirm = requireUniqueVisible(probe, nodes, CONFIRM);
+            AccessibilityNodeInfo confirm = requireVisibleInWindow(probe, nodes, window, CONFIRM);
             if (!confirm.isEnabled()) throw refused();
 
             AccessibilityNodeInfo parent = confirm;
@@ -51,46 +67,36 @@ final class ReleaseSyncCopyPathReview {
                 parent = parent.getParent();
                 if (parent == null) break;
                 parents.add(parent);
-                requireOwned(probe, parent, confirm.getWindowId());
-                if (matchesDialog(probe, parent, confirm)) return;
+                requireOwned(probe, parent, window);
+                String digest = dialogDigest(probe, parent, window);
+                if (digest != null) return digest;
             }
             throw refused();
         } finally {
             recycle(parents);
-            recycle(nodes);
         }
     }
 
     // These snapshots describe visible UI. They cannot authorize or attest input or Native writes.
-    static void observeRejectedCopy(ReleaseSyncRuntimeProbe probe) {
-        List<AccessibilityNodeInfo> nodes = probe.nodes();
-        try {
-            int window = activeWindow(probe, nodes);
+    void observeRejectedCopy() {
+        observe(Phase.RECHECKED, Phase.REJECTED, nodes -> {
             requireVisibleInWindow(probe, nodes, window, REJECTION_ALERT);
             requireVisibleInWindow(probe, nodes, window, CHECK_ORIGINAL);
             if (!requireVisibleInWindow(probe, nodes, window, READ_ORIGINAL).isEnabled()) throw refused();
             requireAbsent(probe, nodes, window, RESELECT, RESUME, CONFIRM);
-        } finally {
-            recycle(nodes);
-        }
+        });
     }
 
-    static void observeReselectAvailable(ReleaseSyncRuntimeProbe probe) {
-        List<AccessibilityNodeInfo> nodes = probe.nodes();
-        try {
-            int window = activeWindow(probe, nodes);
+    void observeReselectAvailable() {
+        observe(Phase.REJECTED, Phase.RESELECT, nodes -> {
             requireVisibleInWindow(probe, nodes, window, MISSING_ORIGINAL);
             if (!requireVisibleInWindow(probe, nodes, window, RESELECT).isEnabled()) throw refused();
             requireAbsent(probe, nodes, window, CHECK_ORIGINAL, RESUME, CONFIRM);
-        } finally {
-            recycle(nodes);
-        }
+        });
     }
 
-    static void observeReopenedReview(ReleaseSyncRuntimeProbe probe) {
-        List<AccessibilityNodeInfo> nodes = probe.nodes();
-        try {
-            int window = activeWindow(probe, nodes);
+    void observeReopenedReview() {
+        observe(Phase.RESELECT, Phase.CLOSED, nodes -> {
             requireVisibleInWindow(probe, nodes, window, WARNING);
             requireAbsent(probe, nodes, window, READ_ORIGINAL, RESELECT, RESUME, CONFIRM);
             if (requireVisibleInWindow(probe, nodes, window, COPY_CHOICE).isEnabled()) throw refused();
@@ -106,8 +112,42 @@ final class ReleaseSyncCopyPathReview {
             CharSequence value = field.getText();
             if (value != null && value.length() != 0
                 && !(field.isShowingHintText() && PATH_PLACEHOLDER.contentEquals(value))) throw refused();
+        });
+    }
+
+    synchronized void close() {
+        phase = Phase.CLOSED;
+        window = -1;
+        frozenDigest = null;
+    }
+
+    private synchronized void observe(Phase expected, Phase next, Consumer<List<AccessibilityNodeInfo>> inspect) {
+        if (observing || phase != expected) {
+            close();
+            throw refused();
+        }
+        observing = true;
+        try {
+            List<AccessibilityNodeInfo> nodes = probe.nodes();
+            try {
+                int observedWindow = activeWindow(probe, nodes);
+                if (window >= 0 && window != observedWindow) throw refused();
+                window = observedWindow;
+                inspect.accept(nodes);
+            } finally {
+                recycle(nodes);
+            }
+            if (phase != expected) throw refused();
+            if (next == Phase.CLOSED) close();
+            else phase = next;
+        } catch (RuntimeException error) {
+            close();
+            throw refused();
+        } catch (Error error) {
+            close();
+            throw error;
         } finally {
-            recycle(nodes);
+            observing = false;
         }
     }
 
@@ -137,6 +177,7 @@ final class ReleaseSyncCopyPathReview {
         if (nodes.isEmpty() || nodes.size() >= 2500) throw refused();
         AccessibilityNodeInfo root = nodes.get(0);
         int window = root.getWindowId();
+        if (window < 0) throw refused();
         requireOwned(probe, root, window);
         return window;
     }
@@ -162,20 +203,20 @@ final class ReleaseSyncCopyPathReview {
         return node.getWindowId() == window && probe.APP.equals(AuthRuntimeProbe.text(node.getPackageName()));
     }
 
-    private static boolean matchesDialog(ReleaseSyncRuntimeProbe probe, AccessibilityNodeInfo root,
-                                         AccessibilityNodeInfo confirm) {
+    private static String dialogDigest(ReleaseSyncRuntimeProbe probe, AccessibilityNodeInfo root, int window) {
         List<AccessibilityNodeInfo> children = new ArrayList<>();
         try {
             List<String> labels = new ArrayList<>();
-            collectLabels(probe, root, confirm.getWindowId(), labels, children, 0);
-            if (!labels.contains(TITLE)) return false;
+            collectLabels(probe, root, window, labels, children, 0);
+            if (!labels.contains(TITLE)) return null;
+            String digest = fieldValue(labels, "Review digest");
             if (!labels.contains(COPY_EFFECT)
-                || !fieldIs(labels, "Choice", COPY_CHOICE)
-                || !fieldIs(labels, "Copy path", COPY_PATH)
-                || !fieldIs(labels, "Remote sequence", "3")
-                || !fieldIs(labels, "Review digest", "<digest>")
+                || !COPY_CHOICE.equals(fieldValue(labels, "Choice"))
+                || !COPY_PATH.equals(fieldValue(labels, "Copy path"))
+                || !"3".equals(fieldValue(labels, "Remote sequence"))
+                || digest == null || !digest.matches("[0-9a-f]{64}")
                 || labels.stream().filter(CONFIRM::equals).count() != 1) throw refused();
-            return true;
+            return digest;
         } finally {
             recycle(children);
         }
@@ -191,7 +232,7 @@ final class ReleaseSyncCopyPathReview {
             labels.add(switch (label) {
                 case TITLE, CONFIRM, COPY_EFFECT, COPY_PATH, "Choice", COPY_CHOICE,
                     "Copy path", "Remote sequence", "Review digest", "3" -> label;
-                default -> label.matches("[0-9a-f]{64}") ? "<digest>" : "<other>";
+                default -> label.matches("[0-9a-f]{64}") ? label : "<other>";
             });
         }
         for (int index = 0; index < node.getChildCount(); index++) {
@@ -203,10 +244,10 @@ final class ReleaseSyncCopyPathReview {
         }
     }
 
-    private static boolean fieldIs(List<String> labels, String field, String expected) {
+    private static String fieldValue(List<String> labels, String field) {
         int position = labels.indexOf(field);
-        return position >= 0 && position == labels.lastIndexOf(field)
-            && position + 1 < labels.size() && expected.equals(labels.get(position + 1));
+        return position >= 0 && position == labels.lastIndexOf(field) && position + 1 < labels.size()
+            ? labels.get(position + 1) : null;
     }
 
     private static AccessibilityNodeInfo requireUniqueVisible(ReleaseSyncRuntimeProbe probe,
