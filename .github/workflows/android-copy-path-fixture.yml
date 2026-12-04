@@ -1,0 +1,30 @@
+name: Android copy-path fixture
+
+on:
+  push:
+    branches: [feat/android-sync-foreground]
+    paths:
+      - .github/workflows/android-copy-path-fixture.yml
+      - scripts/android_auth_fixture.py
+      - scripts/android_sync_conflict_path_tree.py
+      - scripts/android_sync_fixture.py
+      - scripts/android_sync_peer.py
+      - scripts/android_sync_setup.py
+      - scripts/test_android_sync_conflict_path_tree.py
+
+permissions:
+  contents: read
+
+jobs:
+  copy-path-fixture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Test the fixed copy-path actions and receipts
+        run: python -B scripts/test_android_sync_conflict_path_tree.py -v
