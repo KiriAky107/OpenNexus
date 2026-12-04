@@ -4,6 +4,7 @@ import unittest
 
 from android_sync_conflict_path_tree import (
     next_path_tree_action,
+    validate_path_tree_journal,
     validate_path_tree_preconditions,
     validate_path_tree_receipt,
     validate_path_tree_rejection,
@@ -159,6 +160,45 @@ class CopyPathConflictFixture(unittest.TestCase):
                 validate_path_tree_receipt(
                     self.vault, self.device, (), self.intent(original), original, response=response,
                 )
+
+    def journal(self):
+        return tuple({"intent": self.intent(receipt), "receipt": receipt} for receipt in self.receipts())
+
+    def test_accepts_complete_ordered_journal_with_direct_and_recovered_receipts(self):
+        steps = self.journal()
+        steps[0]["response"] = {"status": 200, "body": dict(steps[0]["receipt"])}
+        steps[2]["response"] = {"status": 200, "body": dict(steps[2]["receipt"])}
+        before = deepcopy(steps)
+        validate_path_tree_journal(self.vault, self.device, steps)
+        self.assertEqual(steps, before)
+
+    def test_rejects_incomplete_overlong_or_reordered_journal(self):
+        steps = self.journal()
+        for invalid in (steps[:2], steps + steps[:1], (steps[1], steps[0], steps[2]), list(steps)):
+            with self.subTest(journal=invalid), self.assertRaises(ValueError):
+                validate_path_tree_journal(self.vault, self.device, invalid)
+
+    def test_rejects_missing_step_members_or_invalid_retained_response(self):
+        steps = self.journal()
+        for invalid in (
+            {"intent": steps[2]["intent"]},
+            {"receipt": steps[2]["receipt"]},
+            dict(steps[2], response=None),
+            dict(steps[2], response={"status": 503, "body": steps[2]["receipt"]}),
+            dict(steps[2], response={"status": 200, "body": steps[0]["receipt"]}),
+        ):
+            with self.subTest(step=invalid), self.assertRaises(ValueError):
+                validate_path_tree_journal(self.vault, self.device, (*steps[:2], invalid))
+
+    def test_rejects_earlier_mismatched_intent_and_foreign_final_receipt(self):
+        steps = self.journal()
+        wrong_receipt = dict(steps[2]["receipt"], vault_id="8" * 32)
+        for invalid in (
+            (dict(steps[0], intent=steps[1]["intent"]), *steps[1:]),
+            (*steps[:2], dict(steps[2], receipt=wrong_receipt)),
+        ):
+            with self.subTest(journal=invalid), self.assertRaises(ValueError):
+                validate_path_tree_journal(self.vault, self.device, invalid)
 
     def test_receipts_fit_fixed_paths_and_preserve_input(self):
         receipts = self.receipts()

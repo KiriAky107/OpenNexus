@@ -106,6 +106,31 @@ def validate_path_tree_receipt(vault_id, device_id, receipts, intent, receipt, *
             raise ValueError("Copy-path fixture response does not match its receipt")
 
 
+def validate_path_tree_journal(vault_id, device_id, steps):
+    """Check the complete ordered journal for the fixed copy-path fixture.
+
+    Each step contains the original intent and receipt, with a direct response
+    when retained. The caller supplies those observations from the owned run.
+    """
+    if type(steps) is not tuple or len(steps) != len(_ACTIONS):
+        raise ValueError("Incomplete copy-path fixture journal")
+
+    receipts = ()
+    for step in steps:
+        if type(step) is not dict or step.keys() not in (
+            {"intent", "receipt"}, {"intent", "receipt", "response"},
+        ):
+            raise ValueError("Incomplete copy-path fixture journal step")
+        if "response" in step and step["response"] is None:
+            raise ValueError("Invalid retained copy-path fixture response")
+
+        receipt = step["receipt"]
+        validate_path_tree_receipt(
+            vault_id, device_id, receipts, step["intent"], receipt, response=step.get("response"),
+        )
+        receipts += (receipt,)
+
+
 def validate_path_tree_revisions(vault_id, original, alternate, deleted):
     """Check the initial three revisions of the fixed empty-vault fixture."""
     _validate_revision_prefix(vault_id, (original, alternate, deleted))
