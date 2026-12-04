@@ -104,9 +104,64 @@ def validate_path_tree_receipt(vault_id, device_id, receipts, intent, receipt, *
         response_receipt = response["body"]
         if type(response_receipt) is not dict or not _REVISION_FIELDS.issubset(response_receipt):
             raise ValueError("Incomplete copy-path fixture response receipt")
-        if any(type(response_receipt[field]) is not type(receipt[field])
-               or response_receipt[field] != receipt[field] for field in _REVISION_FIELDS):
+        if not _matches_revision_fields(response_receipt, receipt):
             raise ValueError("Copy-path fixture response does not match its receipt")
+
+
+def _matches_revision_fields(observed, expected):
+    return type(observed) is dict and _REVISION_FIELDS.issubset(observed) and all(
+        type(observed[key]) is type(expected[key]) and observed[key] == expected[key]
+        for key in _REVISION_FIELDS
+    )
+
+
+def validate_path_tree_recovered_receipt(vault_id, device_id, receipts, intent, receipt, frames):
+    """Match a recovered receipt to retained Peer changes from the owned fixture.
+
+    The caller supplies the original frame bytes in lookup order. This check
+    validates their complete fixture prefix and does not establish provenance.
+    """
+    validate_path_tree_receipt(vault_id, device_id, receipts, intent, receipt)
+    if type(frames) is not tuple or not 1 <= len(frames) <= 2:
+        raise ValueError("Incomplete copy-path fixture changes lookup")
+
+    expected = (*receipts, receipt)
+    boundary = len(expected)
+    cursor = 0
+    failure = "Invalid copy-path fixture changes frame"
+    for raw in frames:
+        frame = _decode_journal_record(raw)
+        path = f"/sync/v1/vaults/{vault_id}/changes?cursor={cursor}&limit=500"
+        if cursor:
+            path += f"&boundary={boundary}"
+        if (frame.keys() != {"method", "path", "response", "server_offered_progress_may_advance",
+                            "client_apply_acknowledged"}
+                or frame["method"] != "GET" or frame["path"] != path
+                or frame["server_offered_progress_may_advance"] is not True
+                or frame["client_apply_acknowledged"] is not False):
+            raise ValueError(failure)
+        response = frame["response"]
+        if (type(response) is not dict or response.keys() != {"status", "body"}
+                or type(response["status"]) is not int or response["status"] != 200):
+            raise ValueError(failure)
+        body = response["body"]
+        if type(body) is not dict or body.keys() != {"items", "cursor", "boundary", "has_more"}:
+            raise ValueError(failure)
+        items = body["items"]
+        if type(items) is not list or not 1 <= len(items) <= boundary - cursor:
+            raise ValueError(failure)
+        next_cursor = cursor + len(items)
+        if (type(body["boundary"]) is not int or body["boundary"] != boundary
+                or type(body["cursor"]) is not int or body["cursor"] != next_cursor
+                or body["has_more"] is not (next_cursor < boundary)):
+            raise ValueError(failure)
+        if not all(_matches_revision_fields(row, original)
+                   for row, original in zip(items, expected[cursor:next_cursor])):
+            raise ValueError("Changes do not match the original copy-path fixture receipts")
+        cursor = next_cursor
+
+    if cursor != boundary:
+        raise ValueError("Incomplete copy-path fixture changes lookup")
 
 
 def _require_journal_steps(steps):

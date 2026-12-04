@@ -8,6 +8,7 @@ from android_sync_conflict_path_tree import (
     validate_path_tree_journal_bytes,
     validate_path_tree_preconditions,
     validate_path_tree_receipt,
+    validate_path_tree_recovered_receipt,
     validate_path_tree_rejection,
     validate_path_tree_revisions,
 )
@@ -254,6 +255,80 @@ class CopyPathConflictFixture(unittest.TestCase):
         for final in ({"intent": steps[2]["intent"]}, dict(steps[2], response=b"null")):
             with self.subTest(final=final.keys()), self.assertRaises(ValueError):
                 validate_path_tree_journal_bytes(self.vault, self.device, (*steps[:2], final))
+
+    def changes_frame(self, items, *, cursor=0, boundary=None):
+        end = cursor + len(items)
+        if boundary is None:
+            boundary = end
+        path = f"/sync/v1/vaults/{self.vault}/changes?cursor={cursor}&limit=500"
+        if cursor:
+            path += f"&boundary={boundary}"
+        return {
+            "method": "GET", "path": path,
+            "server_offered_progress_may_advance": True, "client_apply_acknowledged": False,
+            "response": {"status": 200, "body": {
+                "items": list(items), "cursor": end, "boundary": boundary, "has_more": end < boundary,
+            }},
+        }
+
+    def test_recovered_receipt_matches_each_original_lookup_prefix(self):
+        revisions = self.receipts()
+        for index, revision in enumerate(revisions):
+            with self.subTest(sequence=index + 1):
+                frames = (encoded(self.changes_frame(revisions[:index + 1])),)
+                validate_path_tree_recovered_receipt(
+                    self.vault, self.device, revisions[:index], self.intent(revision), revision, frames,
+                )
+
+    def test_recovered_receipt_accepts_ordered_pages_and_rejects_truncated_lookup(self):
+        original, alternate, deleted = self.receipts()
+        pages = (
+            encoded(self.changes_frame((original,), boundary=3)),
+            encoded(self.changes_frame((alternate, deleted), cursor=1, boundary=3)),
+        )
+        args = self.vault, self.device, (original, alternate), self.intent(deleted), deleted
+        validate_path_tree_recovered_receipt(*args, pages)
+        with self.assertRaises(ValueError):
+            validate_path_tree_recovered_receipt(*args, pages[:1])
+
+    def test_rejects_recovered_lookup_with_wrong_path_method_or_ack(self):
+        original, _, _ = self.receipts()
+        frame = self.changes_frame((original,))
+        for change in (
+            {"method": "POST"},
+            {"path": frame["path"].replace(self.vault, "8" * 32)},
+            {"client_apply_acknowledged": True},
+            {"server_offered_progress_may_advance": 1},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                validate_path_tree_recovered_receipt(
+                    self.vault, self.device, (), self.intent(original), original,
+                    (encoded(dict(frame, **change)),),
+                )
+
+    def test_rejects_missing_duplicate_and_wrong_device_or_operation_in_changes(self):
+        original, alternate, _ = self.receipts()
+        for items in (
+            (original,), (original, original), (alternate, original),
+            (original, dict(alternate, device_id="8" * 32)),
+            (original, dict(alternate, operation_id="9" * 32)),
+        ):
+            with self.subTest(items=items), self.assertRaises(ValueError):
+                validate_path_tree_recovered_receipt(
+                    self.vault, self.device, (original,), self.intent(alternate), alternate,
+                    (encoded(self.changes_frame(items)),),
+                )
+
+    def test_rejects_malformed_changes_payloads_and_surplus_pages(self):
+        original, _, _ = self.receipts()
+        frame = self.changes_frame((original,))
+        frame["response"]["body"]["cursor"] = True
+        valid = encoded(self.changes_frame((original,)))
+        for frames in ((), (encoded(frame),), (valid, valid), (b" " * 4097,)):
+            with self.subTest(frames=len(frames)), self.assertRaises(ValueError):
+                validate_path_tree_recovered_receipt(
+                    self.vault, self.device, (), self.intent(original), original, frames,
+                )
 
     def test_receipts_fit_fixed_paths_and_preserve_input(self):
         receipts = self.receipts()
