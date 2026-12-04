@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass, replace
 from hashlib import sha256
+import json
+from math import isfinite
 import re
 
 from android_sync_peer import revision_matches
@@ -21,6 +23,7 @@ _ABSENT_PATHS = (
     ALTERNATE_HEAD_PATH,
     ALTERNATE_HEAD_PATH + "/nested-copy.md",
 )
+_MAX_JOURNAL_RECORD_BYTES = 4096
 _REVISION_FIELDS = frozenset((
     "vault_id", "device_id", "operation_id", "file_id", "sequence",
     "base_revision", "path", "operation", "hash", "size",
@@ -106,16 +109,9 @@ def validate_path_tree_receipt(vault_id, device_id, receipts, intent, receipt, *
             raise ValueError("Copy-path fixture response does not match its receipt")
 
 
-def validate_path_tree_journal(vault_id, device_id, steps):
-    """Check the complete ordered journal for the fixed copy-path fixture.
-
-    Each step contains the original intent and receipt, with a direct response
-    when retained. The caller supplies those observations from the owned run.
-    """
+def _require_journal_steps(steps):
     if type(steps) is not tuple or len(steps) != len(_ACTIONS):
         raise ValueError("Incomplete copy-path fixture journal")
-
-    receipts = ()
     for step in steps:
         if type(step) is not dict or step.keys() not in (
             {"intent", "receipt"}, {"intent", "receipt", "response"},
@@ -124,11 +120,67 @@ def validate_path_tree_journal(vault_id, device_id, steps):
         if "response" in step and step["response"] is None:
             raise ValueError("Invalid retained copy-path fixture response")
 
+
+def validate_path_tree_journal(vault_id, device_id, steps):
+    """Check the complete ordered journal for the fixed copy-path fixture.
+
+    Each step contains the original intent and receipt, with a direct response
+    when retained. The caller supplies those observations from the owned run.
+    """
+    _require_journal_steps(steps)
+    receipts = ()
+    for step in steps:
         receipt = step["receipt"]
         validate_path_tree_receipt(
             vault_id, device_id, receipts, step["intent"], receipt, response=step.get("response"),
         )
         receipts += (receipt,)
+
+
+def _decode_journal_record(raw):
+    error = "Invalid copy-path fixture journal JSON"
+    if type(raw) is not bytes or not 0 < len(raw) <= _MAX_JOURNAL_RECORD_BYTES:
+        raise ValueError(error)
+
+    def pairs(items):
+        value = dict(items)
+        if len(value) != len(items):
+            raise ValueError(error)
+        return value
+
+    def reject_constant(_):
+        raise ValueError(error)
+
+    def finite_float(text):
+        value = float(text)
+        if not isfinite(value):
+            raise ValueError(error)
+        return value
+
+    try:
+        record = json.loads(
+            raw.decode("utf-8"), object_pairs_hook=pairs, parse_constant=reject_constant,
+            parse_float=finite_float,
+        )
+    except (ValueError, RecursionError):
+        raise ValueError(error) from None
+    if type(record) is not dict:
+        raise ValueError(error)
+    return record
+
+
+def validate_path_tree_journal_bytes(vault_id, device_id, steps):
+    """Validate bounded UTF-8 records supplied by the journal owner.
+
+    Each step supplies intent and receipt bytes and can include a retained
+    response. The caller owns the provenance and the read of original bytes.
+    """
+    _require_journal_steps(steps)
+    decoded = tuple(
+        {role: _decode_journal_record(raw) for role, raw in step.items()}
+        for step in steps
+    )
+    validate_path_tree_journal(vault_id, device_id, decoded)
 
 
 def validate_path_tree_revisions(vault_id, original, alternate, deleted):

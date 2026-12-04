@@ -5,6 +5,7 @@ import unittest
 from android_sync_conflict_path_tree import (
     next_path_tree_action,
     validate_path_tree_journal,
+    validate_path_tree_journal_bytes,
     validate_path_tree_preconditions,
     validate_path_tree_receipt,
     validate_path_tree_rejection,
@@ -199,6 +200,60 @@ class CopyPathConflictFixture(unittest.TestCase):
         ):
             with self.subTest(journal=invalid), self.assertRaises(ValueError):
                 validate_path_tree_journal(self.vault, self.device, invalid)
+
+    def journal_bytes(self):
+        return tuple(
+            {role: encoded(record) + b"\n" for role, record in step.items()}
+            for step in self.journal()
+        )
+
+    def test_accepts_bounded_original_journal_bytes_with_retained_response(self):
+        steps = self.journal_bytes()
+        original, _, _ = self.receipts()
+        steps[0]["response"] = encoded({"status": 200, "body": original}) + b"\n"
+        before = deepcopy(steps)
+        validate_path_tree_journal_bytes(self.vault, self.device, steps)
+        self.assertEqual(steps, before)
+
+    def test_rejects_duplicate_nested_keys_in_original_journal_bytes(self):
+        steps = self.journal_bytes()
+        intent = steps[0]["intent"].replace(b'"base_revision":0', b'"base_revision":0,"base_revision":0')
+        with self.assertRaisesRegex(ValueError, "journal JSON"):
+            validate_path_tree_journal_bytes(
+                self.vault, self.device, (dict(steps[0], intent=intent), *steps[1:]),
+            )
+
+    def test_rejects_invalid_utf8_wrong_types_and_overlong_journal_bytes(self):
+        steps = self.journal_bytes()
+        receipt = steps[1]["receipt"]
+        invalid = (
+            b"", b"\xff", b"null", '{"x":1}'.encode("utf-16"),
+            b" " * 4097, bytearray(receipt),
+        )
+        for raw in invalid:
+            with self.subTest(kind=type(raw).__name__, length=len(raw)), self.assertRaises(ValueError):
+                validate_path_tree_journal_bytes(
+                    self.vault, self.device, (steps[0], dict(steps[1], receipt=raw), steps[2]),
+                )
+
+    def test_rejects_nonfinite_values_and_multiple_json_objects(self):
+        steps = self.journal_bytes()
+        receipt = steps[0]["receipt"].strip()
+        for suffix in (b',"value":NaN}', b',"value":1e1000}'):
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                validate_path_tree_journal_bytes(
+                    self.vault, self.device, (dict(steps[0], receipt=receipt[:-1] + suffix), *steps[1:]),
+                )
+        with self.assertRaises(ValueError):
+            validate_path_tree_journal_bytes(
+                self.vault, self.device, (dict(steps[0], receipt=receipt + b"{}"), *steps[1:]),
+            )
+
+    def test_rejects_missing_original_record_and_retained_null_response_bytes(self):
+        steps = self.journal_bytes()
+        for final in ({"intent": steps[2]["intent"]}, dict(steps[2], response=b"null")):
+            with self.subTest(final=final.keys()), self.assertRaises(ValueError):
+                validate_path_tree_journal_bytes(self.vault, self.device, (*steps[:2], final))
 
     def test_receipts_fit_fixed_paths_and_preserve_input(self):
         receipts = self.receipts()
