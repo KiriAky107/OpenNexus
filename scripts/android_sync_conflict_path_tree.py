@@ -268,6 +268,65 @@ def validate_path_tree_journal_evidence(vault_id, device_id, steps):
         receipts += (receipt,)
 
 
+def _journal_artifact_bytes(artifact, filename_pattern, used):
+    failure = "Invalid copy-path fixture artifact reference"
+    if type(artifact) is not dict or artifact.keys() != {"file", "sha256", "raw"}:
+        raise ValueError(failure)
+    name, digest, raw = artifact["file"], artifact["sha256"], artifact["raw"]
+    if (type(name) is not str or len(name) > 96 or not re.fullmatch(filename_pattern, name)
+            or name in used or type(digest) is not str
+            or type(raw) is not bytes or not 0 < len(raw) <= _MAX_JOURNAL_RECORD_BYTES
+            or sha256(raw).hexdigest() != digest):
+        raise ValueError(failure)
+    used.add(name)
+    return raw
+
+
+def validate_path_tree_journal_artifacts(vault_id, device_id, steps):
+    """Check owner-supplied Peer artifact names and byte digests before journal validation.
+
+    Names are relative to one Peer root. A recovered step needs its own
+    positive changes references. A prior unsuccessful lookup cannot supply them.
+    """
+    if type(steps) is not tuple or len(steps) != len(_ACTIONS):
+        raise ValueError("Incomplete copy-path fixture artifact journal")
+
+    evidence = []
+    known_labels = set()
+    used = set()
+    for step in steps:
+        if type(step) is not dict or step.keys() not in (
+            {"label", "intent", "receipt", "response"},
+            {"label", "intent", "receipt", "changes_frames"},
+        ):
+            raise ValueError("Incomplete copy-path fixture step artifacts")
+        label = step["label"]
+        if (type(label) is not str or not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", label)
+                or label in known_labels):
+            raise ValueError("Invalid copy-path fixture step label")
+        known_labels.add(label)
+        folder = re.escape(label) + "/"
+        bound = {
+            "intent": _journal_artifact_bytes(step["intent"], folder + r"revision-intent\.json", used),
+            "receipt": _journal_artifact_bytes(step["receipt"], folder + r"revision-receipt\.json", used),
+        }
+        if "response" in step:
+            bound["response"] = _journal_artifact_bytes(
+                step["response"], folder + r"revision-response-[0-9a-f]{32}\.json", used,
+            )
+        else:
+            frames = step["changes_frames"]
+            if type(frames) is not tuple or not 1 <= len(frames) <= 2:
+                raise ValueError("Incomplete copy-path fixture changes references")
+            bound["changes_frames"] = tuple(
+                _journal_artifact_bytes(frame, r"changes-[0-9a-f]{32}\.json", used)
+                for frame in frames
+            )
+        evidence.append(bound)
+
+    validate_path_tree_journal_evidence(vault_id, device_id, tuple(evidence))
+
+
 def validate_path_tree_revisions(vault_id, original, alternate, deleted):
     """Check the initial three revisions of the fixed empty-vault fixture."""
     _validate_revision_prefix(vault_id, (original, alternate, deleted))

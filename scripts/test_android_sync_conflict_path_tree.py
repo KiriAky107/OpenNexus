@@ -5,6 +5,7 @@ import unittest
 from android_sync_conflict_path_tree import (
     next_path_tree_action,
     validate_path_tree_journal,
+    validate_path_tree_journal_artifacts,
     validate_path_tree_journal_bytes,
     validate_path_tree_journal_evidence,
     validate_path_tree_preconditions,
@@ -383,6 +384,72 @@ class CopyPathConflictFixture(unittest.TestCase):
         for invalid in (malformed, oversized):
             with self.subTest(record=len(invalid["response"])), self.assertRaises(ValueError):
                 validate_path_tree_journal_evidence(self.vault, self.device, (*steps[:2], invalid))
+
+    def artifact(self, name, raw):
+        return {"file": name, "sha256": sha256(raw).hexdigest(), "raw": raw}
+
+    def journal_artifacts(self):
+        artifacts = []
+        for index, step in enumerate(self.journal_evidence(), 1):
+            label = f"copy-path-{index}"
+            bound = {
+                "label": label,
+                "intent": self.artifact(f"{label}/revision-intent.json", step["intent"]),
+                "receipt": self.artifact(f"{label}/revision-receipt.json", step["receipt"]),
+            }
+            if "response" in step:
+                bound["response"] = self.artifact(
+                    f"{label}/revision-response-{index:032x}.json", step["response"],
+                )
+            else:
+                bound["changes_frames"] = (
+                    self.artifact(f"changes-{index:032x}.json", step["changes_frames"][0]),
+                )
+            artifacts.append(bound)
+        return tuple(artifacts)
+
+    def test_matches_artifacts_to_original_step_folders_and_lookup_bytes(self):
+        artifacts = self.journal_artifacts()
+        before = deepcopy(artifacts)
+        validate_path_tree_journal_artifacts(self.vault, self.device, artifacts)
+        self.assertEqual(artifacts, before)
+
+    def test_rejects_wrong_step_folder_aliased_paths_and_duplicate_labels(self):
+        first, second, final = self.journal_artifacts()
+        for step in (
+            dict(first, intent=dict(first["intent"], file=second["intent"]["file"])),
+            dict(first, response=dict(first["response"], file="./" + first["response"]["file"])),
+            dict(first, label=second["label"]),
+        ):
+            with self.subTest(label=step["label"]), self.assertRaises(ValueError):
+                validate_path_tree_journal_artifacts(self.vault, self.device, (step, second, final))
+
+    def test_rejects_changed_raw_bytes_and_bad_digest(self):
+        first, second, final = self.journal_artifacts()
+        receipt = final["receipt"]
+        for changed in (dict(receipt, raw=receipt["raw"] + b" "), dict(receipt, sha256="0" * 64)):
+            with self.assertRaises(ValueError):
+                validate_path_tree_journal_artifacts(
+                    self.vault, self.device, (first, second, dict(final, receipt=changed)),
+                )
+
+    def test_rejects_reuse_of_changes_filename_for_different_steps(self):
+        first, second, final = self.journal_artifacts()
+        name = second["changes_frames"][0]["file"]
+        final["changes_frames"] = (self.artifact(name, encoded(self.changes_frame(self.receipts()))),)
+        del final["response"]
+        with self.assertRaises(ValueError):
+            validate_path_tree_journal_artifacts(self.vault, self.device, (first, second, final))
+
+    def test_rejects_prior_negative_lookup_even_with_matching_digest(self):
+        first, second, final = self.journal_artifacts()
+        original, _, _ = self.receipts()
+        retained = second["changes_frames"][0]
+        second["changes_frames"] = (
+            self.artifact(retained["file"], encoded(self.changes_frame((original,)))),
+        )
+        with self.assertRaises(ValueError):
+            validate_path_tree_journal_artifacts(self.vault, self.device, (first, second, final))
 
     def test_receipts_fit_fixed_paths_and_preserve_input(self):
         receipts = self.receipts()
