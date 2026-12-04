@@ -4,6 +4,9 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 import re
 
+from android_sync_peer import revision_matches
+from android_sync_setup import encoded
+
 
 ORIGINAL_PATH = "notes/original.md"
 ALTERNATE_HEAD_PATH = "notes/Résumé.md/part.md"
@@ -55,6 +58,52 @@ def next_path_tree_action(vault_id, device_id, receipts=()):
     if action.operation == "delete":
         return replace(action, file_id=receipts[0]["file_id"])
     return action
+
+
+def validate_path_tree_receipt(vault_id, device_id, receipts, intent, receipt, *, response=None):
+    """Check one Peer journal receipt against the fixed action and original intent.
+
+    A direct POST response, when retained, must confirm the same revision.
+    The caller owns the source of a receipt recovered through changes.
+    """
+    action = next_path_tree_action(vault_id, device_id, receipts)
+    if type(intent) is not dict or intent.keys() != {"body", "device_id", "sha256"}:
+        raise ValueError("Incomplete copy-path fixture intent")
+    if type(intent["device_id"]) is not str or intent["device_id"] != device_id:
+        raise ValueError("Unexpected copy-path fixture intent publisher")
+
+    body = intent["body"]
+    expected = {
+        "path": action.path, "operation": action.operation, "base_revision": action.base_revision,
+        "content_hash": sha256(action.content).hexdigest() if action.operation == "put" else None,
+        "size": len(action.content),
+    }
+    if type(body) is not dict or body.keys() != {*expected, "operation_id", "file_id"}:
+        raise ValueError("Incomplete copy-path fixture intent body")
+    for field in ("operation_id", "file_id"):
+        if type(body[field]) is not str or not _ID.fullmatch(body[field]):
+            raise ValueError("Invalid copy-path fixture intent ID")
+    if any(type(body[field]) is not type(value) or body[field] != value
+           for field, value in expected.items()):
+        raise ValueError("Unexpected copy-path fixture intent action")
+    if action.file_id is not None and body["file_id"] != action.file_id:
+        raise ValueError("Unexpected copy-path fixture delete ID")
+    if type(intent["sha256"]) is not str or intent["sha256"] != sha256(encoded(body)).hexdigest():
+        raise ValueError("Invalid copy-path fixture intent digest")
+
+    _validate_revision_prefix(vault_id, (*receipts, receipt))
+    if not revision_matches(receipt, body, device_id, vault_id):
+        raise ValueError("Copy-path fixture receipt does not match its intent")
+    if response is not None:
+        if (type(response) is not dict or response.keys() != {"status", "body"}
+                or type(response["status"]) is not int or response["status"] != 200):
+            raise ValueError("Unconfirmed copy-path fixture response")
+        response_receipt = response["body"]
+        if type(response_receipt) is not dict or not _REVISION_FIELDS.issubset(response_receipt):
+            raise ValueError("Incomplete copy-path fixture response receipt")
+        if any(type(response_receipt[field]) is not type(receipt[field])
+               or response_receipt[field] != receipt[field] for field in _REVISION_FIELDS):
+            raise ValueError("Copy-path fixture response does not match its receipt")
 
 
 def validate_path_tree_revisions(vault_id, original, alternate, deleted):

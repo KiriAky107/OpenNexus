@@ -5,9 +5,11 @@ import unittest
 from android_sync_conflict_path_tree import (
     next_path_tree_action,
     validate_path_tree_preconditions,
+    validate_path_tree_receipt,
     validate_path_tree_rejection,
     validate_path_tree_revisions,
 )
+from android_sync_setup import encoded
 
 
 class CopyPathConflictFixture(unittest.TestCase):
@@ -85,6 +87,78 @@ class CopyPathConflictFixture(unittest.TestCase):
         for prefix in ((original, alternate, deleted), [original], None):
             with self.subTest(prefix=prefix), self.assertRaises(ValueError):
                 next_path_tree_action(self.vault, self.device, prefix)
+
+    def intent(self, receipt):
+        body = {key: receipt[key] for key in (
+            "operation_id", "file_id", "base_revision", "path", "operation",
+        )}
+        body.update(content_hash=receipt["hash"], size=receipt["size"])
+        return {"body": body, "device_id": self.device, "sha256": sha256(encoded(body)).hexdigest()}
+
+    def test_matches_each_fixed_action_to_direct_response_and_receipt(self):
+        revisions = self.receipts()
+        for index, receipt in enumerate(revisions):
+            intent = self.intent(receipt)
+            response = {"status": 200, "body": dict(receipt, observed_metadata="fixture")}
+            evidence = revisions[:index], intent, receipt, response
+            before = deepcopy(evidence)
+            with self.subTest(sequence=receipt["sequence"]):
+                validate_path_tree_receipt(
+                    self.vault, self.device, *evidence[:3], response=response,
+                )
+                self.assertEqual(evidence, before)
+
+    def test_accepts_original_receipt_without_direct_response(self):
+        original, alternate, _ = self.receipts()
+        validate_path_tree_receipt(
+            self.vault, self.device, (original,), self.intent(alternate), alternate,
+        )
+
+    def test_rejects_intent_with_changed_digest_device_or_rehashed_action(self):
+        original, _, _ = self.receipts()
+        for intent in (
+            dict(self.intent(original), sha256="0" * 64),
+            dict(self.intent(original), device_id="8" * 32),
+            self.intent(dict(original, base_revision=False)),
+            self.intent(dict(original, path="notes/replacement.md")),
+            self.intent(dict(original, hash="0" * 64)),
+        ):
+            with self.subTest(intent=intent), self.assertRaises(ValueError):
+                validate_path_tree_receipt(self.vault, self.device, (), intent, original)
+
+    def test_rejects_receipt_with_different_intent_id_or_scope(self):
+        original, _, _ = self.receipts()
+        intent = self.intent(original)
+        for change in (
+            {"operation_id": "9" * 32}, {"file_id": self.alternate_id},
+            {"device_id": "8" * 32}, {"vault_id": "8" * 32},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                validate_path_tree_receipt(
+                    self.vault, self.device, (), intent, dict(original, **change),
+                )
+
+    def test_rejects_foreign_delete_even_when_intent_matches_response(self):
+        original, alternate, deleted = self.receipts()
+        bad_delete = dict(deleted, file_id=self.alternate_id)
+        with self.assertRaises(ValueError):
+            validate_path_tree_receipt(
+                self.vault, self.device, (original, alternate), self.intent(bad_delete),
+                bad_delete, response={"status": 200, "body": bad_delete},
+            )
+
+    def test_rejects_direct_response_that_does_not_confirm_receipt(self):
+        original, _, _ = self.receipts()
+        for response in (
+            {"status": 503, "body": original},
+            {"status": 200, "body": dict(original, sequence=True)},
+            {"status": 200, "body": dict(original, operation_id="8" * 32)},
+            {"status": 200, "body": {}},
+        ):
+            with self.subTest(response=response), self.assertRaises(ValueError):
+                validate_path_tree_receipt(
+                    self.vault, self.device, (), self.intent(original), original, response=response,
+                )
 
     def test_receipts_fit_fixed_paths_and_preserve_input(self):
         receipts = self.receipts()
