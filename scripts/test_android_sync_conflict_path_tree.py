@@ -1,6 +1,9 @@
 from copy import deepcopy
 from hashlib import sha256
+from pathlib import Path
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 from android_sync_conflict_path_tree import (
     next_path_tree_action,
@@ -14,6 +17,7 @@ from android_sync_conflict_path_tree import (
     validate_path_tree_rejection,
     validate_path_tree_revisions,
 )
+from android_sync_peer import Peer
 from android_sync_setup import encoded
 
 
@@ -713,6 +717,108 @@ class CopyPathConflictFixture(unittest.TestCase):
         del before["spool"]
         with self.assertRaises(ValueError):
             self.validate_rejection(before, self.rejection_snapshot())
+
+class RecoveredPeerJournal(unittest.TestCase):
+    def setUp(self):
+        self.peer = Peer.__new__(Peer)
+        self.peer.root = Path("owned-fixture-peer")
+        self.peer.device = "2" * 32
+        self.peer.vault = "1" * 32
+        self.peer._retain_recovered_lookup = True
+        self.peer.request = Mock(side_effect=AssertionError("Unexpected transport"))
+        self.peer.upload = Mock(side_effect=AssertionError("Unexpected upload"))
+        self.payload = b"fixture"
+        body = {
+            "operation_id": "3" * 32, "file_id": "4" * 32, "base_revision": 0,
+            "path": "peer-note.md", "operation": "put",
+            "content_hash": sha256(self.payload).hexdigest(), "size": len(self.payload),
+        }
+        self.intent = {
+            "body": body, "device_id": self.peer.device, "sha256": sha256(encoded(body)).hexdigest(),
+        }
+        self.receipt = {
+            **body, "vault_id": self.peer.vault, "device_id": self.peer.device,
+            "sequence": 1, "hash": body["content_hash"],
+        }
+        self.frames = [{"file": f"changes-{'5' * 32}.json", "sha256": "6" * 64}]
+        self.receipts = [self.receipt]
+        self.peer.changes = Mock(side_effect=self.changes)
+        self.write = Mock()
+        self.cached = False
+
+    def changes(self):
+        self.peer.last_lookup = self.frames
+        return self.receipts
+
+    def publish(self):
+        with (
+            patch.object(Path, "is_symlink", return_value=False),
+            patch.object(Path, "mkdir"),
+            patch.object(Path, "exists", autospec=True, side_effect=lambda path: (
+                path.name == "revision-intent.json"
+                or (self.cached and path.name == "revision-receipt.json")
+            )),
+            patch.object(Path, "stat", return_value=SimpleNamespace(st_size=len(self.payload))),
+            patch.object(Path, "read_bytes", return_value=self.payload),
+            patch("android_sync_peer.original.read_json", side_effect=lambda path: (
+                self.intent if path.name == "revision-intent.json" else self.receipt
+            )),
+            patch("android_sync_peer.original.atomic_json", self.write),
+        ):
+            result = self.peer._publish("step-one", "peer-note.md", self.payload)
+        self.peer.request.assert_not_called()
+        self.peer.upload.assert_not_called()
+        return result
+
+    def test_records_current_positive_frames_after_the_durable_receipt(self):
+        self.peer.last_lookup = [{"file": "prior-negative-lookup"}]
+        self.assertIs(self.publish(), self.receipt)
+        self.peer.changes.assert_called_once_with()
+        receipt_write, index_write = self.write.call_args_list
+        self.assertEqual(receipt_write.args[0].name, "revision-receipt.json")
+        self.assertIs(receipt_write.args[1], self.receipt)
+        self.assertEqual(index_write.args[0].name, "revision-recovery-source.json")
+        self.assertEqual(index_write.args[1], {
+            "operation_id": self.receipt["operation_id"], "body_sha256": self.intent["sha256"],
+            "vault_id": self.peer.vault, "device_id": self.peer.device, "sequence": 1,
+            "actual_lookup_frames": self.frames,
+        })
+        self.assertEqual(index_write.kwargs, {"exclusive": True})
+
+    def test_generic_peer_and_cached_receipt_keep_their_original_behavior(self):
+        self.peer._retain_recovered_lookup = False
+        self.assertIs(self.publish(), self.receipt)
+        self.assertEqual(self.write.call_args.args[0].name, "revision-receipt.json")
+        self.write.assert_called_once()
+        self.write.reset_mock()
+        self.peer.changes.reset_mock()
+        self.peer._retain_recovered_lookup = True
+        self.cached = True
+        self.assertIs(self.publish(), self.receipt)
+        self.peer.changes.assert_not_called()
+        self.write.assert_not_called()
+
+    def test_does_not_write_positive_index_for_wrong_or_ambiguous_receipts(self):
+        for values in ([dict(self.receipt, device_id="7" * 32)], [self.receipt, self.receipt]):
+            with self.subTest(rows=len(values)), self.assertRaises(RuntimeError):
+                self.receipts = values
+                self.publish()
+            self.write.assert_not_called()
+            self.peer.request.assert_not_called()
+
+    def test_index_failure_preserves_original_receipt_and_does_not_replay(self):
+        def write(path, value, *, exclusive):
+            if path.name == "revision-recovery-source.json":
+                raise OSError("Fixture index write failed")
+
+        self.write.side_effect = write
+        with self.assertRaises(OSError):
+            self.publish()
+        self.assertEqual([call.args[0].name for call in self.write.call_args_list],
+                         ["revision-receipt.json", "revision-recovery-source.json"])
+        self.peer.request.assert_not_called()
+        self.peer.upload.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

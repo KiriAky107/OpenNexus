@@ -30,6 +30,7 @@ def revision_matches(value,body,device,vault):
 
 class Peer:
     paths = PATHS
+    _retain_recovered_lookup = False
     def __init__(self,owner):
         self.setup=Setup(owner)
         original.require((self.setup.root/'login-response.private.json').is_file()
@@ -150,11 +151,16 @@ class Peer:
         if receipt_path.exists():
             receipt=original.read_json(receipt_path)
             original.require(revision_matches(receipt,body,self.device,self.vault),'OWNED_PEER_RECEIPT_CHANGED');return receipt
+        recovered_frames = None
+        if self._retain_recovered_lookup:
+            self.last_lookup = []
         matches=[row for row in self.changes() if row.get('operation_id')==body['operation_id']]
         original.require(len(matches)<=1,'OWNED_PEER_ORIGINAL_AMBIGUOUS')
         if matches:
             receipt=matches[0]
             original.require(revision_matches(receipt,body,self.device,self.vault),'OWNED_PEER_RECEIPT_CHANGED')
+            if self._retain_recovered_lookup:
+                recovered_frames = self.last_lookup
         else:
             attempted=folder/'revision-attempted.json'
             original.require(fresh or not attempted.exists() or retry_original,'OWNED_PEER_COMMIT_UNKNOWN')
@@ -171,4 +177,14 @@ class Peer:
             original.require(response['status']==200,'OWNED_PEER_COMMIT_UNCONFIRMED')
             receipt=response['body'];original.require(revision_matches(receipt,body,self.device,self.vault),'OWNED_PEER_RECEIPT_CHANGED')
         original.atomic_json(receipt_path,receipt,exclusive=True)
+        if recovered_frames is not None:
+            original.require(1 <= len(recovered_frames) <= 2, 'OWNED_PEER_RECOVERY_LOOKUP_MISSING')
+            original.atomic_json(folder/'revision-recovery-source.json', {
+                'operation_id': body['operation_id'],
+                'body_sha256': intent['sha256'],
+                'vault_id': self.vault,
+                'device_id': self.device,
+                'sequence': receipt['sequence'],
+                'actual_lookup_frames': recovered_frames,
+            }, exclusive=True)
         return receipt
