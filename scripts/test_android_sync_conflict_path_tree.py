@@ -6,6 +6,7 @@ from android_sync_conflict_path_tree import (
     next_path_tree_action,
     validate_path_tree_journal,
     validate_path_tree_journal_bytes,
+    validate_path_tree_journal_evidence,
     validate_path_tree_preconditions,
     validate_path_tree_receipt,
     validate_path_tree_recovered_receipt,
@@ -329,6 +330,59 @@ class CopyPathConflictFixture(unittest.TestCase):
                 validate_path_tree_recovered_receipt(
                     self.vault, self.device, (), self.intent(original), original, frames,
                 )
+
+    def journal_evidence(self):
+        original, alternate, deleted = self.receipts()
+        first, second, final = self.journal_bytes()
+        first["response"] = encoded({"status": 200, "body": original})
+        second["changes_frames"] = (encoded(self.changes_frame((original, alternate))),)
+        final["response"] = encoded({"status": 200, "body": deleted})
+        return first, second, final
+
+    def test_matches_complete_journal_with_both_retained_evidence_forms(self):
+        steps = self.journal_evidence()
+        original, alternate, deleted = self.receipts()
+        second_page = encoded(self.changes_frame((deleted,), cursor=2, boundary=3))
+        first_page = encoded(self.changes_frame((original, alternate), boundary=3))
+        recovered_final = dict(steps[2], changes_frames=(first_page, second_page))
+        del recovered_final["response"]
+        for candidate in (steps, (*steps[:2], recovered_final)):
+            with self.subTest(recovered="changes_frames" in candidate[2]):
+                before = deepcopy(candidate)
+                validate_path_tree_journal_evidence(self.vault, self.device, candidate)
+                self.assertEqual(candidate, before)
+
+    def test_journal_evidence_requires_exactly_one_source_for_every_step(self):
+        steps = self.journal_evidence()
+        neither = {role: steps[1][role] for role in ("intent", "receipt")}
+        both = dict(steps[1], response=steps[0]["response"])
+        for invalid in (
+            steps[:2], steps + steps[:1],
+            (steps[0], neither, steps[2]), (steps[0], both, steps[2]),
+        ):
+            with self.subTest(steps=len(invalid)), self.assertRaises(ValueError):
+                validate_path_tree_journal_evidence(self.vault, self.device, invalid)
+
+    def test_journal_evidence_rejects_wrong_direct_or_recovered_result(self):
+        steps = self.journal_evidence()
+        original, _, _ = self.receipts()
+        failed_response = encoded({"status": 503, "body": original})
+        for invalid in (
+            (dict(steps[0], response=failed_response), *steps[1:]),
+            (steps[0], dict(steps[1], changes_frames=steps[1]["changes_frames"] * 2), steps[2]),
+            (steps[0], dict(steps[1], changes_frames=(encoded(self.changes_frame((original,))),)), steps[2]),
+            (steps[0], steps[2], steps[1]),
+        ):
+            with self.assertRaises(ValueError):
+                validate_path_tree_journal_evidence(self.vault, self.device, invalid)
+
+    def test_journal_evidence_reuses_strict_byte_limits(self):
+        steps = self.journal_evidence()
+        malformed = dict(steps[2], receipt=steps[2]["receipt"] + b"{}")
+        oversized = dict(steps[2], response=b" " * 4097)
+        for invalid in (malformed, oversized):
+            with self.subTest(record=len(invalid["response"])), self.assertRaises(ValueError):
+                validate_path_tree_journal_evidence(self.vault, self.device, (*steps[:2], invalid))
 
     def test_receipts_fit_fixed_paths_and_preserve_input(self):
         receipts = self.receipts()

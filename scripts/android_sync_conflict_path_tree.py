@@ -238,6 +238,36 @@ def validate_path_tree_journal_bytes(vault_id, device_id, steps):
     validate_path_tree_journal(vault_id, device_id, decoded)
 
 
+def validate_path_tree_journal_evidence(vault_id, device_id, steps):
+    """Check all three steps against their retained transport records.
+
+    Each step supplies intent and receipt bytes and exactly one of response
+    bytes or a tuple of changes frame bytes. The caller owns their provenance.
+    """
+    if type(steps) is not tuple or len(steps) != len(_ACTIONS):
+        raise ValueError("Incomplete copy-path fixture journal evidence")
+
+    receipts = ()
+    for step in steps:
+        if type(step) is not dict or step.keys() not in (
+            {"intent", "receipt", "response"}, {"intent", "receipt", "changes_frames"},
+        ):
+            raise ValueError("Copy-path fixture step requires one retained result source")
+
+        intent = _decode_journal_record(step["intent"])
+        receipt = _decode_journal_record(step["receipt"])
+        if "response" in step:
+            validate_path_tree_receipt(
+                vault_id, device_id, receipts, intent, receipt,
+                response=_decode_journal_record(step["response"]),
+            )
+        else:
+            validate_path_tree_recovered_receipt(
+                vault_id, device_id, receipts, intent, receipt, step["changes_frames"],
+            )
+        receipts += (receipt,)
+
+
 def validate_path_tree_revisions(vault_id, original, alternate, deleted):
     """Check the initial three revisions of the fixed empty-vault fixture."""
     _validate_revision_prefix(vault_id, (original, alternate, deleted))
