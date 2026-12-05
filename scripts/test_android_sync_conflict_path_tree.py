@@ -1,8 +1,11 @@
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from hashlib import sha256
+import os
 from pathlib import Path
 import stat
+import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -708,6 +711,82 @@ class CopyPathConflictFixture(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     validate_path_tree_peer_journal(10, self.vault, self.device)
             self.assertEqual(model.descriptors, {10: ""})
+
+    def write_native_journal_record(self, cleanup, path, data):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        cleanup.callback(path.unlink)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+
+    @contextmanager
+    def native_journal(self, steps, *, link=None):
+        temp_parent = Path(tempfile.gettempdir())
+        self.assertEqual(temp_parent, temp_parent.resolve(strict=True))
+        root = Path(tempfile.mkdtemp(prefix="opennexus-copy-path-", dir=temp_parent))
+        try:
+            with ExitStack() as cleanup:
+                cleanup.callback(root.rmdir)
+                for step in steps:
+                    folder = root / step["label"]
+                    folder.mkdir(mode=0o700)
+                    cleanup.callback(folder.rmdir)
+                    for role, value in step.items():
+                        if role == "label":
+                            continue
+                        for artifact in value if role == "changes_frames" else (value,):
+                            file = root / artifact["file"]
+                            if link is None or artifact["file"] != link[0]:
+                                self.write_native_journal_record(cleanup, file, artifact["raw"])
+                                continue
+
+                            target = folder / "original.bin"
+                            self.write_native_journal_record(cleanup, target, artifact["raw"])
+                            if link[1] == "symbolic":
+                                file.symlink_to(target.name)
+                            else:
+                                os.link(target, file, follow_symlinks=False)
+                            cleanup.callback(file.unlink)
+                fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                cleanup.callback(os.close, fd)
+                yield fd
+        finally:
+            self.assertFalse(root.exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires native Linux directory descriptors")
+    def test_native_journal_accepts_original_bytes_and_retains_borrowed_root(self):
+        steps, _ = self.indexed_journal_artifacts()
+        with self.native_journal(steps) as fd:
+            owner = os.fstat(fd)
+            validate_path_tree_peer_journal(fd, self.vault, self.device)
+            after = os.fstat(fd)
+            self.assertEqual((after.st_dev, after.st_ino), (owner.st_dev, owner.st_ino))
+
+    @unittest.skipUnless(sys.platform == "linux", "requires native Linux directory descriptors")
+    def test_native_journal_rejects_symlink_to_identical_bytes(self):
+        steps, _ = self.indexed_journal_artifacts()
+        name = steps[0]["receipt"]["file"]
+        with self.native_journal(steps, link=(name, "symbolic")) as fd:
+            with self.assertRaisesRegex(ValueError, "Invalid owned copy-path fixture journal"):
+                validate_path_tree_peer_journal(fd, self.vault, self.device)
+            self.assertTrue(stat.S_ISDIR(os.fstat(fd).st_mode))
+
+    @unittest.skipUnless(sys.platform == "linux", "requires native Linux directory descriptors")
+    def test_native_journal_rejects_hardlink_to_identical_bytes(self):
+        steps, _ = self.indexed_journal_artifacts()
+        name = steps[0]["receipt"]["file"]
+        with self.native_journal(steps, link=(name, "hard")) as fd:
+            with self.assertRaisesRegex(ValueError, "Invalid owned copy-path fixture journal"):
+                validate_path_tree_peer_journal(fd, self.vault, self.device)
+            self.assertTrue(stat.S_ISDIR(os.fstat(fd).st_mode))
+
+    @unittest.skipUnless(sys.platform == "linux", "requires native Linux directory descriptors")
+    def test_native_journal_rejects_changed_frame_bytes(self):
+        steps, _ = self.indexed_journal_artifacts()
+        first, second = steps[1]["changes_frames"]
+        steps[1]["changes_frames"] = (dict(first, raw=first["raw"] + b" "), second)
+        with self.native_journal(steps) as fd:
+            with self.assertRaisesRegex(ValueError, "recovery index does not match retained evidence"):
+                validate_path_tree_peer_journal(fd, self.vault, self.device)
 
     def test_receipts_fit_fixed_paths_and_preserve_input(self):
         receipts = self.receipts()
