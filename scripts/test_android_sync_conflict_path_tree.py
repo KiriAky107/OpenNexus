@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 from android_sync_conflict_path_tree import (
     next_path_tree_action,
+    validate_path_tree_indexed_journal_artifacts,
     validate_path_tree_journal,
     validate_path_tree_journal_artifacts,
     validate_path_tree_journal_bytes,
@@ -454,6 +455,102 @@ class CopyPathConflictFixture(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             validate_path_tree_journal_artifacts(self.vault, self.device, (first, second, final))
+
+    def indexed_journal_artifacts(self):
+        first, recovered, final = self.journal_artifacts()
+        original, alternate, _ = self.receipts()
+        recovered["changes_frames"] = (
+            self.artifact(
+                "changes-" + "a" * 32 + ".json",
+                encoded(self.changes_frame((original,), boundary=2)),
+            ),
+            self.artifact(
+                "changes-" + "b" * 32 + ".json",
+                encoded(self.changes_frame((alternate,), cursor=1, boundary=2)),
+            ),
+        )
+        index = {
+            "operation_id": alternate["operation_id"],
+            "body_sha256": self.intent(alternate)["sha256"],
+            "vault_id": self.vault,
+            "device_id": self.device,
+            "sequence": alternate["sequence"],
+            "actual_lookup_frames": [
+                {"file": frame["file"], "sha256": frame["sha256"]}
+                for frame in recovered["changes_frames"]
+            ],
+        }
+        name = f"{recovered['label']}/revision-recovery-source.json"
+        recovered["recovery_index"] = self.artifact(name, encoded(index))
+        return (first, recovered, final), index
+
+    def test_matches_positive_index_to_ordered_retained_pages(self):
+        steps, _ = self.indexed_journal_artifacts()
+        before = deepcopy(steps)
+        validate_path_tree_indexed_journal_artifacts(self.vault, self.device, steps)
+        self.assertEqual(steps, before)
+
+    def test_positive_index_is_required_for_recovery_and_forbidden_for_direct_response(self):
+        (first, recovered, final), _ = self.indexed_journal_artifacts()
+        index = recovered["recovery_index"]
+        del recovered["recovery_index"]
+        steps = (first, recovered, final)
+        validate_path_tree_journal_artifacts(self.vault, self.device, steps)
+        with self.assertRaises(ValueError):
+            validate_path_tree_indexed_journal_artifacts(self.vault, self.device, steps)
+
+        recovered["recovery_index"] = index
+        first["recovery_index"] = self.artifact(
+            f"{first['label']}/revision-recovery-source.json", index["raw"],
+        )
+        with self.assertRaises(ValueError):
+            validate_path_tree_indexed_journal_artifacts(self.vault, self.device, steps)
+
+    def test_positive_index_rejects_altered_scope_intent_and_receipt(self):
+        steps, index = self.indexed_journal_artifacts()
+        recovered = steps[1]
+        name = recovered["recovery_index"]["file"]
+        for field, value in (
+            ("operation_id", "9" * 32), ("vault_id", "9" * 32), ("device_id", "9" * 32),
+            ("body_sha256", recovered["intent"]["sha256"]),
+            ("sequence", 3), ("sequence", 2.0), ("original_lookup_missing", False),
+        ):
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                recovered["recovery_index"] = self.artifact(
+                    name, encoded(dict(index, **{field: value})),
+                )
+                validate_path_tree_indexed_journal_artifacts(self.vault, self.device, steps)
+
+    def test_positive_index_rejects_changed_lookup_names_digests_and_order(self):
+        steps, index = self.indexed_journal_artifacts()
+        recovered = steps[1]
+        name = recovered["recovery_index"]["file"]
+        first, second = index["actual_lookup_frames"]
+        for frames in (
+            [second, first], [first], [first, first],
+            [dict(first, file=second["file"]), second], [dict(first, sha256="0" * 64), second],
+        ):
+            with self.subTest(frames=frames), self.assertRaises(ValueError):
+                recovered["recovery_index"] = self.artifact(
+                    name, encoded(dict(index, actual_lookup_frames=frames)),
+                )
+                validate_path_tree_indexed_journal_artifacts(self.vault, self.device, steps)
+
+    def test_positive_index_rejects_negative_filename_and_invalid_bytes(self):
+        steps, _ = self.indexed_journal_artifacts()
+        recovered = steps[1]
+        index = recovered["recovery_index"]
+        name = index["file"]
+        for artifact in (
+            dict(index, file=name.replace("revision-recovery-source", "revision-attempted")),
+            dict(index, file="./" + name),
+            dict(index, sha256="0" * 64),
+            self.artifact(name, b" " * 4097),
+            self.artifact(name, b'{"sequence":2,"sequence":2}'),
+        ):
+            with self.subTest(file=artifact["file"]), self.assertRaises(ValueError):
+                recovered["recovery_index"] = artifact
+                validate_path_tree_indexed_journal_artifacts(self.vault, self.device, steps)
 
     def test_receipts_fit_fixed_paths_and_preserve_input(self):
         receipts = self.receipts()

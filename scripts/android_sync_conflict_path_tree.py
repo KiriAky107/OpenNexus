@@ -288,17 +288,33 @@ def validate_path_tree_journal_artifacts(vault_id, device_id, steps):
     Names are relative to one Peer root. A recovered step needs its own
     positive changes references. A prior unsuccessful lookup cannot supply them.
     """
+    _validate_path_tree_journal_artifacts(vault_id, device_id, steps, indexed=False)
+
+
+def validate_path_tree_indexed_journal_artifacts(vault_id, device_id, steps):
+    """Validate the owned artifact journal with a positive index for each recovery.
+
+    Recovered steps also supply a recovery_index artifact. Its claims must match
+    the same step's intent, receipt and ordered changes files. The caller owns
+    the read and provenance of the bytes.
+    """
+    _validate_path_tree_journal_artifacts(vault_id, device_id, steps, indexed=True)
+
+
+def _validate_path_tree_journal_artifacts(vault_id, device_id, steps, *, indexed):
     if type(steps) is not tuple or len(steps) != len(_ACTIONS):
         raise ValueError("Incomplete copy-path fixture artifact journal")
+
+    direct_roles = {"label", "intent", "receipt", "response"}
+    recovered_roles = {"label", "intent", "receipt", "changes_frames"}
+    if indexed:
+        recovered_roles.add("recovery_index")
 
     evidence = []
     known_labels = set()
     used = set()
     for step in steps:
-        if type(step) is not dict or step.keys() not in (
-            {"label", "intent", "receipt", "response"},
-            {"label", "intent", "receipt", "changes_frames"},
-        ):
+        if type(step) is not dict or step.keys() not in (direct_roles, recovered_roles):
             raise ValueError("Incomplete copy-path fixture step artifacts")
         label = step["label"]
         if (type(label) is not str or not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", label)
@@ -322,6 +338,25 @@ def validate_path_tree_journal_artifacts(vault_id, device_id, steps):
                 _journal_artifact_bytes(frame, r"changes-[0-9a-f]{32}\.json", used)
                 for frame in frames
             )
+            if indexed:
+                raw_index = _journal_artifact_bytes(
+                    step["recovery_index"], folder + r"revision-recovery-source\.json", used,
+                )
+                index = _decode_journal_record(raw_index)
+                intent = _decode_journal_record(bound["intent"])
+                receipt = _decode_journal_record(bound["receipt"])
+                expected = {
+                    "operation_id": receipt.get("operation_id"),
+                    "body_sha256": intent.get("sha256"),
+                    "vault_id": receipt.get("vault_id"),
+                    "device_id": receipt.get("device_id"),
+                    "sequence": receipt.get("sequence"),
+                    "actual_lookup_frames": [
+                        {"file": frame["file"], "sha256": frame["sha256"]} for frame in frames
+                    ],
+                }
+                if type(index.get("sequence")) is not int or index != expected:
+                    raise ValueError("Copy-path fixture recovery index does not match retained evidence")
         evidence.append(bound)
 
     validate_path_tree_journal_evidence(vault_id, device_id, tuple(evidence))
