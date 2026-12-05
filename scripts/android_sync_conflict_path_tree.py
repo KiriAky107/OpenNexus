@@ -10,7 +10,7 @@ import re
 import stat
 
 from android_sync_peer import revision_matches
-from android_sync_setup import encoded
+from android_sync_setup import Setup, encoded
 
 
 ORIGINAL_PATH = "notes/original.md"
@@ -451,6 +451,42 @@ def _provision_path_tree_journal_root(owner_fd):
                 raise ValueError(_JOURNAL_IO_ERROR)
         finally:
             os.close(fd)
+    except OSError:
+        raise ValueError(_JOURNAL_IO_ERROR) from None
+
+
+def _check_copy_path_setup_owner(setup, owner_fd, scope):
+    if (setup._fresh_state != "DONE" or setup._copy_path_scope is not scope
+            or setup._copy_path_origin() is not setup or setup._copy_path_run != scope[0]):
+        raise ValueError(_JOURNAL_IO_ERROR)
+    observed = os.fstat(owner_fd)
+    pinned = _private_directory_key(observed, os.geteuid())
+    named = _private_directory_key(setup.owner.stat(follow_symlinks=False), observed.st_uid)
+    if pinned != named or pinned[:2] != setup._copy_path_owner:
+        raise ValueError(_JOURNAL_IO_ERROR)
+
+
+@contextmanager
+def _copy_path_run_journal(setup, owner_fd):
+    """Bind the exact successful fresh Setup to its run's private journal.
+
+    The caller owns the original run descriptor and must complete all journal
+    writes synchronously before leaving the scope. A successful exit validates
+    the fixed journal using the publisher and vault captured by Setup.
+    """
+    _require_path_tree_journal_io()
+    if (type(setup) is not Setup or not setup._fresh_copy_path
+            or setup._copy_path_scope is None or type(owner_fd) is not int or owner_fd < 3):
+        raise ValueError(_JOURNAL_IO_ERROR)
+    scope = setup._copy_path_scope
+    try:
+        _check_copy_path_setup_owner(setup, owner_fd, scope)
+        with _provision_path_tree_journal_root(owner_fd) as journal_fd:
+            _check_copy_path_setup_owner(setup, owner_fd, scope)
+            yield journal_fd
+            _check_copy_path_setup_owner(setup, owner_fd, scope)
+            validate_path_tree_peer_journal(journal_fd, scope[1], scope[2])
+            _check_copy_path_setup_owner(setup, owner_fd, scope)
     except OSError:
         raise ValueError(_JOURNAL_IO_ERROR) from None
 

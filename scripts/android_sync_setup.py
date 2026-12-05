@@ -12,9 +12,11 @@ import json
 from pathlib import Path
 import re
 import ssl
+import stat
 import time
 import uuid
 from urllib.parse import urlsplit
+from weakref import ref
 import android_auth_fixture as original
 from android_sync_fixture import control_root, freeze_target, observe_provider
 
@@ -65,8 +67,16 @@ class Setup:
         if self._fresh:self._fresh_need(self._fresh_state=='RUNNING')
         return value
 
+    def _copy_path_owner_identity(self):
+        info=self.owner.stat(follow_symlinks=False)
+        self._fresh_need(stat.S_ISDIR(info.st_mode) and info.st_ino>0 and info.st_nlink>0)
+        return info.st_dev,info.st_ino
+
     def _initialize(self,owner):
         original.require(owner.resolve()==original.owned_root(),'OWNED_SYNC_SETUP_ROOT_INVALID')
+        if self._fresh_copy_path:
+            self.owner=owner
+            self._copy_path_owner=self._copy_path_owner_identity()
         config=original.fixed_service(owner)
         state=original.read_json(owner/'owner-state.json')
         device=original.read_json(owner/'device-private.json')
@@ -84,10 +94,13 @@ class Setup:
                 and owner.name=='owned-auth-'+run.rsplit('-',1)[0]
                 and owner.resolve()==owner and not owner.is_symlink())
             self._copy_path_run=run
+            self._copy_path_origin=ref(self)
         if state.get('fixture') == 'signed-release-quota32':
             from android_release_sync_quota_fixture import require_prepare_proof
             require_prepare_proof(owner, state=state, config=config)
         self.owner,self.endpoint=owner,endpoint
+        if self._fresh_copy_path:
+            self._fresh_need(self._copy_path_owner_identity()==self._copy_path_owner)
         self.account=config['accounts'][0]
         original.require(re.fullmatch(r'android-owned-a-[0-9a-f]{12}',self.account['username'])
             and 40<=len(self.account['password'])<=100,'OWNED_SYNC_SETUP_SCOPE_INVALID')
@@ -230,6 +243,7 @@ class Setup:
             self._fresh_need(self._step(self.root.is_symlink) is False)
             self._fresh_need(self._step(lambda:next(self.root.iterdir(),None)) is None)
             if self._fresh_copy_path:
+                self._fresh_need(self._step(self._copy_path_owner_identity)==self._copy_path_owner)
                 state=self._step(original.read_json,self.owner/'owner-state.json')
                 self._fresh_need(all(state.get(key)==value for key, value in {
                     'source':original.SERVICE_SHA, 'result':'ready', 'fixture':'sync',
@@ -259,6 +273,7 @@ class Setup:
             target=self._step(freeze_target,self.owner,vault['vault_id'],fresh=True)
             self._fresh_need(type(target) is dict and target.keys()=={'schema','vault_id'}
                 and type(target['schema']) is int and target['schema']==1 and target['vault_id']==vault['vault_id'])
+            self._fresh_need(self._step(self._copy_path_owner_identity)==self._copy_path_owner)
             self._copy_path_scope=(self._copy_path_run,vault['vault_id'],session['device_id'],vault['operation_id'])
         else:
             self._step(freeze_target,self.owner,vault['vault_id'])

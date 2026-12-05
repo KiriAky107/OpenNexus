@@ -1,18 +1,23 @@
 """Fresh Setup source checks in RAM; no real files, HTTPS, PG or Android."""
 from contextlib import ExitStack, contextmanager
+from copy import copy
 import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import subprocess
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import uuid
 
 import android_release_sync_quota_fixture as quota
+import android_sync_conflict_path_tree as path_tree
 import android_sync_fixture as fixture
 import android_sync_setup as setup
+import test_android_sync_conflict_path_tree as journal_tests
 
 
 class SecretError(Exception):
@@ -39,6 +44,10 @@ class RamPath:
     def is_symlink(self):
         self.ram.events.append(('link', self.name))
         return self.name in self.ram.links
+
+    def stat(self, *, follow_symlinks):
+        assert follow_symlinks is False and self is self.ram.owner
+        return self.ram.owner_info
 
     def is_dir(self):
         self.ram.events.append(('is_dir', self.name))
@@ -350,6 +359,8 @@ class FreshCopyPathSetup(unittest.TestCase):
         ram.dirs.add(control)
         ram.files[control+'/control.json'] = dict(revision=0, operation_id=None, mode='normal')
         ram.observation_changes = {}
+        ram.owner_info=SimpleNamespace(st_dev=1, st_ino=1, st_uid=1000,
+            st_mode=stat.S_IFDIR|0o700, st_nlink=2)
         return ram
 
     @contextmanager
@@ -488,6 +499,75 @@ class FreshCopyPathSetup(unittest.TestCase):
         self.assertIsNone(actor._copy_path_scope)
         self.assertNotIn(('read',target), ram.events)
         self.assertNotIn(('write',target), ram.events)
+
+
+    def test_original_setup_drives_final_validation_on_its_held_root(self):
+        ram = self.ram()
+        model = journal_tests.JournalDirectoryModel(())
+        samples = journal_tests.CopyPathConflictFixture()
+        samples.vault, samples.device = 'd'*32, 'c'*32
+        steps, _ = samples.indexed_journal_artifacts()
+        with self.source(ram):
+            actor = setup.Setup(ram.owner, fresh_copy_path=True)
+            report = actor.run()
+            report['device_id'] = 'f'*32
+            report['vault']['vault_id'] = 'f'*32
+            before = list(ram.events)
+            with patch.object(path_tree, 'os', model.os):
+                with path_tree._copy_path_run_journal(actor, 10) as fd:
+                    root = model.descriptors[fd]
+                    for step in steps:
+                        model.add(f"{root}/{step['label']}")
+                        for role, value in step.items():
+                            if role=='label':
+                                continue
+                            for artifact in value if role=='changes_frames' else (value,):
+                                model.add(f"{root}/{artifact['file']}", artifact['raw'])
+                    self.assertNotIn(f'{root}/copy-path-1', model.opened)
+            self.assertEqual(before, ram.events)
+        self.assertIn(f'{root}/copy-path-1', model.opened)
+        self.assertEqual(model.descriptors, {10:''})
+
+    def test_journal_refuses_foreign_root_incomplete_setup_and_report_before_creation(self):
+        ram = self.ram()
+        model = journal_tests.JournalDirectoryModel(())
+        model.add('foreign')
+        model.descriptors[11] = 'foreign'
+        with self.source(ram), patch.object(path_tree, 'os', model.os):
+            actor = setup.Setup(ram.owner, fresh_copy_path=True)
+            with self.assertRaises(ValueError), path_tree._copy_path_run_journal(actor, 10):
+                self.fail('incomplete setup')
+            report = actor.run()
+            for source, fd in ((report,10),(actor,11),(copy(actor),10)):
+                with self.assertRaises(ValueError), path_tree._copy_path_run_journal(source, fd):
+                    self.fail('foreign source')
+        model.os.mkdir.assert_not_called()
+        self.assertEqual(model.descriptors, {10:'',11:'foreign'})
+
+    def test_journal_keeps_original_partial_files_without_validating_after_writer_failure(self):
+        ram = self.ram()
+        model = journal_tests.JournalDirectoryModel(())
+        with self.source(ram), patch.object(path_tree, 'os', model.os), \
+                patch.object(path_tree, 'validate_path_tree_peer_journal') as validate:
+            actor = setup.Setup(ram.owner, fresh_copy_path=True)
+            actor.run()
+            with self.assertRaises(SecretError), path_tree._copy_path_run_journal(actor, 10) as fd:
+                original = model.descriptors[fd]+'/copy-path-1'
+                model.add(original)
+                raise SecretError('private source error')
+        validate.assert_not_called()
+        self.assertIn(original, model.infos)
+        self.assertEqual(model.descriptors, {10:''})
+
+    def test_changed_run_directory_is_rejected_before_setup_requests(self):
+        ram = self.ram()
+        with self.source(ram):
+            actor = setup.Setup(ram.owner, fresh_copy_path=True)
+            ram.owner_info.st_ino = 2
+            with self.unavailable():
+                actor.run()
+        self.assertEqual(ram.requests, [])
+        self.assertIsNone(actor._copy_path_scope)
 
 
 if __name__ == '__main__':
