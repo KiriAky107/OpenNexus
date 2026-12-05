@@ -31,6 +31,7 @@ _MAX_STEP_DIRECTORY_ENTRIES = 32
 _CHANGES_FILE = r"changes-[0-9a-f]{32}\.json"
 _RESPONSE_FILE = r"revision-response-[0-9a-f]{32}\.json"
 _RECOVERY_INDEX = "revision-recovery-source.json"
+_PRIVATE_JOURNAL_DIRECTORY = "sync-copy-path-peer"
 _JOURNAL_IO_ERROR = "Invalid owned copy-path fixture journal"
 _REVISION_FIELDS = frozenset((
     "vault_id", "device_id", "operation_id", "file_id", "sequence",
@@ -402,6 +403,56 @@ def _require_path_tree_journal_io():
             or os.open not in os.supports_dir_fd or os.stat not in os.supports_dir_fd
             or os.stat not in os.supports_follow_symlinks or os.scandir not in os.supports_fd):
         raise ValueError("Descriptor-relative copy-path journal reads are unavailable")
+
+
+def _private_directory_key(info, uid):
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700
+            or info.st_uid != uid or info.st_ino <= 0 or info.st_nlink < 1):
+        raise ValueError(_JOURNAL_IO_ERROR)
+    return info.st_dev, info.st_ino, info.st_uid, info.st_mode
+
+
+@contextmanager
+def _provision_path_tree_journal_root(owner_fd):
+    """Hold the fresh journal directory beneath an already owned run directory.
+
+    The caller holds the parent open and exclusive to the run throughout
+    provisioning. This scope owns only the new descriptor. The caller
+    establishes the vault, publisher and cessation of writes. An existing
+    directory or evidence left by a partial run is preserved.
+    """
+    _require_path_tree_journal_io()
+    if type(owner_fd) is not int or owner_fd < 3 or os.mkdir not in os.supports_dir_fd:
+        raise ValueError(_JOURNAL_IO_ERROR)
+
+    name = _PRIVATE_JOURNAL_DIRECTORY
+    uid = os.geteuid()
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        parent_key = _private_directory_key(os.fstat(owner_fd), uid)
+        os.mkdir(name, 0o700, dir_fd=owner_fd)
+        key = _private_directory_key(os.stat(name, dir_fd=owner_fd, follow_symlinks=False), uid)
+        if key[0] != parent_key[0] or key[:2] == parent_key[:2]:
+            raise ValueError(_JOURNAL_IO_ERROR)
+        fd = os.open(name, flags, dir_fd=owner_fd)
+        try:
+            if (_private_directory_key(os.fstat(fd), uid) != key
+                    or _private_directory_key(os.fstat(owner_fd), uid) != parent_key
+                    or _private_directory_key(
+                        os.stat(name, dir_fd=owner_fd, follow_symlinks=False), uid,
+                    ) != key):
+                raise ValueError(_JOURNAL_IO_ERROR)
+            yield fd
+            if (_private_directory_key(os.fstat(fd), uid) != key
+                    or _private_directory_key(os.fstat(owner_fd), uid) != parent_key
+                    or _private_directory_key(
+                        os.stat(name, dir_fd=owner_fd, follow_symlinks=False), uid,
+                    ) != key):
+                raise ValueError(_JOURNAL_IO_ERROR)
+        finally:
+            os.close(fd)
+    except OSError:
+        raise ValueError(_JOURNAL_IO_ERROR) from None
 
 
 def _journal_stat_key(info):

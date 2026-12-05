@@ -52,9 +52,9 @@ class JournalDirectoryModel:
             fstat=Mock(side_effect=lambda fd: self.infos[self.descriptors[fd]]),
             open=Mock(side_effect=self.open), close=Mock(side_effect=self.descriptors.pop),
             read=Mock(side_effect=self.read), stat=Mock(side_effect=self.stat),
-            scandir=Mock(side_effect=self.scandir),
+            scandir=Mock(side_effect=self.scandir), mkdir=Mock(side_effect=self.mkdir),
         )
-        self.os.supports_dir_fd = {self.os.open, self.os.stat}
+        self.os.supports_dir_fd = {self.os.open, self.os.stat, self.os.mkdir}
         self.os.supports_follow_symlinks = {self.os.stat}
         self.os.supports_fd = {self.os.scandir}
         self.opened = []
@@ -78,6 +78,13 @@ class JournalDirectoryModel:
     def lookup(self, dir_fd, name):
         parent = self.descriptors[dir_fd]
         return f"{parent}/{name}" if parent else name
+
+    def mkdir(self, name, mode, *, dir_fd):
+        assert mode == 0o700
+        path = self.lookup(dir_fd, name)
+        if path in self.infos:
+            raise FileExistsError
+        self.add(path)
 
     def open(self, name, flags, *, dir_fd):
         path = self.lookup(dir_fd, name)
@@ -712,6 +719,51 @@ class CopyPathConflictFixture(unittest.TestCase):
                     validate_path_tree_peer_journal(10, self.vault, self.device)
             self.assertEqual(model.descriptors, {10: ""})
 
+    def test_provisions_fresh_private_root_and_retains_parent(self):
+        model = JournalDirectoryModel(())
+        name = "sync-copy-path-peer"
+        with patch.object(path_tree, "os", model.os):
+            with path_tree._provision_path_tree_journal_root(10) as fd:
+                self.assertEqual(model.descriptors[fd], name)
+                model.add(name + "/copy-path-1")
+                model.infos[name].st_mtime_ns += 1
+                model.infos[name].st_nlink += 1
+        model.os.mkdir.assert_called_once_with(name, 0o700, dir_fd=10)
+        model.os.open.assert_called_once_with(name, 7, dir_fd=10)
+        model.os.close.assert_called_once_with(fd)
+        self.assertEqual(model.descriptors, {10: ""})
+        self.assertIn(name + "/copy-path-1", model.infos)
+
+    def test_refuses_existing_root_and_unowned_parent_before_open(self):
+        name = "sync-copy-path-peer"
+        for existing in (False, True):
+            model = JournalDirectoryModel(())
+            if existing:
+                model.add(name)
+            else:
+                model.infos[""].st_mode = stat.S_IFDIR | 0o755
+            with self.subTest(existing=existing), patch.object(path_tree, "os", model.os):
+                with self.assertRaises(ValueError), path_tree._provision_path_tree_journal_root(10):
+                    self.fail("Invalid run directory was accepted")
+            model.os.open.assert_not_called()
+            model.os.close.assert_not_called()
+            self.assertEqual(model.os.mkdir.call_count, int(existing))
+
+    def test_releases_owned_root_on_exit_failure_and_keeps_evidence(self):
+        model = JournalDirectoryModel(())
+        name = "sync-copy-path-peer"
+        with patch.object(path_tree, "os", model.os), self.assertRaises(ValueError):
+            with path_tree._provision_path_tree_journal_root(10) as fd:
+                original = model.infos[name]
+                model.os.fstat.side_effect = (
+                    lambda current: original if current == fd else model.infos[""]
+                )
+                model.infos[name] = SimpleNamespace(**vars(original))
+                model.infos[name].st_ino += 1
+        model.os.close.assert_called_once_with(fd)
+        self.assertEqual(model.descriptors, {10: ""})
+        self.assertIn(name, model.infos)
+
     def write_native_journal_record(self, cleanup, path, data):
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         cleanup.callback(path.unlink)
@@ -787,6 +839,27 @@ class CopyPathConflictFixture(unittest.TestCase):
         with self.native_journal(steps) as fd:
             with self.assertRaisesRegex(ValueError, "recovery index does not match retained evidence"):
                 validate_path_tree_peer_journal(fd, self.vault, self.device)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires native Linux directory descriptors")
+    def test_native_journal_root_is_exclusive_and_only_closes_its_descriptor(self):
+        name = "sync-copy-path-peer"
+        with self.native_journal(()) as parent:
+            try:
+                with path_tree._provision_path_tree_journal_root(parent) as fd:
+                    child = os.fstat(fd)
+                    self.assertEqual(stat.S_IMODE(child.st_mode), 0o700)
+                    record = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                    self.assertEqual((child.st_dev, child.st_ino), (record.st_dev, record.st_ino))
+                    with self.assertRaises(ValueError), path_tree._provision_path_tree_journal_root(parent):
+                        self.fail("Existing journal root was reopened")
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+                self.assertTrue(stat.S_ISDIR(os.fstat(parent).st_mode))
+            finally:
+                try:
+                    os.rmdir(name, dir_fd=parent)
+                except FileNotFoundError:
+                    pass
 
     def test_receipts_fit_fixed_paths_and_preserve_input(self):
         receipts = self.receipts()
