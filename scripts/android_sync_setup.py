@@ -16,36 +16,41 @@ import time
 import uuid
 from urllib.parse import urlsplit
 import android_auth_fixture as original
-from android_sync_fixture import freeze_target, observe_provider
+from android_sync_fixture import control_root, freeze_target, observe_provider
 
 
 def encoded(value):return json.dumps(value,ensure_ascii=False,separators=(',',':')).encode('utf-8')
 
 
 _FRESH_ERROR = 'OWNED_SYNC_FRESH_QUOTA32_SETUP_UNAVAILABLE'
+_COPY_PATH_ERROR = 'OWNED_SYNC_FRESH_COPY_PATH_SETUP_UNAVAILABLE'
 
 
 class Setup:
-    def __init__(self,owner,*,fresh_quota32=False):
-        self._fresh_quota32=False
+    def __init__(self,owner,*,fresh_quota32=False,fresh_copy_path=False):
+        self._fresh_copy_path=fresh_copy_path is True
         self._fresh_state='NEW'
         self._fresh_seen=set()
-        if type(fresh_quota32) is not bool:self._fresh_fail()
-        self._fresh_quota32=fresh_quota32
+        self._copy_path_scope=None
+        if (type(fresh_quota32) is not bool or type(fresh_copy_path) is not bool
+                or fresh_quota32 and fresh_copy_path):
+            self._fresh_fail()
+        self._fresh=fresh_quota32 or fresh_copy_path
         try:self._initialize(owner)
         except BaseException:
-            if self._fresh_quota32:self._fresh_fail()
+            if self._fresh:self._fresh_fail()
             raise
 
     def _fresh_fail(self):
         self._fresh_state='FAILED'
-        raise RuntimeError(_FRESH_ERROR) from None
+        self._copy_path_scope=None
+        raise RuntimeError(_COPY_PATH_ERROR if self._fresh_copy_path else _FRESH_ERROR) from None
 
     def _fresh_need(self,value):
         if not value:self._fresh_fail()
 
     def _fresh_enter(self,kind):
-        if not self._fresh_quota32:return
+        if not self._fresh:return
         self._fresh_need(self._fresh_state=='RUNNING')
         if kind in ('session','vault'):
             self._fresh_need(kind not in self._fresh_seen)
@@ -55,9 +60,9 @@ class Setup:
         self._fresh_need(not self._step(path.exists) and not self._step(path.is_symlink))
 
     def _step(self,function,*args,**kwargs):
-        if self._fresh_quota32:self._fresh_need(self._fresh_state=='RUNNING')
+        if self._fresh:self._fresh_need(self._fresh_state=='RUNNING')
         value=function(*args,**kwargs)
-        if self._fresh_quota32:self._fresh_need(self._fresh_state=='RUNNING')
+        if self._fresh:self._fresh_need(self._fresh_state=='RUNNING')
         return value
 
     def _initialize(self,owner):
@@ -69,7 +74,16 @@ class Setup:
         original.require(state.get('source')==original.SERVICE_SHA and state.get('result')=='ready'
             and state.get('fixture') in ('sync','sync-expiration','sync-quota','signed-release-quota32') and re.fullmatch(r'https://[a-z0-9]+(?:-[a-z0-9]+)*\.trycloudflare\.com',endpoint)
             and device=={'endpoint':endpoint,'accounts':config['accounts']},'OWNED_SYNC_SETUP_SCOPE_INVALID')
-        if self._fresh_quota32:self._fresh_need(state.get('fixture')=='signed-release-quota32')
+        if self._fresh:
+            expected='sync' if self._fresh_copy_path else 'signed-release-quota32'
+            self._fresh_need(state.get('fixture')==expected)
+        if self._fresh_copy_path:
+            run=state.get('owner')
+            self._fresh_need(type(run) is str
+                and re.fullmatch(r'[1-9][0-9]{0,17}-[1-9][0-9]{0,5}-[a-f0-9]{24}',run)
+                and owner.name=='owned-auth-'+run.rsplit('-',1)[0]
+                and owner.resolve()==owner and not owner.is_symlink())
+            self._copy_path_run=run
         if state.get('fixture') == 'signed-release-quota32':
             from android_release_sync_quota_fixture import require_prepare_proof
             require_prepare_proof(owner, state=state, config=config)
@@ -79,7 +93,7 @@ class Setup:
             and 40<=len(self.account['password'])<=100,'OWNED_SYNC_SETUP_SCOPE_INVALID')
         self.root=owner/'sync-setup'
         original.require(not self.root.is_symlink(),'OWNED_SYNC_SETUP_ROOT_INVALID')
-        self.root.mkdir(mode=0o700,exist_ok=not self._fresh_quota32)
+        self.root.mkdir(mode=0o700,exist_ok=not self._fresh)
 
     def request(self,method,path,body=None,token=None):
         """No redirects, generic endpoints, raw provider errors or POST retries."""
@@ -108,8 +122,8 @@ class Setup:
         self._fresh_enter('intent')
         original.require(kind in ('login','vault'),'OWNED_SYNC_SETUP_ROUTE_INVALID')
         path=self.root/(kind+'-intent.json')
-        if self._fresh_quota32:self._fresh_absent(path)
-        if not self._fresh_quota32 and path.exists():
+        if self._fresh:self._fresh_absent(path)
+        if not self._fresh and path.exists():
             value=original.read_json(path)
             original.require(value['kind']==kind and value['body_sha256']==hashlib.sha256(encoded(body)).hexdigest(),
                 'OWNED_SYNC_SETUP_ORIGINAL_CHANGED')
@@ -122,10 +136,10 @@ class Setup:
     def session(self):
         self._fresh_enter('session')
         intent_path=self.root/'login-intent.json'
-        if self._fresh_quota32:
+        if self._fresh:
             for name in ('login-intent.json','login-response.private.json'):
                 self._fresh_absent(self.root/name)
-        if not self._fresh_quota32 and intent_path.exists():
+        if not self._fresh and intent_path.exists():
             intent=original.read_json(intent_path)
             body=intent['body']
             original.require(body.get('username')==self.account['username'] and body.get('password')==self.account['password']
@@ -135,12 +149,17 @@ class Setup:
                 'device_name':'Owned setup '+uuid.uuid4().hex}
         intent,fresh=self.intent('login',body)
         response_path=self.root/'login-response.private.json'
-        if self._fresh_quota32:self._fresh_absent(response_path)
-        if self._fresh_quota32 or not response_path.exists():
+        if self._fresh:self._fresh_absent(response_path)
+        response=None
+        if self._fresh or not response_path.exists():
             original.require(fresh,'OWNED_SYNC_SETUP_LOGIN_UNKNOWN')
             response=self._step(self.request,'POST','/sync/v1/auth/sessions',body)
             self._step(original.atomic_json,response_path,response,exclusive=True)
-        response=self._step(original.read_json,response_path)
+        stored=self._step(original.read_json,response_path)
+        if self._fresh_copy_path:
+            self._fresh_need(response is not None and stored==response and type(response['status']) is int
+                and type(response['body']['expires_in']) is int)
+        response=stored
         original.require(response['status']==200,'OWNED_SYNC_SETUP_HTTP_REJECTED')
         value=response['body']
         original.require(set(value)=={'access_token','refresh_token','expires_in','device_id','must_change_credentials'}
@@ -153,21 +172,21 @@ class Setup:
     def vault(self,session):
         self._fresh_enter('vault')
         path=self.root/'vault-intent.json'
-        if self._fresh_quota32:
+        if self._fresh:
             for name in ('vault-intent.json','vault-receipt.json','vault-response.private.json'):
                 self._fresh_absent(self.root/name)
-        body=original.read_json(path)['body'] if not self._fresh_quota32 and path.exists() else {'name':'Owned Android Sync '+uuid.uuid4().hex}
+        body=original.read_json(path)['body'] if not self._fresh and path.exists() else {'name':'Owned Android Sync '+uuid.uuid4().hex}
         original.require(set(body)=={'name'} and re.fullmatch(r'Owned Android Sync [0-9a-f]{32}',body['name']),
             'OWNED_SYNC_SETUP_ORIGINAL_CHANGED')
         intent,fresh=self.intent('vault',body)
         receipt_path=self.root/'vault-receipt.json'
-        if not self._fresh_quota32 and receipt_path.exists():
+        if not self._fresh and receipt_path.exists():
             receipt=original.read_json(receipt_path)
             original.require(receipt['operation_id']==intent['operation_id'] and receipt['name']==body['name']
                 and re.fullmatch(r'[0-9a-f]{32}',receipt['vault_id']),'OWNED_SYNC_SETUP_ORIGINAL_CHANGED')
             return receipt
         response_path=self.root/'vault-response.private.json'
-        if not self._fresh_quota32 and response_path.exists():
+        if not self._fresh and response_path.exists():
             response=original.read_json(response_path)
             original.require(response['status']==200,'OWNED_SYNC_SETUP_HTTP_REJECTED')
             value=response['body'];delivery='original_response_received'
@@ -180,7 +199,7 @@ class Setup:
             matches=[item for item in listed['items'] if item.get('name')==body['name']]
             original.require(len(matches)<=1,'OWNED_SYNC_SETUP_VAULT_AMBIGUOUS')
             if matches:
-                if self._fresh_quota32:self._fresh_fail()
+                if self._fresh:self._fresh_fail()
                 value={'vault_id':matches[0]['id'],'name':matches[0]['name']};delivery='reconciled_by_original_name_GET'
             else:
                 original.require(fresh,'OWNED_SYNC_SETUP_VAULT_UNKNOWN')
@@ -203,13 +222,23 @@ class Setup:
         Directory replacement/private-fd and host-child lifetime gates remain
         separate; no immutable-file or Android/Native acceptance is implied.
         """
-        if not self._fresh_quota32:return self._run()
+        if not self._fresh:return self._run()
         self._fresh_need(self._fresh_state=='NEW')
         self._fresh_state='RUNNING'
         try:
             self._fresh_need(self._step(self.root.is_dir) is True)
             self._fresh_need(self._step(self.root.is_symlink) is False)
             self._fresh_need(self._step(lambda:next(self.root.iterdir(),None)) is None)
+            if self._fresh_copy_path:
+                state=self._step(original.read_json,self.owner/'owner-state.json')
+                self._fresh_need(all(state.get(key)==value for key, value in {
+                    'source':original.SERVICE_SHA, 'result':'ready', 'fixture':'sync',
+                    'endpoint':self.endpoint, 'owner':self._copy_path_run}.items()))
+                control=self._step(control_root,self.owner)
+                self._fresh_absent(control/'target.json')
+                current=self._step(original.read_json,control/'control.json')
+                self._fresh_need(current=={'revision':0,'operation_id':None,'mode':'normal'}
+                    and type(current['revision']) is int)
             value=self._run()
             self._fresh_need(self._fresh_state=='RUNNING')
             self._fresh_state='DONE'
@@ -219,7 +248,20 @@ class Setup:
     def _run(self):
         session=self._step(self.session);vault=self._step(self.vault,session)
         observation=self._step(observe_provider,self.owner,vault['vault_id'])
-        self._step(freeze_target,self.owner,vault['vault_id'])
+        if self._fresh_copy_path:
+            observed=observation['vault']
+            rows=observation['rows']
+            self._fresh_need(vault['delivery']=='original_response_received'
+                and observed['id']==vault['vault_id'] and observed['name']==vault['name']
+                and all(type(observed[key]) is int and observed[key]==0 for key in ('sequence','used'))
+                and all(type(rows[key]) is list and not rows[key]
+                        for key in ('revisions','files','objects','uploads','device_progress')))
+            target=self._step(freeze_target,self.owner,vault['vault_id'],fresh=True)
+            self._fresh_need(type(target) is dict and target.keys()=={'schema','vault_id'}
+                and type(target['schema']) is int and target['schema']==1 and target['vault_id']==vault['vault_id'])
+            self._copy_path_scope=(self._copy_path_run,vault['vault_id'],session['device_id'],vault['operation_id'])
+        else:
+            self._step(freeze_target,self.owner,vault['vault_id'])
         return {'source':original.SERVICE_SHA,'kind':'independent_setup_actor_only','vault':vault,
             'device_id':session['device_id'],'real_API_setup':True,'desktop_or_Android_verified':False,
             'provider':observation,'credentials_or_session_in_artifacts':False}

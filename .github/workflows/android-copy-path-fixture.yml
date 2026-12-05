@@ -11,6 +11,7 @@ on:
       - scripts/android_sync_peer.py
       - scripts/android_sync_setup.py
       - scripts/test_android_sync_conflict_path_tree.py
+      - scripts/test_android_sync_setup_fresh_quota32.py
 
 permissions:
   contents: read
@@ -28,3 +29,5 @@ jobs:
           python-version: '3.13'
       - name: Test the fixed copy-path actions and receipts
         run: python -B scripts/test_android_sync_conflict_path_tree.py -v
+      - name: Test fresh setup sources
+        run: python -B scripts/test_android_sync_setup_fresh_quota32.py -v

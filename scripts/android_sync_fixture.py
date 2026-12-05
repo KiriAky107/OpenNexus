@@ -69,17 +69,24 @@ def selected_target(owner):
     return value['vault_id']
 
 
-def freeze_target(owner, vault_id):
-    require(isinstance(vault_id,str) and re.fullmatch(r'[0-9a-f]{32}',vault_id),'OWNED_SYNC_TARGET_INVALID')
-    with original.control_lock(control_root(owner)):
-        previous=selected_target(owner)
-        if previous is not None:
-            require(previous==vault_id,'OWNED_SYNC_TARGET_CHANGED')
-            return {'schema':1,'vault_id':previous}
-        current=original.read_json(control_root(owner)/'control.json')
-        require(current=={'revision':0,'operation_id':None,'mode':'normal'},'OWNED_SYNC_CONTROL_ALREADY_ARMED')
+def freeze_target(owner, vault_id, *, fresh=False):
+    require(type(fresh) is bool and isinstance(vault_id,str) and re.fullmatch(r'[0-9a-f]{32}',vault_id),
+        'OWNED_SYNC_TARGET_INVALID')
+    root=control_root(owner)
+    with original.control_lock(root):
+        path=root/'target.json'
+        if fresh:
+            require(not path.exists() and not path.is_symlink(),'OWNED_SYNC_TARGET_CHANGED')
+        else:
+            previous=selected_target(owner)
+            if previous is not None:
+                require(previous==vault_id,'OWNED_SYNC_TARGET_CHANGED')
+                return {'schema':1,'vault_id':previous}
+        current=original.read_json(root/'control.json')
+        require(current=={'revision':0,'operation_id':None,'mode':'normal'}
+            and (not fresh or type(current['revision']) is int),'OWNED_SYNC_CONTROL_ALREADY_ARMED')
         value={'schema':1,'vault_id':vault_id}
-        original.atomic_json(control_root(owner)/'target.json',value,exclusive=True)
+        original.atomic_json(path,value,exclusive=True)
         return value
 
 

@@ -11,6 +11,7 @@ from unittest.mock import patch
 import uuid
 
 import android_release_sync_quota_fixture as quota
+import android_sync_fixture as fixture
 import android_sync_setup as setup
 
 
@@ -56,16 +57,16 @@ class RamPath:
 
 
 class Ram:
-    def __init__(self, fixture='signed-release-quota32'):
+    def __init__(self, fixture='signed-release-quota32', *, owner_name='owner'):
         self.events, self.paths, self.links, self.hooks = [], {}, set(), {}
-        self.dirs = {'owner'}
-        self.owner = RamPath(self, 'owner')
+        self.dirs = {owner_name}
+        self.owner = RamPath(self, owner_name)
         self.config = dict(accounts=[dict(username='android-owned-a-'+'a'*12, password='p'*48),
             dict(username='android-owned-b-'+'b'*12, password='q'*48)])
         self.endpoint = 'https://owned-test.trycloudflare.com'
-        self.files = {'owner/owner-state.json': dict(source=setup.original.SERVICE_SHA,
+        self.files = {owner_name+'/owner-state.json': dict(source=setup.original.SERVICE_SHA,
             result='ready', fixture=fixture, endpoint=self.endpoint),
-            'owner/device-private.json': dict(endpoint=self.endpoint, accounts=self.config['accounts'])}
+            owner_name+'/device-private.json': dict(endpoint=self.endpoint, accounts=self.config['accounts'])}
         self.counter, self.requests = 10, []
         self.listed = []
 
@@ -120,7 +121,7 @@ class Ram:
                 elif self.method == 'GET':
                     items = ram.listed
                     if items == 'match':
-                        name = ram.files['owner/sync-setup/vault-intent.json']['body']['name']
+                        name = ram.files[ram.owner.name+'/sync-setup/vault-intent.json']['body']['name']
                         items = [dict(id='d'*32, name=name)]
                     value = dict(items=items)
                 else:
@@ -339,6 +340,154 @@ class FreshQuotaSetup(unittest.TestCase):
             actor = setup.Setup(ram.owner, fresh_quota32=True)
             actor.run()
             self.assertEqual(len(ram.requests), 3)
+
+
+class FreshCopyPathSetup(unittest.TestCase):
+    def ram(self):
+        ram = Ram('sync', owner_name='owned-auth-12-1')
+        ram.files[ram.owner.name+'/owner-state.json']['owner'] = '12-1-'+'a'*24
+        control = ram.owner.name+'/sync-control'
+        ram.dirs.add(control)
+        ram.files[control+'/control.json'] = dict(revision=0, operation_id=None, mode='normal')
+        ram.observation_changes = {}
+        return ram
+
+    @contextmanager
+    def source(self, ram):
+        @contextmanager
+        def lock(root):
+            ram.event('lock', root.name)
+            yield
+
+        def observe(owner, vault_id):
+            self.assertIs(owner, ram.owner)
+            receipt = ram.files[owner.name+'/sync-setup/vault-receipt.json']
+            ram.event('observe')
+            result = dict(vault=dict(id=vault_id, name=receipt['name'], sequence=0, used=0),
+                rows={name: [] for name in ('revisions','files','objects','uploads','device_progress')})
+            for section, values in ram.observation_changes.items():
+                result[section].update(values)
+            return result
+
+        with controlled(ram), patch.object(setup, 'freeze_target', fixture.freeze_target), \
+                patch.object(setup, 'observe_provider', observe), \
+                patch.object(setup.original, 'control_lock', lock):
+            yield
+
+    def unavailable(self):
+        return self.assertRaisesRegex(RuntimeError, '^OWNED_SYNC_FRESH_COPY_PATH_SETUP_UNAVAILABLE$')
+
+    def test_binds_same_run_ids_only_after_empty_provider_and_exclusive_freeze(self):
+        ram = self.ram()
+        with self.source(ram):
+            actor = setup.Setup(ram.owner, fresh_copy_path=True)
+            self.assertIsNone(actor._copy_path_scope)
+            report = actor.run()
+            self.assertEqual(actor._copy_path_scope,
+                ('12-1-'+'a'*24, 'd'*32, 'c'*32, report['vault']['operation_id']))
+            report['vault']['vault_id'] = 'f'*32
+            self.assertEqual(actor._copy_path_scope[1], 'd'*32)
+            target = ram.owner.name+'/sync-control/target.json'
+            self.assertEqual(ram.files[target], {'schema':1,'vault_id':'d'*32})
+            self.assertLess(ram.events.index(('observe',)), ram.events.index(('write',target)))
+            self.assertEqual(ram.requests, [('POST','/sync/v1/auth/sessions'),('GET','/sync/v1/vaults'),
+                ('POST','/sync/v1/vaults')])
+            self.assertNotIn(('history',), ram.events)
+            before = list(ram.events)
+            with self.unavailable():
+                actor.run()
+            self.assertEqual(ram.events, before)
+            self.assertIsNone(actor._copy_path_scope)
+
+    def test_rejects_foreign_run_fixture_and_cached_state_before_requests(self):
+        for invalid in ('run','fixture','setup','target','link'):
+            ram = self.ram()
+            owner_state = ram.files[ram.owner.name+'/owner-state.json']
+            target = ram.owner.name+'/sync-control/target.json'
+            if invalid == 'run':
+                owner_state['owner'] = '12-2-'+'a'*24
+            elif invalid == 'fixture':
+                owner_state['fixture'] = 'signed-release-quota32'
+            elif invalid == 'setup':
+                ram.dirs.add(ram.owner.name+'/sync-setup')
+            elif invalid == 'target':
+                ram.files[target] = {'schema':1,'vault_id':'d'*32}
+            else:
+                ram.links.add(target)
+            with self.subTest(invalid=invalid), self.source(ram), self.unavailable():
+                setup.Setup(ram.owner, fresh_copy_path=True).run()
+            self.assertEqual(ram.requests, [])
+            self.assertNotIn(('read',target), ram.events)
+
+    def test_refuses_changed_ready_owner_or_armed_control_before_requests(self):
+        for key in ('owner','control'):
+            ram = self.ram()
+            with self.subTest(key=key), self.source(ram):
+                actor = setup.Setup(ram.owner, fresh_copy_path=True)
+                if key=='owner':
+                    ram.files[ram.owner.name+'/owner-state.json']['owner'] = '12-1-'+'b'*24
+                else:
+                    ram.files[ram.owner.name+'/sync-control/control.json']['revision'] = 1
+                with self.unavailable():
+                    actor.run()
+            self.assertEqual(ram.requests, [])
+            self.assertIsNone(actor._copy_path_scope)
+
+    def test_refuses_cached_names_instead_of_synthesizing_vault_receipt(self):
+        ram = self.ram()
+        ram.listed = 'match'
+        with self.source(ram):
+            actor = setup.Setup(ram.owner, fresh_copy_path=True)
+            with self.unavailable():
+                actor.run()
+        self.assertEqual(ram.requests, [('POST','/sync/v1/auth/sessions'),('GET','/sync/v1/vaults')])
+        self.assertIsNone(actor._copy_path_scope)
+        self.assertFalse(any(name.endswith('vault-receipt.json') for name in ram.files))
+
+    def test_refuses_changed_saved_session_before_the_vault_request(self):
+        ram = self.ram()
+        path = ram.owner.name+'/sync-setup/login-response.private.json'
+        read = ram.read
+
+        def replaced(record):
+            value = read(record)
+            if record.name == path:
+                return dict(value,body=dict(value['body'],device_id='e'*32))
+            return value
+
+        ram.read = replaced
+        with self.source(ram):
+            actor = setup.Setup(ram.owner, fresh_copy_path=True)
+            with self.unavailable():
+                actor.run()
+        self.assertEqual(ram.requests, [('POST','/sync/v1/auth/sessions')])
+        self.assertIsNone(actor._copy_path_scope)
+
+    def test_refuses_nonempty_or_different_provider_before_freezing_target(self):
+        for section, changes in (
+            ('vault', {'id':'f'*32}), ('vault', {'sequence':True}),
+            ('vault', {'used':1}), ('rows', {'device_progress':[{}]}),
+        ):
+            ram = self.ram()
+            ram.observation_changes = {section:changes}
+            with self.subTest(changes=changes), self.source(ram):
+                actor = setup.Setup(ram.owner, fresh_copy_path=True)
+                with self.unavailable():
+                    actor.run()
+            self.assertIsNone(actor._copy_path_scope)
+            self.assertFalse(any(event[0]=='lock' for event in ram.events))
+
+    def test_refuses_target_appearing_after_start_without_reconciling_it(self):
+        ram = self.ram()
+        target = ram.owner.name+'/sync-control/target.json'
+        ram.hooks['observe'] = lambda: ram.files.update({target:{'schema':1,'vault_id':'d'*32}})
+        with self.source(ram):
+            actor = setup.Setup(ram.owner, fresh_copy_path=True)
+            with self.unavailable():
+                actor.run()
+        self.assertIsNone(actor._copy_path_scope)
+        self.assertNotIn(('read',target), ram.events)
+        self.assertNotIn(('write',target), ram.events)
 
 
 if __name__ == '__main__':
