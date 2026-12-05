@@ -1,10 +1,13 @@
 """Validate synthetic inputs for the Android copy-path conflict fixture."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
 from math import isfinite
+import os
 import re
+import stat
 
 from android_sync_peer import revision_matches
 from android_sync_setup import encoded
@@ -24,6 +27,11 @@ _ABSENT_PATHS = (
     ALTERNATE_HEAD_PATH + "/nested-copy.md",
 )
 _MAX_JOURNAL_RECORD_BYTES = 4096
+_MAX_STEP_DIRECTORY_ENTRIES = 32
+_CHANGES_FILE = r"changes-[0-9a-f]{32}\.json"
+_RESPONSE_FILE = r"revision-response-[0-9a-f]{32}\.json"
+_RECOVERY_INDEX = "revision-recovery-source.json"
+_JOURNAL_IO_ERROR = "Invalid owned copy-path fixture journal"
 _REVISION_FIELDS = frozenset((
     "vault_id", "device_id", "operation_id", "file_id", "sequence",
     "base_revision", "path", "operation", "hash", "size",
@@ -328,19 +336,19 @@ def _validate_path_tree_journal_artifacts(vault_id, device_id, steps, *, indexed
         }
         if "response" in step:
             bound["response"] = _journal_artifact_bytes(
-                step["response"], folder + r"revision-response-[0-9a-f]{32}\.json", used,
+                step["response"], folder + _RESPONSE_FILE, used,
             )
         else:
             frames = step["changes_frames"]
             if type(frames) is not tuple or not 1 <= len(frames) <= 2:
                 raise ValueError("Incomplete copy-path fixture changes references")
             bound["changes_frames"] = tuple(
-                _journal_artifact_bytes(frame, r"changes-[0-9a-f]{32}\.json", used)
+                _journal_artifact_bytes(frame, _CHANGES_FILE, used)
                 for frame in frames
             )
             if indexed:
                 raw_index = _journal_artifact_bytes(
-                    step["recovery_index"], folder + r"revision-recovery-source\.json", used,
+                    step["recovery_index"], folder + re.escape(_RECOVERY_INDEX), used,
                 )
                 index = _decode_journal_record(raw_index)
                 intent = _decode_journal_record(bound["intent"])
@@ -360,6 +368,130 @@ def _validate_path_tree_journal_artifacts(vault_id, device_id, steps, *, indexed
         evidence.append(bound)
 
     validate_path_tree_journal_evidence(vault_id, device_id, tuple(evidence))
+
+
+def validate_path_tree_peer_journal(peer_root_fd, vault_id, device_id):
+    """Validate the complete journal beneath a borrowed, quiescent Peer directory.
+
+    The caller establishes the original root descriptor and the owned vault
+    and publisher. This function only reads the fixed copy-path journals.
+    """
+    _require_path_tree_journal_io()
+    if type(peer_root_fd) is not int or peer_root_fd < 3:
+        raise ValueError(_JOURNAL_IO_ERROR)
+    next_path_tree_action(vault_id, device_id)
+    try:
+        owner = os.fstat(peer_root_fd)
+        if (not stat.S_ISDIR(owner.st_mode) or owner.st_uid != os.geteuid()
+                or owner.st_mode & 0o077):
+            raise ValueError(_JOURNAL_IO_ERROR)
+        steps = tuple(
+            _read_path_tree_step(peer_root_fd, owner, f"copy-path-{action.sequence}")
+            for action in _ACTIONS
+        )
+        validate_path_tree_indexed_journal_artifacts(vault_id, device_id, steps)
+        if _journal_stat_key(os.fstat(peer_root_fd)) != _journal_stat_key(owner):
+            raise ValueError(_JOURNAL_IO_ERROR)
+    except OSError:
+        raise ValueError(_JOURNAL_IO_ERROR) from None
+
+
+def _require_path_tree_journal_io():
+    flags = ("O_CLOEXEC", "O_NOFOLLOW", "O_DIRECTORY", "O_NONBLOCK")
+    if (os.name != "posix" or not all(getattr(os, flag, 0) for flag in flags)
+            or os.open not in os.supports_dir_fd or os.stat not in os.supports_dir_fd
+            or os.stat not in os.supports_follow_symlinks or os.scandir not in os.supports_fd):
+        raise ValueError("Descriptor-relative copy-path journal reads are unavailable")
+
+
+def _journal_stat_key(info):
+    return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+@contextmanager
+def _open_owned_journal_entry(parent, name, owner, *, directory=False):
+    before = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if (before.st_uid != owner.st_uid or before.st_dev != owner.st_dev
+            or before.st_mode & 0o077):
+        raise ValueError(_JOURNAL_IO_ERROR)
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+    if directory:
+        if not stat.S_ISDIR(before.st_mode):
+            raise ValueError(_JOURNAL_IO_ERROR)
+        flags |= os.O_DIRECTORY
+    else:
+        if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+                or not 0 < before.st_size <= _MAX_JOURNAL_RECORD_BYTES):
+            raise ValueError(_JOURNAL_IO_ERROR)
+        flags |= os.O_NONBLOCK
+
+    expected = _journal_stat_key(before)
+    fd = os.open(name, flags, dir_fd=parent)
+    try:
+        if _journal_stat_key(os.fstat(fd)) != expected:
+            raise ValueError(_JOURNAL_IO_ERROR)
+        yield fd, before
+        if (_journal_stat_key(os.fstat(fd)) != expected
+                or _journal_stat_key(os.stat(name, dir_fd=parent, follow_symlinks=False)) != expected):
+            raise ValueError(_JOURNAL_IO_ERROR)
+    finally:
+        os.close(fd)
+
+
+def _read_journal_artifact(parent, name, owner, *, prefix=""):
+    with _open_owned_journal_entry(parent, name, owner) as (fd, before):
+        raw = os.read(fd, _MAX_JOURNAL_RECORD_BYTES + 1)
+        if len(raw) != before.st_size:
+            raise ValueError(_JOURNAL_IO_ERROR)
+    return {"file": prefix + name, "sha256": sha256(raw).hexdigest(), "raw": raw}
+
+
+def _read_path_tree_step(root, owner, label):
+    with _open_owned_journal_entry(root, label, owner, directory=True) as (folder, _):
+        responses = []
+        has_index = False
+        with os.scandir(folder) as entries:
+            for count, entry in enumerate(entries, 1):
+                if count > _MAX_STEP_DIRECTORY_ENTRIES:
+                    raise ValueError(_JOURNAL_IO_ERROR)
+                if re.fullmatch(_RESPONSE_FILE, entry.name):
+                    responses.append(entry.name)
+                elif entry.name == _RECOVERY_INDEX:
+                    has_index = True
+        if len(responses) + has_index != 1:
+            raise ValueError(_JOURNAL_IO_ERROR)
+
+        prefix = label + "/"
+        step = {
+            "label": label,
+            "intent": _read_journal_artifact(folder, "revision-intent.json", owner, prefix=prefix),
+            "receipt": _read_journal_artifact(folder, "revision-receipt.json", owner, prefix=prefix),
+        }
+        if responses:
+            step["response"] = _read_journal_artifact(folder, responses[0], owner, prefix=prefix)
+        else:
+            index = _read_journal_artifact(folder, _RECOVERY_INDEX, owner, prefix=prefix)
+            references = _decode_journal_record(index["raw"]).get("actual_lookup_frames")
+            names = _referenced_changes_names(references)
+            step["recovery_index"] = index
+            step["changes_frames"] = tuple(_read_journal_artifact(root, name, owner) for name in names)
+    return step
+
+
+def _referenced_changes_names(references):
+    if type(references) is not list or not 1 <= len(references) <= 2:
+        raise ValueError(_JOURNAL_IO_ERROR)
+    names = []
+    for reference in references:
+        if type(reference) is not dict or reference.keys() != {"file", "sha256"}:
+            raise ValueError(_JOURNAL_IO_ERROR)
+        name, digest = reference["file"], reference["sha256"]
+        if (type(name) is not str or not re.fullmatch(_CHANGES_FILE, name) or name in names
+                or type(digest) is not str or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+            raise ValueError(_JOURNAL_IO_ERROR)
+        names.append(name)
+    return names
 
 
 def validate_path_tree_revisions(vault_id, original, alternate, deleted):

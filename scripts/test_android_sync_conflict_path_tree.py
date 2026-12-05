@@ -1,10 +1,13 @@
+from contextlib import nullcontext
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
+import stat
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+import android_sync_conflict_path_tree as path_tree
 from android_sync_conflict_path_tree import (
     next_path_tree_action,
     validate_path_tree_indexed_journal_artifacts,
@@ -12,6 +15,7 @@ from android_sync_conflict_path_tree import (
     validate_path_tree_journal_artifacts,
     validate_path_tree_journal_bytes,
     validate_path_tree_journal_evidence,
+    validate_path_tree_peer_journal,
     validate_path_tree_preconditions,
     validate_path_tree_receipt,
     validate_path_tree_recovered_receipt,
@@ -20,6 +24,74 @@ from android_sync_conflict_path_tree import (
 )
 from android_sync_peer import Peer
 from android_sync_setup import encoded
+
+
+class JournalDirectoryModel:
+    """Provide controlled descriptor-relative filesystem calls without disk output."""
+
+    def __init__(self, steps):
+        self.descriptors = {10: ""}
+        self.infos = {}
+        self.files = {}
+        self.children = {}
+        self.add("")
+        for step in steps:
+            self.add(step["label"])
+            self.add(step["label"] + "/original.bin", b"Not a journal record")
+            for role, artifact in step.items():
+                if role == "label":
+                    continue
+                for item in artifact if role == "changes_frames" else (artifact,):
+                    self.add(item["file"], item["raw"])
+        self.os = SimpleNamespace(
+            name="posix", O_RDONLY=0, O_CLOEXEC=1, O_NOFOLLOW=2,
+            O_DIRECTORY=4, O_NONBLOCK=8, geteuid=lambda: 1000,
+            fstat=Mock(side_effect=lambda fd: self.infos[self.descriptors[fd]]),
+            open=Mock(side_effect=self.open), close=Mock(side_effect=self.descriptors.pop),
+            read=Mock(side_effect=self.read), stat=Mock(side_effect=self.stat),
+            scandir=Mock(side_effect=self.scandir),
+        )
+        self.os.supports_dir_fd = {self.os.open, self.os.stat}
+        self.os.supports_follow_symlinks = {self.os.stat}
+        self.os.supports_fd = {self.os.scandir}
+        self.opened = []
+
+    def add(self, path, data=None):
+        directory = data is None
+        self.infos[path] = SimpleNamespace(
+            st_dev=1, st_ino=len(self.infos) + 1, st_uid=1000,
+            st_mode=(stat.S_IFDIR | 0o700) if directory else (stat.S_IFREG | 0o600),
+            st_nlink=2 if directory else 1, st_size=0 if directory else len(data),
+            st_mtime_ns=1, st_ctime_ns=1,
+        )
+        if directory:
+            self.children[path] = []
+        else:
+            self.files[path] = data
+        if path:
+            parent, _, name = path.rpartition("/")
+            self.children[parent].append(name)
+
+    def lookup(self, dir_fd, name):
+        parent = self.descriptors[dir_fd]
+        return f"{parent}/{name}" if parent else name
+
+    def open(self, name, flags, *, dir_fd):
+        path = self.lookup(dir_fd, name)
+        self.opened.append(path)
+        fd = 11 + len(self.opened)
+        self.descriptors[fd] = path
+        return fd
+
+    def stat(self, name, *, dir_fd, follow_symlinks):
+        assert not follow_symlinks
+        return self.infos[self.lookup(dir_fd, name)]
+
+    def read(self, fd, size):
+        return self.files[self.descriptors[fd]][:size]
+
+    def scandir(self, fd):
+        return nullcontext(SimpleNamespace(name=name) for name in self.children[self.descriptors[fd]])
 
 
 class CopyPathConflictFixture(unittest.TestCase):
@@ -551,6 +623,91 @@ class CopyPathConflictFixture(unittest.TestCase):
             with self.subTest(file=artifact["file"]), self.assertRaises(ValueError):
                 recovered["recovery_index"] = artifact
                 validate_path_tree_indexed_journal_artifacts(self.vault, self.device, steps)
+
+    def test_reads_only_complete_owned_journal_from_borrowed_root(self):
+        steps, _ = self.indexed_journal_artifacts()
+        model = JournalDirectoryModel(steps)
+        with patch.object(path_tree, "os", model.os):
+            validate_path_tree_peer_journal(10, self.vault, self.device)
+        expected = []
+        for step in steps:
+            expected.append(step["label"])
+            for role, value in step.items():
+                if role != "label":
+                    expected.extend(
+                        item["file"] for item in (value if role == "changes_frames" else (value,))
+                    )
+        self.assertCountEqual(model.opened, expected)
+        self.assertEqual(model.descriptors, {10: ""})
+        self.assertTrue(all(call.args[1] in {7, 11} for call in model.os.open.call_args_list))
+        self.assertTrue(all(call.args[1] == 4097 for call in model.os.read.call_args_list))
+
+    def test_journal_reader_rejects_unsupported_io_before_opening_anything(self):
+        steps, _ = self.indexed_journal_artifacts()
+        model = JournalDirectoryModel(steps)
+        model.os.supports_dir_fd.clear()
+        with patch.object(path_tree, "os", model.os), self.assertRaises(ValueError):
+            validate_path_tree_peer_journal(10, self.vault, self.device)
+        model.os.fstat.assert_not_called()
+        model.os.open.assert_not_called()
+
+    def test_journal_reader_rejects_alias_special_file_and_size_before_open(self):
+        steps, _ = self.indexed_journal_artifacts()
+        filename = steps[0]["receipt"]["file"]
+        for field, value in (
+            ("st_mode", stat.S_IFLNK | 0o600), ("st_mode", stat.S_IFIFO | 0o600),
+            ("st_nlink", 2), ("st_uid", 1001), ("st_size", 4097),
+        ):
+            model = JournalDirectoryModel(steps)
+            setattr(model.infos[filename], field, value)
+            with self.subTest(field=field, value=value), patch.object(path_tree, "os", model.os):
+                with self.assertRaises(ValueError):
+                    validate_path_tree_peer_journal(10, self.vault, self.device)
+            self.assertNotIn(filename, model.opened)
+            self.assertEqual(model.descriptors, {10: ""})
+
+    def test_journal_reader_rejects_traversal_before_opening_changes(self):
+        steps, index = self.indexed_journal_artifacts()
+        filename = steps[1]["recovery_index"]["file"]
+        frame = dict(index["actual_lookup_frames"][0], file="../changes-" + "a" * 32 + ".json")
+        steps[1]["recovery_index"] = self.artifact(
+            filename, encoded(dict(index, actual_lookup_frames=[frame])),
+        )
+        model = JournalDirectoryModel(steps)
+        with patch.object(path_tree, "os", model.os), self.assertRaises(ValueError):
+            validate_path_tree_peer_journal(10, self.vault, self.device)
+        self.assertFalse(any(path.startswith("changes-") for path in model.opened))
+        self.assertEqual(model.descriptors, {10: ""})
+
+    def test_journal_reader_rejects_ambiguous_sources_and_excess_directory_entries(self):
+        steps, _ = self.indexed_journal_artifacts()
+        label = steps[0]["label"]
+        for names in (["revision-recovery-source.json"], [f"extra-{n}" for n in range(33)]):
+            model = JournalDirectoryModel(steps)
+            model.children[label].extend(names)
+            with self.subTest(extra=len(names)), patch.object(path_tree, "os", model.os):
+                with self.assertRaises(ValueError):
+                    validate_path_tree_peer_journal(10, self.vault, self.device)
+            self.assertEqual(model.opened, [label])
+            self.assertEqual(model.descriptors, {10: ""})
+
+    def test_journal_reader_rejects_a_short_read_or_same_size_change(self):
+        steps, _ = self.indexed_journal_artifacts()
+        for short in (False, True):
+            model = JournalDirectoryModel(steps)
+
+            def read(fd, limit):
+                raw = model.read(fd, limit)
+                if short:
+                    return raw[:-1]
+                model.infos[model.descriptors[fd]].st_ctime_ns += 1
+                return raw
+
+            model.os.read.side_effect = read
+            with self.subTest(short=short), patch.object(path_tree, "os", model.os):
+                with self.assertRaises(ValueError):
+                    validate_path_tree_peer_journal(10, self.vault, self.device)
+            self.assertEqual(model.descriptors, {10: ""})
 
     def test_receipts_fit_fixed_paths_and_preserve_input(self):
         receipts = self.receipts()
