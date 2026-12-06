@@ -501,12 +501,17 @@ class FreshCopyPathSetup(unittest.TestCase):
         self.assertNotIn(('write',target), ram.events)
 
 
+    def direct_journal(self):
+        samples = journal_tests.CopyPathConflictFixture()
+        samples.vault, samples.device = 'd'*32, 'c'*32
+        return tuple((setup.encoded(samples.intent(receipt)),
+            setup.encoded({'status':200,'body':receipt}), setup.encoded(receipt))
+            for receipt in samples.receipts())
+
     def test_original_setup_drives_final_validation_on_its_held_root(self):
         ram = self.ram()
         model = journal_tests.JournalDirectoryModel(())
-        samples = journal_tests.CopyPathConflictFixture()
-        samples.vault, samples.device = 'd'*32, 'c'*32
-        steps, _ = samples.indexed_journal_artifacts()
+        steps = self.direct_journal()
         with self.source(ram):
             actor = setup.Setup(ram.owner, fresh_copy_path=True)
             report = actor.run()
@@ -514,19 +519,28 @@ class FreshCopyPathSetup(unittest.TestCase):
             report['vault']['vault_id'] = 'f'*32
             before = list(ram.events)
             with patch.object(path_tree, 'os', model.os):
-                with path_tree._copy_path_run_journal(actor, 10) as fd:
-                    root = model.descriptors[fd]
-                    for step in steps:
-                        model.add(f"{root}/{step['label']}")
-                        for role, value in step.items():
-                            if role=='label':
-                                continue
-                            for artifact in value if role=='changes_frames' else (value,):
-                                model.add(f"{root}/{artifact['file']}", artifact['raw'])
-                    self.assertNotIn(f'{root}/copy-path-1', model.opened)
+                validate = path_tree.validate_path_tree_peer_journal
+
+                def check_sealed(*args):
+                    with self.assertRaises(ValueError):
+                        writer.record_intent(steps[0][0])
+                    return validate(*args)
+
+                with patch.object(path_tree, 'validate_path_tree_peer_journal', side_effect=check_sealed) as verify:
+                    with path_tree._copy_path_run_journal(actor, 10) as writer:
+                        for intent, response, receipt in steps:
+                            writer.record_intent(intent)
+                            writer.record_response(response, receipt)
+                        verify.assert_not_called()
+                    verify.assert_called_once()
             self.assertEqual(before, ram.events)
-        self.assertIn(f'{root}/copy-path-1', model.opened)
         self.assertEqual(model.descriptors, {10:''})
+        for index, (intent, response, receipt) in enumerate(steps, 1):
+            folder = f'sync-copy-path-peer/copy-path-{index}'
+            self.assertEqual(model.files[f'{folder}/revision-intent.json'], intent)
+            self.assertEqual(model.files[f'{folder}/revision-receipt.json'], receipt)
+            self.assertEqual([data for name, data in model.files.items()
+                if name.startswith(f'{folder}/revision-response-')], [response])
 
     def test_journal_refuses_foreign_root_incomplete_setup_and_report_before_creation(self):
         ram = self.ram()
@@ -551,12 +565,49 @@ class FreshCopyPathSetup(unittest.TestCase):
                 patch.object(path_tree, 'validate_path_tree_peer_journal') as validate:
             actor = setup.Setup(ram.owner, fresh_copy_path=True)
             actor.run()
-            with self.assertRaises(SecretError), path_tree._copy_path_run_journal(actor, 10) as fd:
-                original = model.descriptors[fd]+'/copy-path-1'
-                model.add(original)
+            with self.assertRaises(SecretError), path_tree._copy_path_run_journal(actor, 10) as writer:
+                writer.record_intent(self.direct_journal()[0][0])
+                original = 'sync-copy-path-peer/copy-path-1/revision-intent.json'
                 raise SecretError('private source error')
         validate.assert_not_called()
         self.assertIn(original, model.infos)
+        self.assertEqual(model.descriptors, {10:''})
+
+    def test_journal_rejects_wrong_action_and_changed_intent_without_result_write(self):
+        for changed in (False, True):
+            ram = self.ram()
+            model = journal_tests.JournalDirectoryModel(())
+            steps = self.direct_journal()
+            with self.subTest(changed=changed), self.source(ram), patch.object(path_tree, 'os', model.os):
+                actor = setup.Setup(ram.owner, fresh_copy_path=True)
+                actor.run()
+                with self.assertRaises(ValueError), path_tree._copy_path_run_journal(actor, 10) as writer:
+                    if not changed:
+                        writer.record_intent(steps[1][0])
+                    else:
+                        writer.record_intent(steps[0][0])
+                        filename = 'sync-copy-path-peer/copy-path-1/revision-intent.json'
+                        model.files[filename] = b' '+model.files[filename][1:]
+                        writer.record_response(*steps[0][1:])
+            self.assertEqual(model.descriptors, {10:''})
+            self.assertFalse(any('revision-response-' in name for name in model.files))
+
+    def test_journal_persistence_failure_prevents_later_writes_and_validation(self):
+        ram = self.ram()
+        model = journal_tests.JournalDirectoryModel(())
+        intent, response, receipt = self.direct_journal()[0]
+        with self.source(ram), patch.object(path_tree, 'os', model.os), \
+                patch.object(path_tree, 'validate_path_tree_peer_journal') as verify:
+            actor = setup.Setup(ram.owner, fresh_copy_path=True)
+            actor.run()
+            with self.assertRaises(ValueError), path_tree._copy_path_run_journal(actor, 10) as writer:
+                model.os.fsync.side_effect = OSError
+                with self.assertRaises(OSError):
+                    writer.record_intent(intent)
+                with self.assertRaises(ValueError):
+                    writer.record_response(response, receipt)
+            verify.assert_not_called()
+        self.assertEqual(list(model.files.values()), [intent])
         self.assertEqual(model.descriptors, {10:''})
 
     def test_changed_run_directory_is_rejected_before_setup_requests(self):

@@ -48,7 +48,8 @@ class JournalDirectoryModel:
                     self.add(item["file"], item["raw"])
         self.os = SimpleNamespace(
             name="posix", O_RDONLY=0, O_CLOEXEC=1, O_NOFOLLOW=2,
-            O_DIRECTORY=4, O_NONBLOCK=8, geteuid=lambda: 1000,
+            O_DIRECTORY=4, O_NONBLOCK=8, O_WRONLY=16, O_CREAT=32, O_EXCL=64,
+            geteuid=lambda: 1000, fsync=Mock(), write=Mock(side_effect=self.write),
             fstat=Mock(side_effect=lambda fd: self.infos[self.descriptors[fd]]),
             open=Mock(side_effect=self.open), close=Mock(side_effect=self.descriptors.pop),
             read=Mock(side_effect=self.read), stat=Mock(side_effect=self.stat),
@@ -86,8 +87,13 @@ class JournalDirectoryModel:
             raise FileExistsError
         self.add(path)
 
-    def open(self, name, flags, *, dir_fd):
+    def open(self, name, flags, mode=None, *, dir_fd):
         path = self.lookup(dir_fd, name)
+        if flags & self.os.O_CREAT:
+            assert flags == 115 and mode == 0o600
+            if path in self.infos:
+                raise FileExistsError
+            self.add(path, b"")
         self.opened.append(path)
         fd = 11 + len(self.opened)
         self.descriptors[fd] = path
@@ -96,6 +102,13 @@ class JournalDirectoryModel:
     def stat(self, name, *, dir_fd, follow_symlinks):
         assert not follow_symlinks
         return self.infos[self.lookup(dir_fd, name)]
+
+    def write(self, fd, raw):
+        path = self.descriptors[fd]
+        self.files[path] += raw
+        self.infos[path] = SimpleNamespace(**vars(self.infos[path]))
+        self.infos[path].st_size = len(self.files[path])
+        return len(raw)
 
     def read(self, fd, size):
         return self.files[self.descriptors[fd]][:size]

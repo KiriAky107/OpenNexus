@@ -8,6 +8,8 @@ from math import isfinite
 import os
 import re
 import stat
+from threading import get_ident
+from uuid import uuid4
 
 from android_sync_peer import revision_matches
 from android_sync_setup import Setup, encoded
@@ -72,12 +74,7 @@ def next_path_tree_action(vault_id, device_id, receipts=()):
     return action
 
 
-def validate_path_tree_receipt(vault_id, device_id, receipts, intent, receipt, *, response=None):
-    """Check one Peer journal receipt against the fixed action and original intent.
-
-    A direct POST response, when retained, must confirm the same revision.
-    The caller owns the source of a receipt recovered through changes.
-    """
+def _validate_path_tree_intent(vault_id, device_id, receipts, intent):
     action = next_path_tree_action(vault_id, device_id, receipts)
     if type(intent) is not dict or intent.keys() != {"body", "device_id", "sha256"}:
         raise ValueError("Incomplete copy-path fixture intent")
@@ -103,8 +100,18 @@ def validate_path_tree_receipt(vault_id, device_id, receipts, intent, receipt, *
     if type(intent["sha256"]) is not str or intent["sha256"] != sha256(encoded(body)).hexdigest():
         raise ValueError("Invalid copy-path fixture intent digest")
 
+    return action
+
+
+def validate_path_tree_receipt(vault_id, device_id, receipts, intent, receipt, *, response=None):
+    """Check one Peer journal receipt against the fixed action and original intent.
+
+    A direct POST response, when retained, must confirm the same revision.
+    The caller owns the source of a receipt recovered through changes.
+    """
+    _validate_path_tree_intent(vault_id, device_id, receipts, intent)
     _validate_revision_prefix(vault_id, (*receipts, receipt))
-    if not revision_matches(receipt, body, device_id, vault_id):
+    if not revision_matches(receipt, intent["body"], device_id, vault_id):
         raise ValueError("Copy-path fixture receipt does not match its intent")
     if response is not None:
         if (type(response) is not dict or response.keys() != {"status", "body"}
@@ -414,7 +421,13 @@ def _private_directory_key(info, uid):
 
 @contextmanager
 def _provision_path_tree_journal_root(owner_fd):
-    """Hold the fresh journal directory beneath an already owned run directory.
+    with _create_path_tree_directory(owner_fd, _PRIVATE_JOURNAL_DIRECTORY) as fd:
+        yield fd
+
+
+@contextmanager
+def _create_path_tree_directory(owner_fd, name):
+    """Hold a fresh private directory beneath a caller-owned descriptor.
 
     The caller holds the parent open and exclusive to the run throughout
     provisioning. This scope owns only the new descriptor. The caller
@@ -425,7 +438,6 @@ def _provision_path_tree_journal_root(owner_fd):
     if type(owner_fd) is not int or owner_fd < 3 or os.mkdir not in os.supports_dir_fd:
         raise ValueError(_JOURNAL_IO_ERROR)
 
-    name = _PRIVATE_JOURNAL_DIRECTORY
     uid = os.geteuid()
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
@@ -470,9 +482,9 @@ def _check_copy_path_setup_owner(setup, owner_fd, scope):
 def _copy_path_run_journal(setup, owner_fd):
     """Bind the exact successful fresh Setup to its run's private journal.
 
-    The caller owns the original run descriptor and must complete all journal
-    writes synchronously before leaving the scope. A successful exit validates
-    the fixed journal using the publisher and vault captured by Setup.
+    The scope exposes a synchronous writer for the three fixed actions.
+    A successful exit revokes that writer before validating the journal
+    with the publisher and vault captured by Setup.
     """
     _require_path_tree_journal_io()
     if (type(setup) is not Setup or not setup._fresh_copy_path
@@ -483,12 +495,132 @@ def _copy_path_run_journal(setup, owner_fd):
         _check_copy_path_setup_owner(setup, owner_fd, scope)
         with _provision_path_tree_journal_root(owner_fd) as journal_fd:
             _check_copy_path_setup_owner(setup, owner_fd, scope)
-            yield journal_fd
+            writer = _CopyPathJournalWriter(setup, owner_fd, scope, journal_fd)
+            try:
+                yield writer
+                writer._seal()
+            finally:
+                writer._closed = True
             _check_copy_path_setup_owner(setup, owner_fd, scope)
             validate_path_tree_peer_journal(journal_fd, scope[1], scope[2])
             _check_copy_path_setup_owner(setup, owner_fd, scope)
     except OSError:
         raise ValueError(_JOURNAL_IO_ERROR) from None
+
+
+class _CopyPathJournalWriter:
+    """Store bounded original direct results for one prepared fixture."""
+
+    def __init__(self, setup, owner_fd, scope, journal_fd):
+        self._setup, self._owner_fd, self._scope = setup, owner_fd, scope
+        self._journal_fd = journal_fd
+        self._thread = get_ident()
+        self._receipts = ()
+        self._intent = None
+        self._step_key = None
+        self._busy = self._failed = self._closed = False
+
+    @contextmanager
+    def _writing(self):
+        if self._closed or self._failed or get_ident() != self._thread:
+            raise ValueError(_JOURNAL_IO_ERROR)
+        if self._busy:
+            self._failed = True
+            raise ValueError(_JOURNAL_IO_ERROR)
+        self._busy = True
+        try:
+            _check_copy_path_setup_owner(self._setup, self._owner_fd, self._scope)
+            yield
+            if self._failed:
+                raise ValueError(_JOURNAL_IO_ERROR)
+            _check_copy_path_setup_owner(self._setup, self._owner_fd, self._scope)
+        except BaseException:
+            self._failed = True
+            raise
+        finally:
+            self._busy = False
+
+    def record_intent(self, raw):
+        with self._writing():
+            if self._intent is not None:
+                raise ValueError(_JOURNAL_IO_ERROR)
+            vault_id, device_id = self._scope[1:3]
+            intent = _decode_journal_record(raw)
+            action = _validate_path_tree_intent(vault_id, device_id, self._receipts, intent)
+            body = intent["body"]
+            if any(receipt["operation_id"] == body["operation_id"] for receipt in self._receipts):
+                raise ValueError(_JOURNAL_IO_ERROR)
+            if action.operation == "put" and any(
+                receipt["file_id"] == body["file_id"] for receipt in self._receipts
+            ):
+                raise ValueError(_JOURNAL_IO_ERROR)
+            label = f"copy-path-{action.sequence}"
+            with _create_path_tree_directory(self._journal_fd, label) as folder:
+                self._step_key = _private_directory_key(os.fstat(folder), os.geteuid())
+                _write_path_tree_record(folder, "revision-intent.json", raw)
+            os.fsync(self._journal_fd)
+            self._intent = raw, intent
+
+    def record_response(self, raw_response, raw_receipt):
+        with self._writing():
+            if self._intent is None:
+                raise ValueError(_JOURNAL_IO_ERROR)
+            vault_id, device_id = self._scope[1:3]
+            response = _decode_journal_record(raw_response)
+            receipt = _decode_journal_record(raw_receipt)
+            raw_intent, intent = self._intent
+            validate_path_tree_receipt(
+                vault_id, device_id, self._receipts, intent, receipt, response=response,
+            )
+            label = f"copy-path-{len(self._receipts) + 1}"
+            uid = os.geteuid()
+            location = os.stat(label, dir_fd=self._journal_fd, follow_symlinks=False)
+            if _private_directory_key(location, uid) != self._step_key:
+                raise ValueError(_JOURNAL_IO_ERROR)
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC
+            folder = os.open(label, flags, dir_fd=self._journal_fd)
+            try:
+                held = os.fstat(folder)
+                if _private_directory_key(held, uid) != self._step_key:
+                    raise ValueError(_JOURNAL_IO_ERROR)
+                saved = _read_journal_artifact(folder, "revision-intent.json", held)
+                if saved["raw"] != raw_intent:
+                    raise ValueError(_JOURNAL_IO_ERROR)
+                _write_path_tree_record(folder, f"revision-response-{uuid4().hex}.json", raw_response)
+                _write_path_tree_record(folder, "revision-receipt.json", raw_receipt)
+            finally:
+                os.close(folder)
+            self._receipts += (receipt,)
+            self._intent = None
+            self._step_key = None
+
+    def _seal(self):
+        if (self._closed or self._failed or self._busy or self._intent is not None
+                or len(self._receipts) != len(_ACTIONS)):
+            raise ValueError(_JOURNAL_IO_ERROR)
+        self._closed = True
+
+
+def _write_path_tree_record(parent, name, raw):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(name, flags, 0o600, dir_fd=parent)
+    try:
+        original = os.fstat(fd)
+        if (not stat.S_ISREG(original.st_mode) or stat.S_IMODE(original.st_mode) != 0o600
+                or original.st_uid != os.geteuid() or original.st_nlink != 1 or original.st_size != 0):
+            raise ValueError(_JOURNAL_IO_ERROR)
+        if os.write(fd, raw) != len(raw):
+            raise ValueError(_JOURNAL_IO_ERROR)
+        os.fsync(fd)
+        written = os.fstat(fd)
+        named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if ((written.st_dev, written.st_ino, written.st_mode, written.st_uid, written.st_nlink)
+                != (original.st_dev, original.st_ino, original.st_mode, original.st_uid, original.st_nlink)
+                or written.st_size != len(raw) or _journal_stat_key(written) != _journal_stat_key(named)):
+            raise ValueError(_JOURNAL_IO_ERROR)
+    finally:
+        os.close(fd)
+    os.fsync(parent)
 
 
 def _journal_stat_key(info):
