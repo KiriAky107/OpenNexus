@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 import stat
 import subprocess
+import sys
 import time
 from types import SimpleNamespace
 import unittest
@@ -619,6 +620,109 @@ class FreshCopyPathSetup(unittest.TestCase):
                 actor.run()
         self.assertEqual(ram.requests, [])
         self.assertIsNone(actor._copy_path_scope)
+
+
+    @contextmanager
+    def native_writer_owner(self):
+        samples = journal_tests.CopyPathConflictFixture()
+        response_id = uuid.UUID(int=9)
+        with samples.native_journal(()) as owner_fd:
+            ram = self.ram()
+            ram.owner_info = os.fstat(owner_fd)
+            with self.source(ram), patch.object(path_tree, 'uuid4', return_value=response_id):
+                actor = setup.Setup(ram.owner, fresh_copy_path=True)
+                actor.run()
+                response_name = f'revision-response-{response_id.hex}.json'
+                try:
+                    yield actor, owner_fd, response_name
+                finally:
+                    self.remove_native_writer_records(owner_fd, response_name)
+
+    def remove_native_writer_records(self, owner_fd, response_name):
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        root_name = 'sync-copy-path-peer'
+        try:
+            root_fd = os.open(root_name, flags, dir_fd=owner_fd)
+        except FileNotFoundError:
+            return
+        try:
+            for index in range(1, 4):
+                name = f'copy-path-{index}'
+                try:
+                    folder = os.open(name, flags, dir_fd=root_fd)
+                except FileNotFoundError:
+                    continue
+                try:
+                    for record in ('revision-intent.json', response_name, 'revision-receipt.json'):
+                        try:
+                            os.unlink(record, dir_fd=folder)
+                        except FileNotFoundError:
+                            pass
+                finally:
+                    os.close(folder)
+                os.rmdir(name, dir_fd=root_fd)
+        finally:
+            os.close(root_fd)
+        os.rmdir(root_name, dir_fd=owner_fd)
+
+    def read_native_writer_record(self, folder, name, raw):
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+        fd = os.open(name, flags, dir_fd=folder)
+        try:
+            info = os.fstat(fd)
+            self.assertTrue(stat.S_ISREG(info.st_mode))
+            self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
+            self.assertEqual(info.st_nlink, 1)
+            self.assertEqual(os.read(fd, 4097), raw)
+        finally:
+            os.close(fd)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'requires native Linux directory descriptors')
+    def test_native_writer_preserves_three_original_records_and_revokes_writes(self):
+        steps = self.direct_journal()
+        with self.native_writer_owner() as (actor, owner_fd, response_name):
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            with path_tree._copy_path_run_journal(actor, owner_fd) as writer:
+                for index, (intent, response, receipt) in enumerate(steps, 1):
+                    writer.record_intent(intent)
+                    writer.record_response(response, receipt)
+                    folder = os.open(f'copy-path-{index}', flags, dir_fd=writer._journal_fd)
+                    try:
+                        self.read_native_writer_record(folder, 'revision-intent.json', intent)
+                        self.read_native_writer_record(folder, response_name, response)
+                        self.read_native_writer_record(folder, 'revision-receipt.json', receipt)
+                    finally:
+                        os.close(folder)
+            with self.assertRaises(ValueError):
+                writer.record_intent(steps[0][0])
+            with self.assertRaises(OSError):
+                os.fstat(writer._journal_fd)
+            self.assertTrue(stat.S_ISDIR(os.fstat(owner_fd).st_mode))
+
+    @unittest.skipUnless(sys.platform == 'linux', 'requires native Linux directory descriptors')
+    def test_native_writer_does_not_replace_a_preexisting_response(self):
+        intent, response, receipt = self.direct_journal()[0]
+        with self.native_writer_owner() as (actor, owner_fd, response_name):
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            with patch.object(path_tree, 'validate_path_tree_peer_journal') as verify:
+                with self.assertRaises(ValueError), path_tree._copy_path_run_journal(actor, owner_fd) as writer:
+                    writer.record_intent(intent)
+                    folder = os.open('copy-path-1', flags, dir_fd=writer._journal_fd)
+                    try:
+                        existing = b'{"status":503}'
+                        fd = os.open(response_name,
+                            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=folder)
+                        with os.fdopen(fd, 'wb') as stream:
+                            stream.write(existing)
+                        with self.assertRaises(FileExistsError):
+                            writer.record_response(response, receipt)
+                        self.read_native_writer_record(folder, response_name, existing)
+                        with self.assertRaises(FileNotFoundError):
+                            os.stat('revision-receipt.json', dir_fd=folder, follow_symlinks=False)
+                    finally:
+                        os.close(folder)
+                verify.assert_not_called()
+            self.assertTrue(stat.S_ISDIR(os.fstat(owner_fd).st_mode))
 
 
 if __name__ == '__main__':
