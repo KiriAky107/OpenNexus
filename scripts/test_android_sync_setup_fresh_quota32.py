@@ -980,6 +980,83 @@ class FreshCopyPathSetup(unittest.TestCase):
             self.assertEqual(model.files.get(final_name),original)
             self.assertEqual(model.descriptors,{10:''})
 
+    def modeled_fixture_peer(self, model, *, unknown=False, tampered=False):
+        requests, receipts = [], []
+        vault, device = 'd'*32, 'c'*32
+
+        def create_connection(*_, **__):
+            connection = Mock()
+            response = connection.getresponse.return_value
+            response.status = 200
+
+            def request(method, path, *, body, headers):
+                requests.append((method,path))
+                if method=='GET':
+                    result = {'items':receipts,'cursor':len(receipts),
+                        'boundary':len(receipts),'has_more':False}
+                elif method=='PUT':
+                    result = {'offset':len(body)}
+                elif path.endswith('/revisions'):
+                    intent = json.loads(body)
+                    position = len(receipts)+1
+                    label=f'sync-copy-path-peer/copy-path-{position}'
+                    raw = model.files[label+'/revision-intent.json']
+                    self.assertEqual(json.loads(raw)['body'],intent)
+                    result = dict(intent, vault_id=vault, device_id=device, sequence=position)
+                    result['hash'] = result.pop('content_hash')
+                    receipts.append(result)
+                    if unknown and position==2:
+                        connection.getresponse.side_effect = setup.http.client.RemoteDisconnected
+                    if tampered and position==3:
+                        name = 'sync-copy-path-peer/copy-path-1/upload-complete-response.json'
+                        prior = model.files[name]
+                        self.assertTrue(prior.endswith(b' '))
+                        model.files[name] = prior[:-1]+b'\t'
+                elif path.endswith('/complete'):
+                    result = {'complete':True,'content_hash':json.loads(body)['content_hash']}
+                else:
+                    result = {'complete':False,'upload_id':f'{len(receipts)+1:032x}','offset':0}
+                response.read.return_value = setup.encoded(result)+b' '
+
+            connection.request.side_effect = request
+            return connection
+
+        return create_connection, requests, receipts
+
+    def test_fixture_entry_generates_ids_and_reconciles_unknown_put_without_repost(self):
+        ram = self.ram()
+        model = journal_tests.JournalDirectoryModel(())
+        peer, requests, receipts = self.modeled_fixture_peer(model, unknown=True)
+        with self.source(ram), patch.object(path_tree,'os',model.os):
+            actor = setup.Setup(ram.owner, fresh_copy_path=True)
+            actor.run()
+            with patch.object(setup.http.client,'HTTPSConnection',side_effect=peer):
+                self.assertIsNone(path_tree.publish_path_tree_fixture(actor,10))
+        self.assertEqual(len(requests),10)
+        self.assertEqual(sum(path.endswith('/revisions') for _,path in requests),3)
+        self.assertEqual(sum(method=='GET' for method,_ in requests),1)
+        self.assertEqual([receipt['path'] for receipt in receipts],
+            [path_tree.ORIGINAL_PATH,path_tree.ALTERNATE_HEAD_PATH,path_tree.ORIGINAL_PATH])
+        self.assertEqual(receipts[0]['file_id'],receipts[2]['file_id'])
+        self.assertNotEqual(receipts[0]['file_id'],receipts[1]['file_id'])
+        self.assertEqual(len({uuid.UUID(receipt['operation_id']) for receipt in receipts}),3)
+        self.assertIn('sync-copy-path-peer/copy-path-2/revision-recovery-source.json',model.files)
+        self.assertEqual(model.descriptors,{10:''})
+
+    def test_fixture_final_read_refuses_changes_to_original_upload_bytes(self):
+        ram = self.ram()
+        model = journal_tests.JournalDirectoryModel(())
+        peer, requests, receipts = self.modeled_fixture_peer(model, tampered=True)
+        with self.source(ram), patch.object(path_tree,'os',model.os):
+            actor = setup.Setup(ram.owner, fresh_copy_path=True)
+            actor.run()
+            with patch.object(setup.http.client,'HTTPSConnection',side_effect=peer), \
+                    self.assertRaises(ValueError):
+                path_tree.publish_path_tree_fixture(actor,10)
+        self.assertEqual(len(requests),9)
+        self.assertEqual(len(receipts),3)
+        self.assertEqual(model.descriptors,{10:''})
+
     def test_changed_run_directory_is_rejected_before_setup_requests(self):
         ram = self.ram()
         with self.source(ram):

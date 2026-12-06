@@ -33,6 +33,10 @@ _MAX_STEP_DIRECTORY_ENTRIES = 32
 _CHANGES_FILE = r"changes-[0-9a-f]{32}\.json"
 _RESPONSE_FILE = r"revision-response-[0-9a-f]{32}\.json"
 _RECOVERY_INDEX = "revision-recovery-source.json"
+_UPLOAD_RECORD_NAMES = frozenset(
+    f"upload-{phase}-{kind}.json"
+    for phase in ("start", "chunk", "complete") for kind in ("intent", "response")
+)
 _PRIVATE_JOURNAL_DIRECTORY = "sync-copy-path-peer"
 _JOURNAL_IO_ERROR = "Invalid owned copy-path fixture journal"
 _REVISION_FIELDS = frozenset((
@@ -390,6 +394,10 @@ def validate_path_tree_peer_journal(peer_root_fd, vault_id, device_id):
     The caller establishes the original root descriptor and the owned vault
     and publisher. This function only reads the fixed copy-path journals.
     """
+    _validate_path_tree_peer_journal(peer_root_fd, vault_id, device_id)
+
+
+def _validate_path_tree_peer_journal(peer_root_fd, vault_id, device_id, *, uploads=None):
     _require_path_tree_journal_io()
     if type(peer_root_fd) is not int or peer_root_fd < 3:
         raise ValueError(_JOURNAL_IO_ERROR)
@@ -399,11 +407,17 @@ def validate_path_tree_peer_journal(peer_root_fd, vault_id, device_id):
         if (not stat.S_ISDIR(owner.st_mode) or owner.st_uid != os.geteuid()
                 or owner.st_mode & 0o077):
             raise ValueError(_JOURNAL_IO_ERROR)
-        steps = tuple(
-            _read_path_tree_step(peer_root_fd, owner, f"copy-path-{action.sequence}")
-            for action in _ACTIONS
-        )
-        validate_path_tree_indexed_journal_artifacts(vault_id, device_id, steps)
+        steps = []
+        for action in _ACTIONS:
+            label = f"copy-path-{action.sequence}"
+            step_uploads = None
+            if uploads is not None:
+                step_uploads = uploads.get(label, {})
+                expected = _UPLOAD_RECORD_NAMES if action.operation == "put" else set()
+                if step_uploads.keys() != expected:
+                    raise ValueError(_JOURNAL_IO_ERROR)
+            steps.append(_read_path_tree_step(peer_root_fd, owner, label, uploads=step_uploads))
+        validate_path_tree_indexed_journal_artifacts(vault_id, device_id, tuple(steps))
         if _journal_stat_key(os.fstat(peer_root_fd)) != _journal_stat_key(owner):
             raise ValueError(_JOURNAL_IO_ERROR)
     except OSError:
@@ -485,7 +499,7 @@ def _check_copy_path_setup_owner(setup, owner_fd, scope):
 
 
 @contextmanager
-def _copy_path_run_journal(setup, owner_fd):
+def _copy_path_run_journal(setup, owner_fd, *, verify_uploads=False):
     """Bind the exact successful fresh Setup to its run's private journal.
 
     The scope exposes a synchronous writer for the three fixed actions.
@@ -508,10 +522,36 @@ def _copy_path_run_journal(setup, owner_fd):
             finally:
                 writer._closed = True
             _check_copy_path_setup_owner(setup, owner_fd, scope)
-            validate_path_tree_peer_journal(journal_fd, scope[1], scope[2])
+            if verify_uploads:
+                _validate_path_tree_peer_journal(
+                    journal_fd, scope[1], scope[2], uploads=writer._upload_records,
+                )
+            else:
+                validate_path_tree_peer_journal(journal_fd, scope[1], scope[2])
             _check_copy_path_setup_owner(setup, owner_fd, scope)
     except OSError:
         raise ValueError(_JOURNAL_IO_ERROR) from None
+
+
+def publish_path_tree_fixture(setup, owner_fd):
+    """Publish the three fixed actions from the original fresh fixture Setup."""
+    with _copy_path_run_journal(setup, owner_fd, verify_uploads=True) as writer:
+        for _ in _ACTIONS:
+            action = writer.next_action()
+            body = {
+                "operation_id": str(uuid4()),
+                "file_id": action.file_id if action.file_id is not None else str(uuid4()),
+                "base_revision": action.base_revision, "path": action.path,
+                "operation": action.operation, "size": len(action.content),
+                "content_hash": sha256(action.content).hexdigest() if action.operation == "put" else None,
+            }
+            writer.record_intent(encoded({
+                "body": body, "device_id": writer._scope[2],
+                "sha256": sha256(encoded(body)).hexdigest(),
+            }))
+            confirmed = writer.send_put() if action.operation == "put" else writer.send_delete()
+            if not confirmed:
+                writer.reconcile_revision()
 
 
 class _CopyPathJournalWriter:
@@ -522,6 +562,7 @@ class _CopyPathJournalWriter:
         self._journal_fd = journal_fd
         self._thread = get_ident()
         self._receipts = ()
+        self._upload_records = {}
         self._intent = None
         self._step_key = None
         self._send_attempted = self._send_unknown = False
@@ -546,6 +587,10 @@ class _CopyPathJournalWriter:
             raise
         finally:
             self._busy = False
+
+    def next_action(self):
+        vault_id, device_id = self._scope[1:3]
+        return next_path_tree_action(vault_id, device_id, self._receipts)
 
     def record_intent(self, raw):
         with self._writing():
@@ -654,13 +699,19 @@ class _CopyPathJournalWriter:
             "body_sha256": sha256(payload).hexdigest(),
             "body_bytes": len(payload),
         })
-        _write_path_tree_record(folder, f"upload-{phase}-intent.json", evidence)
+        label = f"copy-path-{len(self._receipts) + 1}"
+        originals = self._upload_records.setdefault(label, {})
+        intent_name = f"upload-{phase}-intent.json"
+        _write_path_tree_record(folder, intent_name, evidence)
+        originals[intent_name] = evidence
         _check_copy_path_setup_owner(self._setup, self._owner_fd, self._scope)
         if self._failed:
             raise ValueError(_JOURNAL_IO_ERROR)
         raw = self._setup._copy_path_upload(self._scope, phase, payload, upload_id=upload_id)
         result = _decode_journal_record(raw)
-        _write_path_tree_record(folder, f"upload-{phase}-response.json", raw)
+        response_name = f"upload-{phase}-response.json"
+        _write_path_tree_record(folder, response_name, raw)
+        originals[response_name] = raw
         return result
 
     def reconcile_revision(self):
@@ -824,9 +875,10 @@ def _read_journal_artifact(parent, name, owner, *, prefix=""):
     return {"file": prefix + name, "sha256": sha256(raw).hexdigest(), "raw": raw}
 
 
-def _read_path_tree_step(root, owner, label):
+def _read_path_tree_step(root, owner, label, *, uploads=None):
     with _open_owned_journal_entry(root, label, owner, directory=True) as (folder, _):
         responses = []
+        upload_names = set()
         has_index = False
         with os.scandir(folder) as entries:
             for count, entry in enumerate(entries, 1):
@@ -836,8 +888,16 @@ def _read_path_tree_step(root, owner, label):
                     responses.append(entry.name)
                 elif entry.name == _RECOVERY_INDEX:
                     has_index = True
+                elif uploads is not None and entry.name.startswith("upload-"):
+                    upload_names.add(entry.name)
         if len(responses) + has_index != 1:
             raise ValueError(_JOURNAL_IO_ERROR)
+        if uploads is not None:
+            if upload_names != uploads.keys():
+                raise ValueError(_JOURNAL_IO_ERROR)
+            for name in sorted(upload_names):
+                if _read_journal_artifact(folder, name, owner)["raw"] != uploads[name]:
+                    raise ValueError(_JOURNAL_IO_ERROR)
 
         prefix = label + "/"
         step = {
