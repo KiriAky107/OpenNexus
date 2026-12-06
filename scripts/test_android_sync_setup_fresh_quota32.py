@@ -11,7 +11,7 @@ import sys
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import uuid
 
 import android_release_sync_quota_fixture as quota
@@ -501,6 +501,74 @@ class FreshCopyPathSetup(unittest.TestCase):
         self.assertNotIn(('read',target), ram.events)
         self.assertNotIn(('write',target), ram.events)
 
+
+    def test_changes_reads_fixed_vault_with_original_access_session_and_raw_bytes(self):
+        ram = self.ram()
+        response = Mock(status=200)
+        raw = b' { "items": [] } '
+        response.read.return_value = raw
+        connection = Mock()
+        connection.getresponse.return_value = response
+        with self.source(ram):
+            actor = setup.Setup(ram.owner, fresh_copy_path=True)
+            report = actor.run()
+            report['vault']['vault_id'] = 'f'*32
+            scope = actor._copy_path_scope
+            before = list(ram.events)
+            with patch.object(setup.http.client, 'HTTPSConnection', return_value=connection) as https:
+                actual = actor._copy_path_changes(scope, cursor=1, boundary=2)
+            self.assertEqual(ram.events, before)
+            self.assertIs(actual, raw)
+            self.assertNotIn('access_token', report)
+            self.assertNotIn('refresh_token', report)
+        self.assertEqual(https.call_args.args, ('owned-test.trycloudflare.com',))
+        path = f"/sync/v1/vaults/{'d'*32}/changes?cursor=1&limit=500&boundary=2"
+        connection.request.assert_called_once_with('GET',path,body=None,
+            headers={'Accept':'application/json','Authorization':'Bearer '+'a'*43})
+        response.read.assert_called_once_with(4097)
+        connection.close.assert_called_once_with()
+
+    def test_changes_refuses_wrong_scope_locations_and_expired_original_without_io(self):
+        ram = self.ram()
+        with self.source(ram):
+            actor = setup.Setup(ram.owner, fresh_copy_path=True)
+            actor.run()
+            scope = actor._copy_path_scope
+            with patch.object(setup.http.client, 'HTTPSConnection') as https:
+                for source, value, cursor, boundary in (
+                    (actor, None, 0, None), (actor, tuple(list(scope)), 0, None),
+                    (copy(actor), scope, 0, None), (actor, scope, False, None),
+                    (actor, scope, 0, 3), (actor, scope, 2, 4),
+                ):
+                    with self.unavailable():
+                        source._copy_path_changes(value, cursor=cursor, boundary=boundary)
+                with patch.object(setup.time, 'time', return_value=1000), self.unavailable():
+                    actor._copy_path_changes(scope)
+                https.assert_not_called()
+
+    def test_changes_closes_transport_after_status_limit_or_scope_revocation(self):
+        for failure in ('status','limit','revoked'):
+            ram = self.ram()
+            response = Mock(status=307 if failure=='status' else 200)
+            response.read.return_value = b'x'*4097
+            connection = Mock()
+            connection.getresponse.return_value = response
+            with self.subTest(failure=failure), self.source(ram):
+                actor = setup.Setup(ram.owner, fresh_copy_path=True)
+                actor.run()
+                scope = actor._copy_path_scope
+                if failure=='revoked':
+                    def revoked():
+                        with self.unavailable():
+                            actor.run()
+                        return response
+                    connection.getresponse.side_effect = revoked
+                with patch.object(setup.http.client, 'HTTPSConnection', return_value=connection), self.unavailable():
+                    actor._copy_path_changes(scope)
+                if failure=='revoked':
+                    self.assertIsNone(actor._copy_path_session)
+                self.assertEqual(response.read.call_count, int(failure=='limit'))
+                connection.close.assert_called_once_with()
 
     def direct_journal(self):
         samples = journal_tests.CopyPathConflictFixture()

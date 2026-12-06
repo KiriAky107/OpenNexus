@@ -34,6 +34,7 @@ class Setup:
         self._fresh_state='NEW'
         self._fresh_seen=set()
         self._copy_path_scope=None
+        self._copy_path_session=None
         if (type(fresh_quota32) is not bool or type(fresh_copy_path) is not bool
                 or fresh_quota32 and fresh_copy_path):
             self._fresh_fail()
@@ -46,6 +47,7 @@ class Setup:
     def _fresh_fail(self):
         self._fresh_state='FAILED'
         self._copy_path_scope=None
+        self._copy_path_session=None
         raise RuntimeError(_COPY_PATH_ERROR if self._fresh_copy_path else _FRESH_ERROR) from None
 
     def _fresh_need(self,value):
@@ -172,7 +174,8 @@ class Setup:
         if self._fresh_copy_path:
             self._fresh_need(response is not None and stored==response and type(response['status']) is int
                 and type(response['body']['expires_in']) is int)
-        response=stored
+        else:
+            response=stored
         original.require(response['status']==200,'OWNED_SYNC_SETUP_HTTP_REJECTED')
         value=response['body']
         original.require(set(value)=={'access_token','refresh_token','expires_in','device_id','must_change_credentials'}
@@ -180,7 +183,49 @@ class Setup:
             and re.fullmatch(r'[0-9a-f]{32}',value['device_id']) and value['expires_in']==900
             and value['must_change_credentials'] is False and type(response['received_at']) is int
             and response['received_at']+value['expires_in']>time.time(),'OWNED_SYNC_SETUP_SESSION_INVALID')
+        if self._fresh_copy_path:
+            self._copy_path_session=(self.endpoint,value['device_id'],value['access_token'],
+                response['received_at']+value['expires_in'])
         return value
+
+    def _copy_path_changes(self,scope,*,cursor=0,boundary=None):
+        """Read one fixed changes page using only the verified original session."""
+        original.require(type(cursor) is int and (
+            cursor==0 and boundary is None or type(boundary) is int and 0<cursor<boundary<=3
+        ),_COPY_PATH_ERROR)
+        active=self._copy_path_session
+
+        def check_scope():
+            original.require(type(self) is Setup and self._fresh_copy_path and self._fresh_state=='DONE'
+                and scope is not None and self._copy_path_scope is scope and self._copy_path_origin() is self
+                and active is not None and self._copy_path_session is active
+                and active[:2]==(self.endpoint,scope[2]) and time.time()<active[3],_COPY_PATH_ERROR)
+
+        check_scope()
+        endpoint,_,token,_=active
+        path=f'/sync/v1/vaults/{scope[1]}/changes?cursor={cursor}&limit=500'
+        if boundary is not None:path+=f'&boundary={boundary}'
+        headers={'Accept':'application/json','Authorization':'Bearer '+token}
+        try:
+            connection=http.client.HTTPSConnection(urlsplit(endpoint).hostname,timeout=25,
+                context=ssl.create_default_context())
+            try:
+                check_scope()
+                connection.request('GET',path,body=None,headers=headers)
+                check_scope()
+                response=connection.getresponse()
+                check_scope()
+                status=response.status
+                original.require(type(status) is int and status==200,_COPY_PATH_ERROR)
+                raw=response.read(4097)
+                check_scope()
+                original.require(type(raw) is bytes and 0<len(raw)<=4096,_COPY_PATH_ERROR)
+            finally:
+                connection.close()
+        except (OSError,http.client.HTTPException):
+            raise RuntimeError(_COPY_PATH_ERROR) from None
+        check_scope()
+        return raw
 
     def vault(self,session):
         self._fresh_enter('vault')
