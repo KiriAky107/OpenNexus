@@ -768,6 +768,121 @@ class FreshCopyPathSetup(unittest.TestCase):
             self.recovery_frames())
         self.assertEqual(model.descriptors, {10:''})
 
+    def write_delete_prefix(self, writer, steps):
+        for intent, response, receipt in steps[:2]:
+            writer.record_intent(intent)
+            writer.record_response(response, receipt)
+        writer.record_intent(steps[2][0])
+
+    def test_delete_sends_only_journaled_body_and_confirms_from_original_response(self):
+        ram = self.ram()
+        model = journal_tests.JournalDirectoryModel(())
+        steps = self.direct_journal()
+        connection = Mock()
+        connection.getresponse.return_value = Mock(status=200)
+        raw = steps[2][2] + b' '
+        connection.getresponse.return_value.read.return_value = raw
+        folder = 'sync-copy-path-peer/copy-path-3'
+        with self.source(ram), patch.object(path_tree, 'os', model.os):
+            actor = setup.Setup(ram.owner, fresh_copy_path=True)
+            actor.run()
+
+            def request(*args, **kwargs):
+                self.assertEqual(model.files[folder+'/revision-intent.json'], steps[2][0])
+                self.assertNotIn(folder+'/revision-receipt.json', model.files)
+
+            connection.request.side_effect = request
+            with patch.object(setup.http.client, 'HTTPSConnection', return_value=connection):
+                with path_tree._copy_path_run_journal(actor, 10) as writer:
+                    self.write_delete_prefix(writer, steps)
+                    self.assertIs(writer.send_delete(), True)
+        body = setup.encoded(json.loads(steps[2][0])['body'])
+        connection.request.assert_called_once_with(
+            'POST', f"/sync/v1/vaults/{'d'*32}/revisions", body=body,
+            headers={'Accept':'application/json','Authorization':'Bearer '+'a'*43,
+                'Content-Type':'application/json'},
+        )
+        connection.close.assert_called_once_with()
+        self.assertEqual(model.files[folder+'/revision-receipt.json'], raw)
+
+    def test_unknown_delete_can_only_reconcile_once_with_actual_changes_pages(self):
+        ram = self.ram()
+        model = journal_tests.JournalDirectoryModel(())
+        steps = self.direct_journal()
+        rows = [json.loads(step[2]) for step in steps]
+        pages = (
+            setup.encoded({'items':rows[:1],'cursor':1,'boundary':3,'has_more':True}) + b' ',
+            setup.encoded({'items':rows[1:],'cursor':3,'boundary':3,'has_more':False}) + b' ',
+        )
+        post = Mock()
+        post.getresponse.side_effect = setup.http.client.RemoteDisconnected
+        reads = [Mock(), Mock()]
+        for request, raw in zip(reads, pages, strict=True):
+            request.getresponse.return_value = Mock(status=200)
+            request.getresponse.return_value.read.return_value = raw
+        with self.source(ram), patch.object(path_tree, 'os', model.os):
+            actor = setup.Setup(ram.owner, fresh_copy_path=True)
+            actor.run()
+            with patch.object(setup.http.client,'HTTPSConnection',side_effect=(post,*reads)) as https:
+                with path_tree._copy_path_run_journal(actor, 10) as writer:
+                    self.write_delete_prefix(writer, steps)
+                    self.assertIs(writer.send_delete(), False)
+                    writer.reconcile_delete()
+                self.assertEqual(https.call_count, 3)
+            self.assertEqual(len(ram.requests), 3)
+        post.request.assert_called_once()
+        for connection, expected in zip(reads, (
+                'cursor=0&limit=500','cursor=1&limit=500&boundary=3'), strict=True):
+            connection.request.assert_called_once()
+            self.assertEqual(connection.request.call_args.args,
+                ('GET',f"/sync/v1/vaults/{'d'*32}/changes?"+expected))
+            connection.close.assert_called_once_with()
+        restored = [raw for path,raw in model.files.items() if '/changes-' in path]
+        self.assertEqual(len(restored), 2)
+        for frame, raw in zip(restored, pages, strict=True):
+            self.assertTrue(frame.endswith(raw+b'}}'))
+
+    def test_unconfirmed_upload_and_unattempted_delete_cannot_use_network(self):
+        steps = self.direct_journal()
+        for operation in ('put', 'get'):
+            ram = self.ram()
+            model = journal_tests.JournalDirectoryModel(())
+            with self.subTest(operation=operation), self.source(ram), patch.object(path_tree, 'os', model.os):
+                actor = setup.Setup(ram.owner, fresh_copy_path=True)
+                actor.run()
+                with patch.object(setup.http.client, 'HTTPSConnection') as https:
+                    with self.assertRaises(ValueError), path_tree._copy_path_run_journal(actor, 10) as writer:
+                        if operation=='put':
+                            writer.record_intent(steps[0][0])
+                            writer.send_delete()
+                        else:
+                            self.write_delete_prefix(writer, steps)
+                            writer.reconcile_delete()
+                    https.assert_not_called()
+
+    def test_unknown_delete_refuses_a_second_post_or_caller_supplied_result(self):
+        steps = self.direct_journal()
+        for repeat in ('send','receipt','recovery'):
+            ram = self.ram()
+            model = journal_tests.JournalDirectoryModel(())
+            post = Mock()
+            post.getresponse.return_value = Mock(status=503)
+            with self.subTest(repeat=repeat), self.source(ram), patch.object(path_tree, 'os', model.os):
+                actor = setup.Setup(ram.owner, fresh_copy_path=True)
+                actor.run()
+                with patch.object(setup.http.client,'HTTPSConnection',return_value=post) as https:
+                    with self.assertRaises(ValueError), path_tree._copy_path_run_journal(actor, 10) as writer:
+                        self.write_delete_prefix(writer, steps)
+                        self.assertIs(writer.send_delete(),False)
+                        if repeat=='send':
+                            writer.send_delete()
+                        elif repeat=='receipt':
+                            writer.record_response(*steps[2][1:])
+                        else:
+                            writer.record_recovered(steps[2][2], self.recovery_frames())
+                    https.assert_called_once()
+            self.assertNotIn('sync-copy-path-peer/copy-path-3/revision-receipt.json', model.files)
+
     def test_changed_run_directory_is_rejected_before_setup_requests(self):
         ram = self.ram()
         with self.source(ram):

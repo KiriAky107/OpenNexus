@@ -12,7 +12,7 @@ from threading import get_ident
 from uuid import uuid4
 
 from android_sync_peer import revision_matches
-from android_sync_setup import Setup, encoded
+from android_sync_setup import Setup, _copy_path_changes_route, encoded
 
 
 ORIGINAL_PATH = "notes/original.md"
@@ -147,9 +147,7 @@ def validate_path_tree_recovered_receipt(vault_id, device_id, receipts, intent, 
     failure = "Invalid copy-path fixture changes frame"
     for raw in frames:
         frame = _decode_journal_record(raw)
-        path = f"/sync/v1/vaults/{vault_id}/changes?cursor={cursor}&limit=500"
-        if cursor:
-            path += f"&boundary={boundary}"
+        path = _copy_path_changes_route(vault_id, cursor, boundary if cursor else None)
         if (frame.keys() != {"method", "path", "response", "server_offered_progress_may_advance",
                             "client_apply_acknowledged"}
                 or frame["method"] != "GET" or frame["path"] != path
@@ -160,17 +158,7 @@ def validate_path_tree_recovered_receipt(vault_id, device_id, receipts, intent, 
         if (type(response) is not dict or response.keys() != {"status", "body"}
                 or type(response["status"]) is not int or response["status"] != 200):
             raise ValueError(failure)
-        body = response["body"]
-        if type(body) is not dict or body.keys() != {"items", "cursor", "boundary", "has_more"}:
-            raise ValueError(failure)
-        items = body["items"]
-        if type(items) is not list or not 1 <= len(items) <= boundary - cursor:
-            raise ValueError(failure)
-        next_cursor = cursor + len(items)
-        if (type(body["boundary"]) is not int or body["boundary"] != boundary
-                or type(body["cursor"]) is not int or body["cursor"] != next_cursor
-                or body["has_more"] is not (next_cursor < boundary)):
-            raise ValueError(failure)
+        items, next_cursor = _copy_path_changes_items(response["body"], cursor, boundary)
         if not all(_matches_revision_fields(row, original)
                    for row, original in zip(items, expected[cursor:next_cursor])):
             raise ValueError("Changes do not match the original copy-path fixture receipts")
@@ -178,6 +166,21 @@ def validate_path_tree_recovered_receipt(vault_id, device_id, receipts, intent, 
 
     if cursor != boundary:
         raise ValueError("Incomplete copy-path fixture changes lookup")
+
+
+def _copy_path_changes_items(body, cursor, boundary):
+    failure = "Invalid copy-path fixture changes frame"
+    if type(body) is not dict or body.keys() != {"items", "cursor", "boundary", "has_more"}:
+        raise ValueError(failure)
+    items = body["items"]
+    if type(items) is not list or not 1 <= len(items) <= boundary - cursor:
+        raise ValueError(failure)
+    next_cursor = cursor + len(items)
+    if (type(body["boundary"]) is not int or body["boundary"] != boundary
+            or type(body["cursor"]) is not int or body["cursor"] != next_cursor
+            or body["has_more"] is not (next_cursor < boundary)):
+        raise ValueError(failure)
+    return items, next_cursor
 
 
 def _require_journal_steps(steps):
@@ -521,6 +524,7 @@ class _CopyPathJournalWriter:
         self._receipts = ()
         self._intent = None
         self._step_key = None
+        self._send_attempted = self._send_unknown = False
         self._busy = self._failed = self._closed = False
 
     @contextmanager
@@ -590,52 +594,114 @@ class _CopyPathJournalWriter:
         self._receipts += (receipt,)
         self._intent = None
         self._step_key = None
+        self._send_attempted = self._send_unknown = False
+
+    def send_delete(self):
+        """Attempt the journaled delete once, returning False for an unknown result."""
+        with self._writing():
+            if (self._intent is None or self._send_attempted
+                    or self._intent[1]["body"]["operation"] != "delete"):
+                raise ValueError(_JOURNAL_IO_ERROR)
+            with self._result_folder():
+                _check_copy_path_setup_owner(self._setup, self._owner_fd, self._scope)
+                self._send_attempted = True
+                raw = self._setup._copy_path_send_delete(
+                    self._scope, encoded(self._intent[1]["body"]),
+                )
+            if raw is None:
+                self._send_unknown = True
+                return False
+            self._record_response(b'{"status":200,"body":' + raw + b'}', raw)
+            return True
+
+    def reconcile_delete(self):
+        """Confirm an unknown original delete through at most two changes pages."""
+        with self._writing():
+            if not self._send_unknown:
+                raise ValueError(_JOURNAL_IO_ERROR)
+            self._send_unknown = False
+            with self._result_folder():
+                frames, receipt = self._lookup_original_delete()
+            self._record_recovered(encoded(receipt), frames)
+
+    def _lookup_original_delete(self):
+        vault_id = self._scope[1]
+        boundary = len(self._receipts) + 1
+        cursor = 0
+        frames, rows = [], []
+        for _ in range(2):
+            page_boundary = boundary if cursor else None
+            _check_copy_path_setup_owner(self._setup, self._owner_fd, self._scope)
+            raw = self._setup._copy_path_changes(self._scope, cursor=cursor, boundary=page_boundary)
+            items, cursor = _copy_path_changes_items(_decode_journal_record(raw), cursor, boundary)
+            frame = encoded({
+                "method": "GET", "path": _copy_path_changes_route(vault_id, len(rows), page_boundary),
+                "server_offered_progress_may_advance": True, "client_apply_acknowledged": False,
+            })
+            frames.append(frame[:-1] + b',"response":{"status":200,"body":' + raw + b'}}')
+            rows.extend(items)
+            if not all(_matches_revision_fields(row, receipt)
+                       for row, receipt in zip(rows, self._receipts)):
+                raise ValueError(_JOURNAL_IO_ERROR)
+            if cursor == boundary:
+                return tuple(frames), rows[-1]
+        raise ValueError(_JOURNAL_IO_ERROR)
 
     def record_response(self, raw_response, raw_receipt):
         with self._writing():
-            if self._intent is None:
+            if self._send_attempted:
                 raise ValueError(_JOURNAL_IO_ERROR)
-            vault_id, device_id = self._scope[1:3]
-            response = _decode_journal_record(raw_response)
-            receipt = _decode_journal_record(raw_receipt)
-            validate_path_tree_receipt(
-                vault_id, device_id, self._receipts, self._intent[1], receipt, response=response,
-            )
-            with self._result_folder() as folder:
-                _write_path_tree_record(folder, f"revision-response-{uuid4().hex}.json", raw_response)
-                _write_path_tree_record(folder, "revision-receipt.json", raw_receipt)
-            self._complete(receipt)
+            self._record_response(raw_response, raw_receipt)
+
+    def _record_response(self, raw_response, raw_receipt):
+        if self._intent is None:
+            raise ValueError(_JOURNAL_IO_ERROR)
+        vault_id, device_id = self._scope[1:3]
+        response = _decode_journal_record(raw_response)
+        receipt = _decode_journal_record(raw_receipt)
+        validate_path_tree_receipt(
+            vault_id, device_id, self._receipts, self._intent[1], receipt, response=response,
+        )
+        with self._result_folder() as folder:
+            _write_path_tree_record(folder, f"revision-response-{uuid4().hex}.json", raw_response)
+            _write_path_tree_record(folder, "revision-receipt.json", raw_receipt)
+        self._complete(receipt)
 
     def record_recovered(self, raw_receipt, frames):
         """Retain a complete positive changes lookup supplied by the publisher."""
         with self._writing():
-            if self._intent is None:
+            if self._send_attempted:
                 raise ValueError(_JOURNAL_IO_ERROR)
-            vault_id, device_id = self._scope[1:3]
-            intent = self._intent[1]
-            receipt = _decode_journal_record(raw_receipt)
-            validate_path_tree_recovered_receipt(
-                vault_id, device_id, self._receipts, intent, receipt, frames,
-            )
-            references = [
-                {"file": f"changes-{uuid4().hex}.json", "sha256": sha256(raw).hexdigest()}
-                for raw in frames
-            ]
-            names = _referenced_changes_names(references)
-            index = encoded(_recovery_index(intent, receipt, references))
-            with self._result_folder() as folder:
-                with os.scandir(folder) as entries:
-                    for count, entry in enumerate(entries, 1):
-                        if (count > _MAX_STEP_DIRECTORY_ENTRIES
-                                or re.fullmatch(_RESPONSE_FILE, entry.name)
-                                or entry.name in (_RECOVERY_INDEX, "revision-receipt.json")):
-                            raise ValueError(_JOURNAL_IO_ERROR)
+            self._record_recovered(raw_receipt, frames)
 
-                for name, raw in zip(names, frames):
-                    _write_path_tree_record(self._journal_fd, name, raw)
-                _write_path_tree_record(folder, "revision-receipt.json", raw_receipt)
-                _write_path_tree_record(folder, _RECOVERY_INDEX, index)
-            self._complete(receipt)
+    def _record_recovered(self, raw_receipt, frames):
+        if self._intent is None:
+            raise ValueError(_JOURNAL_IO_ERROR)
+        vault_id, device_id = self._scope[1:3]
+        intent = self._intent[1]
+        receipt = _decode_journal_record(raw_receipt)
+        validate_path_tree_recovered_receipt(
+            vault_id, device_id, self._receipts, intent, receipt, frames,
+        )
+        references = [
+            {"file": f"changes-{uuid4().hex}.json", "sha256": sha256(raw).hexdigest()}
+            for raw in frames
+        ]
+        names = _referenced_changes_names(references)
+        index = encoded(_recovery_index(intent, receipt, references))
+        with self._result_folder() as folder:
+            with os.scandir(folder) as entries:
+                for count, entry in enumerate(entries, 1):
+                    if (count > _MAX_STEP_DIRECTORY_ENTRIES
+                            or re.fullmatch(_RESPONSE_FILE, entry.name)
+                            or entry.name in (_RECOVERY_INDEX, "revision-receipt.json")):
+                        raise ValueError(_JOURNAL_IO_ERROR)
+
+            for name, raw in zip(names, frames):
+                _write_path_tree_record(self._journal_fd, name, raw)
+            _write_path_tree_record(folder, "revision-receipt.json", raw_receipt)
+            _write_path_tree_record(folder, _RECOVERY_INDEX, index)
+        self._complete(receipt)
 
     def _seal(self):
         if (self._closed or self._failed or self._busy or self._intent is not None

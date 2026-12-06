@@ -28,6 +28,13 @@ _FRESH_ERROR = 'OWNED_SYNC_FRESH_QUOTA32_SETUP_UNAVAILABLE'
 _COPY_PATH_ERROR = 'OWNED_SYNC_FRESH_COPY_PATH_SETUP_UNAVAILABLE'
 
 
+def _copy_path_changes_route(vault_id, cursor, boundary):
+    path = f'/sync/v1/vaults/{vault_id}/changes?cursor={cursor}&limit=500'
+    if boundary is not None:
+        path += f'&boundary={boundary}'
+    return path
+
+
 class Setup:
     def __init__(self,owner,*,fresh_quota32=False,fresh_copy_path=False):
         self._fresh_copy_path=fresh_copy_path is True
@@ -193,36 +200,58 @@ class Setup:
         original.require(type(cursor) is int and (
             cursor==0 and boundary is None or type(boundary) is int and 0<cursor<boundary<=3
         ),_COPY_PATH_ERROR)
-        active=self._copy_path_session
+        self._check_copy_path_session(scope, self._copy_path_session)
+        route = _copy_path_changes_route(scope[1], cursor, boundary)
+        return self._copy_path_exchange(scope, route)
+
+    def _copy_path_send_delete(self, scope, payload):
+        self._check_copy_path_session(scope, self._copy_path_session)
+        original.require(type(payload) is bytes and 0 < len(payload) <= 4096, _COPY_PATH_ERROR)
+        return self._copy_path_exchange(scope, f'/sync/v1/vaults/{scope[1]}/revisions', payload)
+
+    def _check_copy_path_session(self, scope, active):
+        original.require(type(self) is Setup and self._fresh_copy_path and self._fresh_state=='DONE'
+            and scope is not None and self._copy_path_scope is scope and self._copy_path_origin() is self
+            and active is not None and self._copy_path_session is active
+            and active[:2]==(self.endpoint,scope[2]) and time.time()<active[3],_COPY_PATH_ERROR)
+
+    def _copy_path_exchange(self, scope, path, payload=None):
+        active = self._copy_path_session
+        sending = payload is not None
 
         def check_scope():
-            original.require(type(self) is Setup and self._fresh_copy_path and self._fresh_state=='DONE'
-                and scope is not None and self._copy_path_scope is scope and self._copy_path_origin() is self
-                and active is not None and self._copy_path_session is active
-                and active[:2]==(self.endpoint,scope[2]) and time.time()<active[3],_COPY_PATH_ERROR)
+            self._check_copy_path_session(scope, active)
 
         check_scope()
-        endpoint,_,token,_=active
-        path=f'/sync/v1/vaults/{scope[1]}/changes?cursor={cursor}&limit=500'
-        if boundary is not None:path+=f'&boundary={boundary}'
-        headers={'Accept':'application/json','Authorization':'Bearer '+token}
+        endpoint, _, token, _ = active
+        headers = {'Accept':'application/json', 'Authorization':'Bearer '+token}
+        if sending:
+            headers['Content-Type'] = 'application/json'
         try:
-            connection=http.client.HTTPSConnection(urlsplit(endpoint).hostname,timeout=25,
+            connection = http.client.HTTPSConnection(urlsplit(endpoint).hostname, timeout=25,
                 context=ssl.create_default_context())
             try:
                 check_scope()
-                connection.request('GET',path,body=None,headers=headers)
-                check_scope()
-                response=connection.getresponse()
-                check_scope()
-                status=response.status
-                original.require(type(status) is int and status==200,_COPY_PATH_ERROR)
-                raw=response.read(4097)
-                check_scope()
-                original.require(type(raw) is bytes and 0<len(raw)<=4096,_COPY_PATH_ERROR)
+                try:
+                    connection.request('POST' if sending else 'GET', path, body=payload, headers=headers)
+                    check_scope()
+                    response = connection.getresponse()
+                    check_scope()
+                    status = response.status
+                    if sending and type(status) is int and 500 <= status <= 599:
+                        raw = None
+                    else:
+                        original.require(type(status) is int and status == 200, _COPY_PATH_ERROR)
+                        raw = response.read(4097)
+                        check_scope()
+                        original.require(type(raw) is bytes and 0 < len(raw) <= 4096, _COPY_PATH_ERROR)
+                except (OSError, http.client.HTTPException):
+                    if not sending:
+                        raise
+                    raw = None
             finally:
                 connection.close()
-        except (OSError,http.client.HTTPException):
+        except (OSError, http.client.HTTPException):
             raise RuntimeError(_COPY_PATH_ERROR) from None
         check_scope()
         return raw
