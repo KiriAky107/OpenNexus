@@ -361,21 +361,24 @@ def _validate_path_tree_journal_artifacts(vault_id, device_id, steps, *, indexed
                 index = _decode_journal_record(raw_index)
                 intent = _decode_journal_record(bound["intent"])
                 receipt = _decode_journal_record(bound["receipt"])
-                expected = {
-                    "operation_id": receipt.get("operation_id"),
-                    "body_sha256": intent.get("sha256"),
-                    "vault_id": receipt.get("vault_id"),
-                    "device_id": receipt.get("device_id"),
-                    "sequence": receipt.get("sequence"),
-                    "actual_lookup_frames": [
-                        {"file": frame["file"], "sha256": frame["sha256"]} for frame in frames
-                    ],
-                }
+                references = [{"file": frame["file"], "sha256": frame["sha256"]} for frame in frames]
+                expected = _recovery_index(intent, receipt, references)
                 if type(index.get("sequence")) is not int or index != expected:
                     raise ValueError("Copy-path fixture recovery index does not match retained evidence")
         evidence.append(bound)
 
     validate_path_tree_journal_evidence(vault_id, device_id, tuple(evidence))
+
+
+def _recovery_index(intent, receipt, references):
+    return {
+        "operation_id": receipt.get("operation_id"),
+        "body_sha256": intent.get("sha256"),
+        "vault_id": receipt.get("vault_id"),
+        "device_id": receipt.get("device_id"),
+        "sequence": receipt.get("sequence"),
+        "actual_lookup_frames": references,
+    }
 
 
 def validate_path_tree_peer_journal(peer_root_fd, vault_id, device_id):
@@ -509,7 +512,7 @@ def _copy_path_run_journal(setup, owner_fd):
 
 
 class _CopyPathJournalWriter:
-    """Store bounded original direct results for one prepared fixture."""
+    """Store bounded original direct or recovered results for one prepared fixture."""
 
     def __init__(self, setup, owner_fd, scope, journal_fd):
         self._setup, self._owner_fd, self._scope = setup, owner_fd, scope
@@ -561,6 +564,33 @@ class _CopyPathJournalWriter:
             os.fsync(self._journal_fd)
             self._intent = raw, intent
 
+    @contextmanager
+    def _result_folder(self):
+        if self._intent is None:
+            raise ValueError(_JOURNAL_IO_ERROR)
+        label = f"copy-path-{len(self._receipts) + 1}"
+        uid = os.geteuid()
+        location = os.stat(label, dir_fd=self._journal_fd, follow_symlinks=False)
+        if _private_directory_key(location, uid) != self._step_key:
+            raise ValueError(_JOURNAL_IO_ERROR)
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC
+        folder = os.open(label, flags, dir_fd=self._journal_fd)
+        try:
+            held = os.fstat(folder)
+            if _private_directory_key(held, uid) != self._step_key:
+                raise ValueError(_JOURNAL_IO_ERROR)
+            saved = _read_journal_artifact(folder, "revision-intent.json", held)
+            if saved["raw"] != self._intent[0]:
+                raise ValueError(_JOURNAL_IO_ERROR)
+            yield folder
+        finally:
+            os.close(folder)
+
+    def _complete(self, receipt):
+        self._receipts += (receipt,)
+        self._intent = None
+        self._step_key = None
+
     def record_response(self, raw_response, raw_receipt):
         with self._writing():
             if self._intent is None:
@@ -568,31 +598,44 @@ class _CopyPathJournalWriter:
             vault_id, device_id = self._scope[1:3]
             response = _decode_journal_record(raw_response)
             receipt = _decode_journal_record(raw_receipt)
-            raw_intent, intent = self._intent
             validate_path_tree_receipt(
-                vault_id, device_id, self._receipts, intent, receipt, response=response,
+                vault_id, device_id, self._receipts, self._intent[1], receipt, response=response,
             )
-            label = f"copy-path-{len(self._receipts) + 1}"
-            uid = os.geteuid()
-            location = os.stat(label, dir_fd=self._journal_fd, follow_symlinks=False)
-            if _private_directory_key(location, uid) != self._step_key:
-                raise ValueError(_JOURNAL_IO_ERROR)
-            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC
-            folder = os.open(label, flags, dir_fd=self._journal_fd)
-            try:
-                held = os.fstat(folder)
-                if _private_directory_key(held, uid) != self._step_key:
-                    raise ValueError(_JOURNAL_IO_ERROR)
-                saved = _read_journal_artifact(folder, "revision-intent.json", held)
-                if saved["raw"] != raw_intent:
-                    raise ValueError(_JOURNAL_IO_ERROR)
+            with self._result_folder() as folder:
                 _write_path_tree_record(folder, f"revision-response-{uuid4().hex}.json", raw_response)
                 _write_path_tree_record(folder, "revision-receipt.json", raw_receipt)
-            finally:
-                os.close(folder)
-            self._receipts += (receipt,)
-            self._intent = None
-            self._step_key = None
+            self._complete(receipt)
+
+    def record_recovered(self, raw_receipt, frames):
+        """Retain a complete positive changes lookup supplied by the publisher."""
+        with self._writing():
+            if self._intent is None:
+                raise ValueError(_JOURNAL_IO_ERROR)
+            vault_id, device_id = self._scope[1:3]
+            intent = self._intent[1]
+            receipt = _decode_journal_record(raw_receipt)
+            validate_path_tree_recovered_receipt(
+                vault_id, device_id, self._receipts, intent, receipt, frames,
+            )
+            references = [
+                {"file": f"changes-{uuid4().hex}.json", "sha256": sha256(raw).hexdigest()}
+                for raw in frames
+            ]
+            names = _referenced_changes_names(references)
+            index = encoded(_recovery_index(intent, receipt, references))
+            with self._result_folder() as folder:
+                with os.scandir(folder) as entries:
+                    for count, entry in enumerate(entries, 1):
+                        if (count > _MAX_STEP_DIRECTORY_ENTRIES
+                                or re.fullmatch(_RESPONSE_FILE, entry.name)
+                                or entry.name in (_RECOVERY_INDEX, "revision-receipt.json")):
+                            raise ValueError(_JOURNAL_IO_ERROR)
+
+                for name, raw in zip(names, frames):
+                    _write_path_tree_record(self._journal_fd, name, raw)
+                _write_path_tree_record(folder, "revision-receipt.json", raw_receipt)
+                _write_path_tree_record(folder, _RECOVERY_INDEX, index)
+            self._complete(receipt)
 
     def _seal(self):
         if (self._closed or self._failed or self._busy or self._intent is not None

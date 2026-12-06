@@ -611,6 +611,95 @@ class FreshCopyPathSetup(unittest.TestCase):
         self.assertEqual(list(model.files.values()), [intent])
         self.assertEqual(model.descriptors, {10:''})
 
+    def recovery_frames(self):
+        fixture = journal_tests.CopyPathConflictFixture()
+        fixture.vault, fixture.device = 'd'*32, 'c'*32
+        first, second, _ = fixture.receipts()
+        return (
+            setup.encoded(fixture.changes_frame([first], boundary=2)),
+            setup.encoded(fixture.changes_frame([second], cursor=1, boundary=2)),
+        )
+
+    def test_recovered_result_writes_original_frames_and_index_in_lookup_order(self):
+        ram = self.ram()
+        model = journal_tests.JournalDirectoryModel(())
+        steps = self.direct_journal()
+        frames = self.recovery_frames()
+        with self.source(ram), patch.object(path_tree, 'os', model.os):
+            actor = setup.Setup(ram.owner, fresh_copy_path=True)
+            actor.run()
+            requests = list(ram.requests)
+            with path_tree._copy_path_run_journal(actor, 10) as writer:
+                writer.record_intent(steps[0][0])
+                writer.record_response(*steps[0][1:])
+                writer.record_intent(steps[1][0])
+                writer.record_recovered(steps[1][2], frames)
+                writer.record_intent(steps[2][0])
+                writer.record_response(*steps[2][1:])
+            self.assertEqual(ram.requests, requests)
+        folder = 'sync-copy-path-peer/copy-path-2'
+        index = json.loads(model.files[folder+'/revision-recovery-source.json'])
+        intent, receipt = (json.loads(steps[1][i]) for i in (0,2))
+        self.assertEqual(index['body_sha256'], intent['sha256'])
+        self.assertEqual(index['operation_id'], receipt['operation_id'])
+        self.assertEqual(index['sequence'], 2)
+        self.assertEqual(model.files[folder+'/revision-receipt.json'], steps[1][2])
+        for raw, reference in zip(frames, index['actual_lookup_frames'], strict=True):
+            self.assertEqual(model.files['sync-copy-path-peer/'+reference['file']], raw)
+            self.assertEqual(reference['sha256'], path_tree.sha256(raw).hexdigest())
+        self.assertFalse(any(name.startswith(folder+'/revision-response-') for name in model.files))
+        self.assertEqual(model.descriptors, {10:''})
+
+    def test_missing_reversed_or_wrong_lookup_cannot_complete_an_original_intent(self):
+        frames = self.recovery_frames()
+        mismatched = json.loads(frames[1])
+        mismatched['response']['body']['items'][0]['operation_id'] = 'e'*32
+        for lookup in (frames[:1], frames[::-1], (frames[0],setup.encoded(mismatched))):
+            ram = self.ram()
+            model = journal_tests.JournalDirectoryModel(())
+            steps = self.direct_journal()
+            with self.subTest(lookup_pages=len(lookup)), self.source(ram), patch.object(path_tree, 'os', model.os):
+                actor = setup.Setup(ram.owner, fresh_copy_path=True)
+                actor.run()
+                with self.assertRaises(ValueError), path_tree._copy_path_run_journal(actor, 10) as writer:
+                    writer.record_intent(steps[0][0])
+                    writer.record_response(*steps[0][1:])
+                    writer.record_intent(steps[1][0])
+                    writer.record_recovered(steps[1][2], lookup)
+            self.assertFalse(any('changes-' in name or 'recovery-source' in name for name in model.files))
+            self.assertEqual(len(ram.requests), 3)
+
+    def test_recovery_preserves_frames_and_receipt_if_exclusive_index_write_fails(self):
+        ram = self.ram()
+        model = journal_tests.JournalDirectoryModel(())
+        steps = self.direct_journal()
+
+        def fail_index(name, flags, mode=None, *, dir_fd):
+            if name=='revision-recovery-source.json' and flags & model.os.O_CREAT:
+                raise OSError('index write failed')
+            return model.open(name, flags, mode, dir_fd=dir_fd)
+
+        model.os.open.side_effect = fail_index
+        with self.source(ram), patch.object(path_tree, 'os', model.os), \
+                patch.object(path_tree, 'validate_path_tree_peer_journal') as verify:
+            actor = setup.Setup(ram.owner, fresh_copy_path=True)
+            actor.run()
+            with self.assertRaises(ValueError), path_tree._copy_path_run_journal(actor, 10) as writer:
+                writer.record_intent(steps[0][0])
+                writer.record_response(*steps[0][1:])
+                writer.record_intent(steps[1][0])
+                with self.assertRaises(OSError):
+                    writer.record_recovered(steps[1][2], self.recovery_frames())
+                with self.assertRaises(ValueError):
+                    writer.record_response(*steps[1][1:])
+            verify.assert_not_called()
+        folder = 'sync-copy-path-peer/copy-path-2'
+        self.assertEqual(model.files[folder+'/revision-receipt.json'], steps[1][2])
+        self.assertNotIn(folder+'/revision-recovery-source.json', model.files)
+        self.assertCountEqual([raw for name,raw in model.files.items() if '/changes-' in name],
+            self.recovery_frames())
+        self.assertEqual(model.descriptors, {10:''})
+
     def test_changed_run_directory_is_rejected_before_setup_requests(self):
         ram = self.ram()
         with self.source(ram):
