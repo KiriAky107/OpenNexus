@@ -598,14 +598,26 @@ class _CopyPathJournalWriter:
 
     def send_delete(self):
         """Attempt the journaled delete once, returning False for an unknown result."""
+        return self._send_revision("delete")
+
+    def send_put(self):
+        """Upload the fixed content before sending the journaled put once."""
+        return self._send_revision("put")
+
+    def _send_revision(self, operation):
         with self._writing():
             if (self._intent is None or self._send_attempted
-                    or self._intent[1]["body"]["operation"] != "delete"):
+                    or self._intent[1]["body"]["operation"] != operation):
                 raise ValueError(_JOURNAL_IO_ERROR)
+            if operation == "put":
+                with self._result_folder() as folder:
+                    self._upload_fixed_content(folder)
             with self._result_folder():
                 _check_copy_path_setup_owner(self._setup, self._owner_fd, self._scope)
+                if self._failed:
+                    raise ValueError(_JOURNAL_IO_ERROR)
                 self._send_attempted = True
-                raw = self._setup._copy_path_send_delete(
+                raw = self._setup._copy_path_send_revision(
                     self._scope, encoded(self._intent[1]["body"]),
                 )
             if raw is None:
@@ -614,17 +626,54 @@ class _CopyPathJournalWriter:
             self._record_response(b'{"status":200,"body":' + raw + b'}', raw)
             return True
 
-    def reconcile_delete(self):
-        """Confirm an unknown original delete through at most two changes pages."""
+    def _upload_fixed_content(self, folder):
+        body = self._intent[1]["body"]
+        action = _ACTIONS[len(self._receipts)]
+        digest, size = body["content_hash"], body["size"]
+        start = self._upload_request(folder, "start", encoded({"content_hash": digest, "size": size}))
+        upload_id = start.get("upload_id")
+        if (start.keys() != {"complete", "upload_id", "offset"} or start["complete"] is not False
+                or type(start["offset"]) is not int or start["offset"] != 0
+                or type(upload_id) is not str or not _VAULT_ID.fullmatch(upload_id)):
+            raise ValueError(_JOURNAL_IO_ERROR)
+        chunk = self._upload_request(folder, "chunk", action.content, upload_id=upload_id)
+        if chunk.keys() != {"offset"} or type(chunk["offset"]) is not int or chunk["offset"] != size:
+            raise ValueError(_JOURNAL_IO_ERROR)
+        complete = self._upload_request(folder, "complete",
+            encoded({"content_hash": digest, "size": size}), upload_id=upload_id)
+        if complete.keys() != {"complete", "content_hash"} or (
+                complete["complete"] is not True or complete["content_hash"] != digest):
+            raise ValueError(_JOURNAL_IO_ERROR)
+
+    def _upload_request(self, folder, phase, payload, *, upload_id=None):
+        if self._failed:
+            raise ValueError(_JOURNAL_IO_ERROR)
+        evidence = encoded({
+            "operation_id": self._intent[1]["body"]["operation_id"],
+            "upload_id": upload_id,
+            "body_sha256": sha256(payload).hexdigest(),
+            "body_bytes": len(payload),
+        })
+        _write_path_tree_record(folder, f"upload-{phase}-intent.json", evidence)
+        _check_copy_path_setup_owner(self._setup, self._owner_fd, self._scope)
+        if self._failed:
+            raise ValueError(_JOURNAL_IO_ERROR)
+        raw = self._setup._copy_path_upload(self._scope, phase, payload, upload_id=upload_id)
+        result = _decode_journal_record(raw)
+        _write_path_tree_record(folder, f"upload-{phase}-response.json", raw)
+        return result
+
+    def reconcile_revision(self):
+        """Confirm an unknown original revision through at most two changes pages."""
         with self._writing():
             if not self._send_unknown:
                 raise ValueError(_JOURNAL_IO_ERROR)
             self._send_unknown = False
             with self._result_folder():
-                frames, receipt = self._lookup_original_delete()
+                frames, receipt = self._lookup_original_revision()
             self._record_recovered(encoded(receipt), frames)
 
-    def _lookup_original_delete(self):
+    def _lookup_original_revision(self):
         vault_id = self._scope[1]
         boundary = len(self._receipts) + 1
         cursor = 0

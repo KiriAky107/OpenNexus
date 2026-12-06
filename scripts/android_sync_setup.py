@@ -204,10 +204,25 @@ class Setup:
         route = _copy_path_changes_route(scope[1], cursor, boundary)
         return self._copy_path_exchange(scope, route)
 
-    def _copy_path_send_delete(self, scope, payload):
+    def _copy_path_send_revision(self, scope, payload):
         self._check_copy_path_session(scope, self._copy_path_session)
         original.require(type(payload) is bytes and 0 < len(payload) <= 4096, _COPY_PATH_ERROR)
         return self._copy_path_exchange(scope, f'/sync/v1/vaults/{scope[1]}/revisions', payload)
+
+    def _copy_path_upload(self, scope, phase, payload, *, upload_id=None):
+        self._check_copy_path_session(scope, self._copy_path_session)
+        original.require(type(payload) is bytes and 0 < len(payload) <= 4096, _COPY_PATH_ERROR)
+        path = f'/sync/v1/vaults/{scope[1]}/uploads'
+        if phase == 'start':
+            original.require(upload_id is None, _COPY_PATH_ERROR)
+            return self._copy_path_exchange(scope, path, payload)
+        original.require(type(upload_id) is str and re.fullmatch(r'[0-9a-f]{32}', upload_id),
+            _COPY_PATH_ERROR)
+        if phase == 'chunk':
+            return self._copy_path_exchange(scope, f'{path}/{upload_id}?offset=0', payload,
+                binary=True)
+        original.require(phase == 'complete', _COPY_PATH_ERROR)
+        return self._copy_path_exchange(scope, f'{path}/{upload_id}/complete', payload)
 
     def _check_copy_path_session(self, scope, active):
         original.require(type(self) is Setup and self._fresh_copy_path and self._fresh_state=='DONE'
@@ -215,7 +230,7 @@ class Setup:
             and active is not None and self._copy_path_session is active
             and active[:2]==(self.endpoint,scope[2]) and time.time()<active[3],_COPY_PATH_ERROR)
 
-    def _copy_path_exchange(self, scope, path, payload=None):
+    def _copy_path_exchange(self, scope, path, payload=None, *, binary=False):
         active = self._copy_path_session
         sending = payload is not None
 
@@ -226,14 +241,15 @@ class Setup:
         endpoint, _, token, _ = active
         headers = {'Accept':'application/json', 'Authorization':'Bearer '+token}
         if sending:
-            headers['Content-Type'] = 'application/json'
+            headers['Content-Type'] = 'application/octet-stream' if binary else 'application/json'
+        method = 'PUT' if binary else ('POST' if sending else 'GET')
         try:
             connection = http.client.HTTPSConnection(urlsplit(endpoint).hostname, timeout=25,
                 context=ssl.create_default_context())
             try:
                 check_scope()
                 try:
-                    connection.request('POST' if sending else 'GET', path, body=payload, headers=headers)
+                    connection.request(method, path, body=payload, headers=headers)
                     check_scope()
                     response = connection.getresponse()
                     check_scope()

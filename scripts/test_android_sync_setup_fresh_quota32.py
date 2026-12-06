@@ -827,7 +827,7 @@ class FreshCopyPathSetup(unittest.TestCase):
                 with path_tree._copy_path_run_journal(actor, 10) as writer:
                     self.write_delete_prefix(writer, steps)
                     self.assertIs(writer.send_delete(), False)
-                    writer.reconcile_delete()
+                    writer.reconcile_revision()
                 self.assertEqual(https.call_count, 3)
             self.assertEqual(len(ram.requests), 3)
         post.request.assert_called_once()
@@ -857,7 +857,7 @@ class FreshCopyPathSetup(unittest.TestCase):
                             writer.send_delete()
                         else:
                             self.write_delete_prefix(writer, steps)
-                            writer.reconcile_delete()
+                            writer.reconcile_revision()
                     https.assert_not_called()
 
     def test_unknown_delete_refuses_a_second_post_or_caller_supplied_result(self):
@@ -882,6 +882,103 @@ class FreshCopyPathSetup(unittest.TestCase):
                             writer.record_recovered(steps[2][2], self.recovery_frames())
                     https.assert_called_once()
             self.assertNotIn('sync-copy-path-peer/copy-path-3/revision-receipt.json', model.files)
+
+    def modeled_copy_path_response(self, body, *, status=200):
+        connection = Mock()
+        response = connection.getresponse.return_value
+        response.status = status
+        response.read.return_value = body
+        return connection
+
+    def test_fixed_puts_send_intended_bytes_and_require_each_original_upload_receipt(self):
+        ram = self.ram()
+        model = journal_tests.JournalDirectoryModel(())
+        steps = self.direct_journal()
+        calls = []
+        vault = f"/sync/v1/vaults/{'d'*32}"
+        for position, content in enumerate((path_tree.ORIGINAL_CONTENT, path_tree.ALTERNATE_CONTENT)):
+            upload_id = f"{position+1:032x}"
+            intent = json.loads(steps[position][0])['body']
+            content_hash = path_tree.sha256(content).hexdigest()
+            metadata = setup.encoded({'content_hash':content_hash,'size':len(content)})
+            start = setup.encoded({'complete':False,'upload_id':upload_id,'offset':0}) + b' '
+            chunk = setup.encoded({'offset':len(content)}) + b' '
+            complete = setup.encoded({'complete':True,'content_hash':content_hash}) + b' '
+            folder = f'sync-copy-path-peer/copy-path-{position+1}'
+            for phase, method, route, payload, raw in (
+                ('start','POST',f'{vault}/uploads',metadata,start),
+                ('chunk','PUT',f'{vault}/uploads/{upload_id}?offset=0',content,chunk),
+                ('complete','POST',f'{vault}/uploads/{upload_id}/complete',metadata,complete),
+                (None,'POST',f'{vault}/revisions',setup.encoded(intent),steps[position][2]),
+            ):
+                connection = self.modeled_copy_path_response(raw)
+
+                def check_request(*_, phase=phase, folder=folder, payload=payload, raw=complete, **__):
+                    if phase is None:
+                        self.assertEqual(model.files[folder+'/upload-complete-response.json'],raw)
+                    else:
+                        evidence = json.loads(model.files[folder+f'/upload-{phase}-intent.json'])
+                        self.assertEqual(evidence['body_sha256'],path_tree.sha256(payload).hexdigest())
+                        self.assertEqual(evidence['body_bytes'],len(payload))
+
+                connection.request.side_effect = check_request
+                calls.append((connection,method,route,payload))
+        delete = self.modeled_copy_path_response(steps[2][2])
+        delete_body = setup.encoded(json.loads(steps[2][0])['body'])
+        calls.append((delete,'POST',f'{vault}/revisions',delete_body))
+        with self.source(ram), patch.object(path_tree,'os',model.os):
+            actor = setup.Setup(ram.owner, fresh_copy_path=True)
+            actor.run()
+            with patch.object(setup.http.client,'HTTPSConnection',
+                    side_effect=[connection for connection,*_ in calls]) as https:
+                with path_tree._copy_path_run_journal(actor,10) as writer:
+                    for step in steps[:2]:
+                        writer.record_intent(step[0])
+                        self.assertIs(writer.send_put(),True)
+                    writer.record_intent(steps[2][0])
+                    self.assertIs(writer.send_delete(),True)
+                self.assertEqual(https.call_count,9)
+        for connection,method,route,payload in calls:
+            connection.request.assert_called_once_with(method,route,body=payload,
+                headers={'Accept':'application/json','Authorization':'Bearer '+'a'*43,
+                    'Content-Type':'application/octet-stream' if method=='PUT' else 'application/json'})
+            connection.close.assert_called_once_with()
+        self.assertEqual(model.descriptors,{10:''})
+
+    def test_put_stops_on_dedup_bad_offset_wrong_digest_or_unknown_upload(self):
+        steps = self.direct_journal()
+        content = path_tree.ORIGINAL_CONTENT
+        upload_id = 'e'*32
+        start = setup.encoded({'complete':False,'upload_id':upload_id,'offset':0})
+        chunk = setup.encoded({'offset':len(content)})
+        for failure, phase, original in (
+            ('dedup',0,setup.encoded({'complete':True,'upload_id':None,'offset':len(content)})),
+            ('offset',1,setup.encoded({'offset':True})),
+            ('digest',2,setup.encoded({'complete':True,'content_hash':'f'*64})),
+            ('unknown',2,None),
+        ):
+            ram = self.ram()
+            model = journal_tests.JournalDirectoryModel(())
+            responses = [self.modeled_copy_path_response(value) for value in (start,chunk)[:phase]]
+            responses.append(self.modeled_copy_path_response(original,status=503 if original is None else 200))
+            with self.subTest(failure=failure), self.source(ram), patch.object(path_tree,'os',model.os):
+                actor = setup.Setup(ram.owner, fresh_copy_path=True)
+                actor.run()
+                with patch.object(setup.http.client,'HTTPSConnection',side_effect=responses) as https:
+                    with self.assertRaises(ValueError), path_tree._copy_path_run_journal(actor,10) as writer:
+                        writer.record_intent(steps[0][0])
+                        with self.assertRaises(ValueError):
+                            writer.send_put()
+                        with self.assertRaises(ValueError):
+                            writer.send_put()
+                        with self.assertRaises(ValueError):
+                            writer.reconcile_revision()
+                    self.assertEqual(https.call_count,phase+1)
+            folder = 'sync-copy-path-peer/copy-path-1'
+            self.assertNotIn(folder+'/revision-receipt.json',model.files)
+            final_name = folder+f"/upload-{('start','chunk','complete')[phase]}-response.json"
+            self.assertEqual(model.files.get(final_name),original)
+            self.assertEqual(model.descriptors,{10:''})
 
     def test_changed_run_directory_is_rejected_before_setup_requests(self):
         ram = self.ram()
