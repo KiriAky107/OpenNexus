@@ -11,6 +11,7 @@ import stat
 from threading import get_ident
 from uuid import uuid4
 
+from android_auth_fixture import owned_root
 from android_sync_peer import revision_matches
 from android_sync_setup import Setup, _copy_path_changes_route, encoded
 
@@ -534,24 +535,44 @@ def _copy_path_run_journal(setup, owner_fd, *, verify_uploads=False):
 
 
 def publish_path_tree_fixture(setup, owner_fd):
-    """Publish the three fixed actions from the original fresh fixture Setup."""
+    """Publish the three fixed actions consecutively for provider-only checks."""
     with _copy_path_run_journal(setup, owner_fd, verify_uploads=True) as writer:
-        for _ in _ACTIONS:
-            action = writer.next_action()
-            body = {
-                "operation_id": str(uuid4()),
-                "file_id": action.file_id if action.file_id is not None else str(uuid4()),
-                "base_revision": action.base_revision, "path": action.path,
-                "operation": action.operation, "size": len(action.content),
-                "content_hash": sha256(action.content).hexdigest() if action.operation == "put" else None,
-            }
-            writer.record_intent(encoded({
-                "body": body, "device_id": writer._scope[2],
-                "sha256": sha256(encoded(body)).hexdigest(),
-            }))
-            confirmed = writer.send_put() if action.operation == "put" else writer.send_delete()
-            if not confirmed:
-                writer.reconcile_revision()
+        writer.publish_seed()
+        writer.publish_delete()
+
+
+@contextmanager
+def _owned_path_tree_scene():
+    """Prepare the peer for an isolated hosted scene using the held run directory.
+
+    The scene associates with the prepared vault before publishing the seed.
+    It then pulls both puts and stages the local path change before publishing
+    the delete. The journal must validate before the scene can finish.
+    """
+    _require_path_tree_journal_io()
+    if os.mkdir not in os.supports_dir_fd:
+        raise ValueError(_JOURNAL_IO_ERROR)
+    owner = owned_root()
+    uid = os.geteuid()
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        key = _private_directory_key(owner.stat(follow_symlinks=False), uid)
+        fd = os.open(owner, flags)
+        try:
+            if (fd < 3 or _private_directory_key(os.fstat(fd), uid) != key
+                    or _private_directory_key(owner.stat(follow_symlinks=False), uid) != key):
+                raise ValueError(_JOURNAL_IO_ERROR)
+            setup = Setup(owner, fresh_copy_path=True)
+            if (setup._copy_path_owner != key[:2]
+                    or _private_directory_key(owner.stat(follow_symlinks=False), uid) != key):
+                raise ValueError(_JOURNAL_IO_ERROR)
+            prepared = setup.run()
+            with _copy_path_run_journal(setup, fd, verify_uploads=True) as writer:
+                yield prepared, writer
+        finally:
+            os.close(fd)
+    except OSError:
+        raise ValueError(_JOURNAL_IO_ERROR) from None
 
 
 class _CopyPathJournalWriter:
@@ -591,6 +612,40 @@ class _CopyPathJournalWriter:
     def next_action(self):
         vault_id, device_id = self._scope[1:3]
         return next_path_tree_action(vault_id, device_id, self._receipts)
+
+    def publish_seed(self):
+        """Publish the two files so the scene can pull and move them locally."""
+        with self._writing():
+            if self._receipts:
+                raise ValueError(_JOURNAL_IO_ERROR)
+        self._publish_next()
+        self._publish_next()
+        return tuple(receipt.copy() for receipt in self._receipts)
+
+    def publish_delete(self):
+        """Publish the original file's delete after the scene stages the local change."""
+        with self._writing():
+            if len(self._receipts) != 2:
+                raise ValueError(_JOURNAL_IO_ERROR)
+        self._publish_next()
+        return self._receipts[-1].copy()
+
+    def _publish_next(self):
+        action = self.next_action()
+        body = {
+            "operation_id": str(uuid4()),
+            "file_id": action.file_id if action.file_id is not None else str(uuid4()),
+            "base_revision": action.base_revision, "path": action.path,
+            "operation": action.operation, "size": len(action.content),
+            "content_hash": sha256(action.content).hexdigest() if action.operation == "put" else None,
+        }
+        raw = encoded(body)
+        self.record_intent(encoded({
+            "body": body, "device_id": self._scope[2], "sha256": sha256(raw).hexdigest(),
+        }))
+        confirmed = self.send_put() if action.operation == "put" else self.send_delete()
+        if not confirmed:
+            self.reconcile_revision()
 
     def record_intent(self, raw):
         with self._writing():

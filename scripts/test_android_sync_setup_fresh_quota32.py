@@ -1057,6 +1057,65 @@ class FreshCopyPathSetup(unittest.TestCase):
         self.assertEqual(len(receipts),3)
         self.assertEqual(model.descriptors,{10:''})
 
+    @contextmanager
+    def modeled_scene(self, ram, model):
+        def open_directory(name, flags, *args, **kwargs):
+            if name is ram.owner:
+                self.assertEqual(flags, model.os.O_DIRECTORY | model.os.O_CLOEXEC | model.os.O_NOFOLLOW)
+                ram.event('open-owner')
+                return 10
+            return model.open(name, flags, *args, **kwargs)
+
+        with self.source(ram), patch.object(path_tree, 'owned_root', return_value=ram.owner), \
+                patch.object(path_tree, 'os', model.os):
+            model.os.open.side_effect = open_directory
+            yield
+
+    def test_owned_scene_keeps_seed_and_delete_separated_on_one_setup_and_root(self):
+        ram = self.ram()
+        model = journal_tests.JournalDirectoryModel(())
+        peer, requests, receipts = self.modeled_fixture_peer(model)
+        with self.modeled_scene(ram,model), path_tree._owned_path_tree_scene() as (prepared, writer):
+            self.assertEqual(prepared['vault']['vault_id'], 'd'*32)
+            self.assertEqual(requests, [])
+            with patch.object(setup.http.client,'HTTPSConnection',side_effect=peer):
+                first, second = writer.publish_seed()
+                self.assertEqual([v['sequence'] for v in receipts], [1, 2])
+                self.assertNotIn('sync-copy-path-peer/copy-path-3', model.infos)
+                # A consumer can use its original receipts between the two stages.
+                self.assertEqual(first['file_id'], receipts[0]['file_id'])
+                second['file_id'] = 'changed downstream'
+                final = writer.publish_delete()
+                self.assertEqual(final['file_id'], first['file_id'])
+        self.assertEqual([v['operation'] for v in receipts], ['put','put','delete'])
+        self.assertLess(ram.events.index(('open-owner',)), ram.events.index(('http_open',)))
+        self.assertEqual(len(ram.requests), 3)
+        self.assertEqual(model.descriptors,{})
+        self.assertEqual(sum(call.args==(10,) for call in model.os.close.call_args_list),1)
+
+    def test_owned_scene_refuses_early_delete_and_closes_its_writer(self):
+        ram = self.ram()
+        model = journal_tests.JournalDirectoryModel(())
+        with self.modeled_scene(ram,model):
+            with self.assertRaises(ValueError), path_tree._owned_path_tree_scene() as (_, writer):
+                writer.publish_delete()
+            with self.assertRaises(ValueError):
+                writer.publish_seed()
+        self.assertEqual(len(ram.requests),3)
+        self.assertEqual(model.descriptors,{})
+        self.assertEqual(model.files,{})
+
+    def test_owned_scene_rejects_a_different_opened_root_before_setup(self):
+        ram = self.ram()
+        model = journal_tests.JournalDirectoryModel(())
+        model.infos[''].st_ino += 1
+        with self.modeled_scene(ram,model), self.assertRaises(ValueError):
+            with path_tree._owned_path_tree_scene():
+                self.fail('different directory must never enter the scene')
+        self.assertEqual(ram.requests,[])
+        self.assertNotIn(ram.owner.name+'/sync-setup',ram.dirs)
+        self.assertEqual(model.descriptors,{})
+
     def test_changed_run_directory_is_rejected_before_setup_requests(self):
         ram = self.ram()
         with self.source(ram):
