@@ -5,7 +5,7 @@ from android_auth_fixture import owned_root
 from android_auth_runtime import active_intent
 from android_release_observation import DATABASES, StoppedReleaseObserver
 from android_release_sync import validate_association
-from android_release_sync_copy_path_snapshot import collect_copy_path_snapshot
+from android_release_sync_copy_path_snapshot import collect_copy_path_snapshot, verify_copy_path_local_edits
 from android_release_sync_read import ReleaseSyncRead
 from android_release_sync_read_snapshot import project_download
 from android_release_sync_snapshot import PEER
@@ -94,6 +94,7 @@ def _signed_copy_path_fixture(scene):
         validate_path_tree_before_delete(
             vault["vault_id"], binding["id"], seed, downloaded["rows"], recreated["rows"],
         )
+        verify_copy_path_local_edits(recreated, seed)
         provider = observe_provider(scene.owner, vault["vault_id"])
         revisions = provider["rows"]["revisions"]
         require(provider["vault"]["id"] == vault["vault_id"]

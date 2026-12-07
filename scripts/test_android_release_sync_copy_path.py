@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import android_release_sync_copy_path as scene
+from test_android_release_sync_copy_path_snapshot import local_evidence
 import test_android_sync_conflict_path_tree as fixture
 
 
@@ -47,6 +48,7 @@ class SignedCopyPathOrderTests(unittest.TestCase):
                         association=dict(observed_association), rows=rows)
             for stage, rows in (("downloaded", downloaded), ("recreated", recreated))
         }
+        self.frames["recreated"].update(local_evidence(self.seed, recreated))
         self.runtime = object.__new__(scene.ReleaseSyncRead)
         self.runtime.owner = self.owner
         self.runtime.tools = self.tools
@@ -161,6 +163,14 @@ class SignedCopyPathOrderTests(unittest.TestCase):
             with scene._signed_copy_path_fixture(self.runtime):
                 raise RuntimeError("local phase failed")
         self.assertNotIn("recreated", self.events)
+        self.writer.publish_delete.assert_not_called()
+
+    def test_unmatched_driver_intent_never_reads_provider_or_sends_delete(self):
+        self.frames["recreated"]["driver_intents"] = (b"wrong", b"wrong")
+        with self.controlled(), self.assertRaises(ValueError):
+            with scene._signed_copy_path_fixture(self.runtime):
+                pass
+        self.assertNotIn("observe-provider", self.events)
         self.writer.publish_delete.assert_not_called()
 
 
