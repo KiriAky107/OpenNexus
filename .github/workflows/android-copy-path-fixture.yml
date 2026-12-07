@@ -17,11 +17,13 @@ on:
       - scripts/android_sync_conflict_path_tree.py
       - scripts/android_sync_fixture.py
       - scripts/android_sync_peer.py
+      - scripts/android_sync_runtime.py
       - scripts/android_sync_setup.py
       - scripts/test_android_sync_conflict_path_tree.py
       - scripts/test_android_sync_setup_fresh_quota32.py
       - scripts/test_android_release_sync_copy_path_snapshot.py
       - scripts/test_android_release_sync_copy_path.py
+      - scripts/test_android_sync_runtime.py
 
 permissions:
   contents: read
@@ -51,3 +53,9 @@ jobs:
         run: python -B scripts/test_android_release_sync_copy_path.py -v
       - name: Test signed copy-path local entry
         run: java -Xmx128m -XX:-UsePerfData --source 21 scripts/android-runtime-tests/ReleaseSyncCopyPathLocalEntryCheck.java scripts/android-runtime/ReleaseSyncCopyPathLocalRuntimeProbe.java
+      - name: Test owned Sync object reads
+        run: >-
+          python -B scripts/test_android_sync_runtime.py -v
+          InitialSyncBoundaries.test_rejected_original_object_does_not_read_response_body
+          InitialSyncBoundaries.test_immutable_original_object_read_cannot_follow_a_redirect_or_accept_bad_bytes
+          InitialSyncBoundaries.test_untrusted_original_object_target_rejects_before_credentials_or_network

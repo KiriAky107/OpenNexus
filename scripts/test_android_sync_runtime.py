@@ -88,6 +88,20 @@ class InitialSyncBoundaries(unittest.TestCase):
                 with self.assertRaises(RuntimeError):read_original_object(endpoint,vault,digest,'a'*40)
             connect.assert_not_called()
 
+    def test_rejected_original_object_does_not_read_response_body(self):
+        for status in (302, 401, 404, 503):
+            response = Mock(status=status)
+            response.read.side_effect = AssertionError('Rejected object response must stay unread')
+            connection = Mock()
+            connection.getresponse.return_value = response
+            with self.subTest(status=status), patch('android_sync_runtime.http.client.HTTPSConnection',
+                    return_value=connection), self.assertRaisesRegex(RuntimeError, 'owned object unavailable'):
+                read_original_object('https://owned-origin.trycloudflare.com','1'*32,'2'*64,'a'*40)
+            self.assertEqual(connection.request.call_args.args[:2], ('GET', f'/sync/v1/vaults/{"1"*32}/objects/{"2"*64}'))
+            connection.request.assert_called_once()
+            response.read.assert_not_called()
+            connection.close.assert_called_once()
+
     def test_failed_sync_UI_retains_intent_and_never_replays_the_mutation(self):
         with tempfile.TemporaryDirectory() as directory:
             probe=SyncProbe.__new__(SyncProbe);probe.output=Path(directory);probe.phases=[]

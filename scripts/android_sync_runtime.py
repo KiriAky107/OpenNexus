@@ -79,8 +79,10 @@ def read_original_object(endpoint, vault, content_hash, token):
     try:
         connection.request('GET','/sync/v1/vaults/'+vault+'/objects/'+content_hash,
             headers={'Authorization':'Bearer '+token,'Accept':'application/octet-stream'})
-        response=connection.getresponse();body=response.read(2*1024*1024+1)
-        require(response.status==200 and len(body)<=2*1024*1024,'Actual owned object unavailable; no write retried')
+        response=connection.getresponse()
+        require(response.status==200,'Actual owned object unavailable; no write retried')
+        body=response.read(2*1024*1024+1)
+        require(len(body)<=2*1024*1024,'Actual owned object unavailable; no write retried')
         require(hashlib.sha256(body).hexdigest()==content_hash,'Actual original object digest differs')
         return body
     finally:connection.close()
