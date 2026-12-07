@@ -19,6 +19,7 @@ from android_sync_conflict_path_tree import (
     validate_path_tree_journal_bytes,
     validate_path_tree_journal_evidence,
     validate_path_tree_peer_journal,
+    validate_path_tree_before_delete,
     validate_path_tree_preconditions,
     validate_path_tree_receipt,
     validate_path_tree_recovered_receipt,
@@ -941,6 +942,78 @@ class CopyPathConflictFixture(unittest.TestCase):
 
     binding = "7501fff9-d8d8-43a2-a560-3adb84ead763"
 
+    def inbox_entry(self, receipt, state):
+        sequence = receipt["sequence"]
+        revision = {key: receipt[key] for key in (
+            "vault_id", "device_id", "sequence", "file_id", "base_revision",
+            "path", "operation", "hash", "size", "operation_id",
+        ) if key != "device_id"}
+        return {
+            "binding": self.binding, "sequence": sequence, "revision": encoded(revision).decode(),
+            "operation_id": f"89389d8a-dd5c-4b34-881e-9316abcf9d0{sequence}",
+            "rename_id": f"1ee5774d-165e-412d-b6e4-7ed9394f200{sequence}", "state": state,
+        }
+
+    def before_delete_observations(self):
+        seed = self.receipts()[:2]
+        downloaded = {
+            "sync_bindings": {"id": self.binding, "remote_vault": self.vault, "state": "active", "cursor": 2},
+            "sync_heads": {}, "sync_inbox": [], "sync_conflicts": [], "files": {}, "paths": {},
+        }
+        for receipt in seed:
+            file_id, path, digest = (receipt[key] for key in ("file_id", "path", "hash"))
+            downloaded["sync_heads"][file_id] = {
+                "binding": self.binding, "file_id": file_id, "revision": receipt["sequence"], "path": path, "hash": digest,
+            }
+            downloaded["sync_inbox"].append(self.inbox_entry(receipt, "applied"))
+            downloaded["files"][file_id] = {"id": file_id, "path": path, "hash": digest, "revision": 1, "deleted": 0}
+            downloaded["paths"][path] = {"kind": "regular", "hash": digest, "size": receipt["size"]}
+        old = "notes/original.md"
+        alternate = "notes/Résumé.md/part.md"
+        recreated = deepcopy(downloaded)
+        recreated["files"][self.original_id].update(path=".ainote/retired/" + self.original_id, revision=2, deleted=1)
+        recreated["files"][self.alternate_id].update(path=old, revision=2)
+        recreated["paths"] = {
+            old: deepcopy(downloaded["paths"][alternate]),
+            "notes/Résumé.md": {"kind": "absent"}, alternate: {"kind": "absent"},
+            alternate + "/nested-copy.md": {"kind": "absent"},
+        }
+        return seed, downloaded, recreated
+
+    def test_before_delete_matches_original_puts_and_unsynced_recreation(self):
+        values = self.before_delete_observations()
+        retained = deepcopy(values)
+        validate_path_tree_before_delete(self.vault, self.binding, *values)
+        self.assertEqual(values, retained)
+
+    def test_before_delete_rejects_changed_apply_identity_or_remote_head(self):
+        for change in ("apply-id", "receipt-bytes", "head", "cursor"):
+            seed, downloaded, recreated = self.before_delete_observations()
+            if change == "apply-id":
+                recreated["sync_inbox"][0]["rename_id"] = "f1f0f329-2d98-474f-a8df-11bb630e17b6"
+            elif change == "receipt-bytes":
+                recreated["sync_inbox"][0]["revision"] = downloaded["sync_inbox"][0]["revision"] + " "
+            elif change == "head":
+                recreated["sync_heads"][self.alternate_id]["path"] = "notes/original.md"
+            else:
+                recreated["sync_bindings"]["cursor"] = 3
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                validate_path_tree_before_delete(self.vault, self.binding, seed, downloaded, recreated)
+
+    def test_before_delete_rejects_wrong_tombstone_recreated_bytes_or_alternate_parent(self):
+        for change in ("tombstone", "revision", "bytes", "parent"):
+            seed, downloaded, recreated = self.before_delete_observations()
+            if change == "tombstone":
+                recreated["files"][self.original_id]["path"] = "notes/original.md"
+            elif change == "revision":
+                recreated["files"][self.alternate_id]["revision"] += 1
+            elif change == "bytes":
+                recreated["paths"]["notes/original.md"]["hash"] = seed[0]["hash"]
+            else:
+                recreated["paths"]["notes/Résumé.md"]["kind"] = "directory"
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                validate_path_tree_before_delete(self.vault, self.binding, seed, downloaded, recreated)
+
     def preconditions(self):
         _, alternate, deleted = self.receipts()
         original_path = "notes/original.md"
@@ -967,10 +1040,7 @@ class CopyPathConflictFixture(unittest.TestCase):
                 "binding": self.binding, "sequence": 3, "file_id": self.original_id,
                 "local_path": original_path, "local_hash": alternate["hash"], "state": "open",
             },
-            "sync_inbox": {
-                "binding": self.binding, "sequence": 3,
-                "operation_id": deleted["operation_id"], "state": "conflict",
-            },
+            "sync_inbox": self.inbox_entry(deleted, "conflict"),
             "paths": {
                 original_path: {"kind": "regular", "hash": alternate["hash"], "size": 17},
                 "notes/Résumé.md": {"kind": "absent"},
@@ -1028,6 +1098,19 @@ class CopyPathConflictFixture(unittest.TestCase):
                 self.validate_preconditions(sample)
         sample = self.preconditions()
         sample["sync_heads"][self.original_id]["revision"] = 1
+        with self.assertRaises(ValueError):
+            self.validate_preconditions(sample)
+
+    def test_preconditions_use_remote_operation_from_original_inbox_revision(self):
+        _, _, deleted = self.receipts()
+        sample = self.preconditions()
+        sample["sync_inbox"]["revision"] = sample["sync_inbox"]["revision"].replace(
+            deleted["operation_id"], self.receipts()[0]["operation_id"],
+        )
+        with self.assertRaises(ValueError):
+            self.validate_preconditions(sample)
+        sample = self.preconditions()
+        sample["sync_inbox"]["rename_id"] = sample["sync_inbox"]["operation_id"]
         with self.assertRaises(ValueError):
             self.validate_preconditions(sample)
 

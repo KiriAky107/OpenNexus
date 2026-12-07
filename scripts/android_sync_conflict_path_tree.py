@@ -1033,6 +1033,96 @@ def _check_observed_row(row, expected, name):
         raise ValueError(f"Unexpected synthetic copy-path {name}")
 
 
+def _check_path_tree_inbox(row, binding, remote, state):
+    # Native assigns its own apply and rename IDs; the server operation ID
+    # remains in the persisted revision JSON.
+    if type(row) is not dict or row.keys() != {
+        "binding", "sequence", "revision", "operation_id", "rename_id", "state",
+    }:
+        raise ValueError("Incomplete copy-path inbox row")
+    ids = (row["operation_id"], row["rename_id"], remote["operation_id"])
+    if (any(type(value) is not str or not _BINDING_ID.fullmatch(value) for value in ids[:2])
+            or len(set(ids)) != len(ids)
+            or type(row["revision"]) is not str or not 1 <= len(row["revision"]) <= _MAX_JOURNAL_RECORD_BYTES):
+        raise ValueError("Invalid copy-path inbox apply identity")
+    _check_observed_row(
+        {key: row[key] for key in ("binding", "sequence", "state")},
+        {"binding": binding, "sequence": remote["sequence"], "state": state},
+        "inbox position",
+    )
+    revision = _decode_journal_record(row["revision"].encode("utf-8"))
+    _check_observed_row(
+        revision, {key: remote[key] for key in _REVISION_FIELDS if key != "device_id"}, "inbox revision",
+    )
+
+
+def validate_path_tree_before_delete(vault_id, binding_id, seed, downloaded, recreated):
+    """Compare the two-file apply with the later, unsynced local path replacement."""
+    if type(seed) is not tuple or len(seed) != 2:
+        raise ValueError("Incomplete copy-path seed receipts")
+    _validate_revision_prefix(vault_id, seed)
+    first, alternate = seed
+    if (type(binding_id) is not str or not _BINDING_ID.fullmatch(binding_id)
+            or first["device_id"] != alternate["device_id"]):
+        raise ValueError("Invalid copy-path seed binding or publisher")
+
+    seed_ids = {row["file_id"] for row in seed}
+    for snapshot in (downloaded, recreated):
+        if type(snapshot) is not dict or snapshot.keys() != {
+            "sync_bindings", "sync_heads", "sync_inbox", "sync_conflicts", "files", "paths",
+        }:
+            raise ValueError("Incomplete copy-path seed observation")
+        _check_observed_row(snapshot["sync_bindings"], {
+            "id": binding_id, "remote_vault": vault_id, "state": "active", "cursor": 2,
+        }, "seed binding")
+        if type(snapshot["sync_conflicts"]) is not list or snapshot["sync_conflicts"]:
+            raise ValueError("Unexpected conflict before the copy-path delete")
+        heads, files = snapshot["sync_heads"], snapshot["files"]
+        if any(type(rows) is not dict or rows.keys() != seed_ids for rows in (heads, files)):
+            raise ValueError("Unexpected copy-path seed file IDs")
+        inbox = snapshot["sync_inbox"]
+        if type(inbox) is not list or len(inbox) != 2:
+            raise ValueError("Incomplete copy-path seed inbox")
+        for receipt, entry in zip(seed, inbox):
+            file_id = receipt["file_id"]
+            _check_observed_row(heads[file_id], {
+                "binding": binding_id, "file_id": file_id, "revision": receipt["sequence"],
+                "path": receipt["path"], "hash": receipt["hash"],
+            }, "seed head")
+            _check_path_tree_inbox(entry, binding_id, receipt, "applied")
+        if len({row[key] for row in inbox for key in ("operation_id", "rename_id")}) != 4:
+            raise ValueError("Duplicate copy-path seed apply IDs")
+    if downloaded["sync_inbox"] != recreated["sync_inbox"]:
+        raise ValueError("Copy-path recreation replaced the original apply records")
+
+    downloaded_paths = {}
+    for receipt, moved_path, deleted in (
+        (first, ".ainote/retired/" + first["file_id"], 1), (alternate, ORIGINAL_PATH, 0),
+    ):
+        file_id = receipt["file_id"]
+        prior = downloaded["files"][file_id]
+        revision = prior.get("revision") if type(prior) is dict else None
+        if type(revision) is not int or not 1 <= revision < 2**63 - 1:
+            raise ValueError("Invalid copy-path seed file revision")
+        _check_observed_row(prior, {
+            "id": file_id, "path": receipt["path"], "hash": receipt["hash"], "revision": revision, "deleted": 0,
+        }, "downloaded seed file")
+        _check_observed_row(recreated["files"][file_id], {
+            "id": file_id, "path": moved_path, "hash": receipt["hash"], "revision": revision + 1, "deleted": deleted,
+        }, "recreated seed file")
+        downloaded_paths[receipt["path"]] = {
+            "kind": "regular", "hash": receipt["hash"], "size": receipt["size"],
+        }
+    recreated_paths = {ORIGINAL_PATH: downloaded_paths[ALTERNATE_HEAD_PATH]}
+    recreated_paths.update((path, {"kind": "absent"}) for path in _ABSENT_PATHS)
+    for snapshot, paths in ((downloaded, downloaded_paths), (recreated, recreated_paths)):
+        observed = snapshot["paths"]
+        if type(observed) is not dict or observed.keys() != paths.keys():
+            raise ValueError("Incomplete copy-path seed path observations")
+        for path, expected in paths.items():
+            _check_observed_row(observed[path], expected, "seed path")
+
+
 def validate_path_tree_preconditions(
     vault_id, binding_id, original, alternate, deleted, observation,
 ):
@@ -1078,10 +1168,7 @@ def validate_path_tree_preconditions(
         "binding": binding_id, "sequence": sequence, "file_id": original_id,
         "local_path": ORIGINAL_PATH, "local_hash": digest, "state": "open",
     }, "open conflict")
-    _check_observed_row(observation["sync_inbox"], {
-        "binding": binding_id, "sequence": sequence,
-        "operation_id": deleted["operation_id"], "state": "conflict",
-    }, "delete inbox entry")
+    _check_path_tree_inbox(observation["sync_inbox"], binding_id, deleted, "conflict")
 
     paths = observation["paths"]
     if type(paths) is not dict or paths.keys() != {ORIGINAL_PATH, *_ABSENT_PATHS}:
