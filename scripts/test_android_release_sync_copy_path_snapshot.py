@@ -1,11 +1,14 @@
 """Fixed copy-path snapshot queries against SQLite in memory."""
 from contextlib import closing
 from copy import deepcopy
+from hashlib import sha256
 import json
 from pathlib import Path
+import shlex
 import sqlite3
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import android_release_sync_copy_path_snapshot as snapshot
 
@@ -116,6 +119,135 @@ class CopyPathSnapshotTests(unittest.TestCase):
             with self.subTest(change=change), patch.object(snapshot, "strict_json", return_value=manifest):
                 with self.assertRaises(ValueError):
                     snapshot._host_manifest(original, b"manifest", self.identity)
+
+
+class CopyPathStoppedCollectionTests(unittest.TestCase):
+    app = "/data/user/0/" + snapshot.APP
+    root = app + "/files/"
+    alt_parent = root + "vault/notes/Résumé.md"
+    original_file = root + "vault/notes/original.md"
+    alternate_file = alt_parent + "/part.md"
+
+    def observer(self, stage):
+        self.commands = []
+        self.directories = {self.app, self.root.rstrip("/"), self.root + "vault", self.root + "vault/notes"}
+        self.files = {self.original_file: (b"recreated content", 1, 40)}
+        self.links = set()
+        self.errors = {}
+        self.uid = b"0\n"
+        if stage == "downloaded":
+            self.directories.add(self.alt_parent)
+            self.files = {
+                self.original_file: (b"old content", 1, 39),
+                self.alternate_file: (b"recreated content", 1, 40),
+            }
+        observer = object.__new__(snapshot.StoppedReleaseObserver)
+        observer.allowed = set(snapshot._DATABASE_FILES)
+        observer.device = self.device
+        observer.output = Path("unused-copy-path-original")
+        observer.identity = dict(CopyPathSnapshotTests.identity)
+        observer.discover_data_root = Mock(return_value=self.root)
+        observer.require_stopped = Mock()
+        observer.copy_stopped = Mock()
+        return observer
+
+    def device(self, mode, transport, command, *, check):
+        self.assertEqual((mode, transport, check), ("shell", "-T", False))
+        args = tuple(shlex.split(command))
+        self.commands.append(args)
+        if args in self.errors:
+            return self.errors[args]
+        name = args[-1]
+        content = self.files.get(name)
+        status, stdout = 0, b""
+        if args == ("id", "-u"):
+            stdout = self.uid
+        elif args[:3] == ("test", "!", "-L"):
+            status = int(name in self.links)
+        elif args[:2] == ("test", "-e"):
+            status = int(name not in self.directories and content is None)
+        elif args[:2] == ("test", "-d"):
+            status = int(name not in self.directories)
+        elif args[:2] == ("test", "-f"):
+            status = int(content is None)
+        elif args[0] == "realpath":
+            stdout = (name.replace("/data/user/0/", "/data/data/", 1) + "\n").encode()
+        elif args[:3] == ("stat", "-c", "%s:%h:%i") and content is not None:
+            data, links, inode = content
+            stdout = f"{len(data)}:{links}:{inode}\n".encode()
+        elif args[0] == "sha256sum" and content is not None:
+            stdout = f"{sha256(content[0]).hexdigest()}  {name}\n".encode()
+        else:
+            self.fail(f"Unexpected copy-path command {args}")
+        return SimpleNamespace(returncode=status, stdout=stdout, stderr=b"")
+
+    def collect(self, observer, stage):
+        run = {"GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1"}
+        association_id = CopyPathSnapshotTests.association
+        working = Path("unused-copy-path-working")
+        with patch.dict(snapshot.os.environ, run), patch.object(snapshot, "project_copy_path_database",
+                return_value={"rows": {"files": {}}, "identity": observer.identity}) as project:
+            self.project = project
+            value = snapshot.collect_copy_path_snapshot(observer, working, stage=stage, association_id=association_id)
+        project.assert_called_once_with(observer.output / "snapshot", working,
+            identity=observer.identity, association_id=association_id)
+        return value
+
+    def test_brackets_downloaded_fixed_paths_and_does_not_read_content_bytes(self):
+        observer = self.observer("downloaded")
+        value = self.collect(observer, "downloaded")
+        self.assertEqual(value["android_root"], self.root)
+        self.assertEqual(value["rows"]["paths"], {
+            "notes/original.md": {"kind": "regular", "size": 11, "hash": sha256(b"old content").hexdigest()},
+            "notes/Résumé.md/part.md": {"kind": "regular", "size": 17, "hash": sha256(b"recreated content").hexdigest()},
+        })
+        observer.copy_stopped.assert_called_once_with(self.root, "snapshot")
+        self.assertEqual(observer.require_stopped.call_count, 2)
+        self.assertEqual(self.commands.count(("sha256sum", self.original_file)), 2)
+        self.assertEqual(self.commands.count(("sha256sum", self.alternate_file)), 2)
+        self.assertFalse(any(cmd[0] in {"cat", "head", "pull"} for cmd in self.commands))
+
+    def test_recreated_paths_derive_descendant_absence_from_missing_nonlink_parent(self):
+        observer = self.observer("recreated")
+        paths = self.collect(observer, "recreated")["rows"]["paths"]
+        self.assertEqual(paths["notes/original.md"]["hash"], sha256(b"recreated content").hexdigest())
+        self.assertTrue(all(paths[name] == {"kind": "absent"} for name in paths if name != "notes/original.md"))
+        self.assertEqual(self.commands.count(("test", "!", "-L", self.alt_parent)), 2)
+        self.assertEqual(self.commands.count(("test", "-e", self.alt_parent)), 2)
+        self.assertFalse(any(cmd[-1].startswith(self.alt_parent + "/") for cmd in self.commands))
+
+    def test_refuses_links_non_root_and_unexpected_path_replies_before_copy(self):
+        for failure in ("symlink", "hardlink", "uid", "unknown"):
+            observer = self.observer("recreated")
+            if failure == "symlink":
+                self.links.add(self.alt_parent)
+            elif failure == "hardlink":
+                self.files[self.original_file] = (b"recreated content", 2, 40)
+            elif failure == "uid":
+                self.uid = b"2000\n"
+            else:
+                self.errors[("test", "-e", self.alt_parent)] = SimpleNamespace(returncode=1, stdout=b"", stderr=b"denied")
+            with self.subTest(failure=failure), self.assertRaises(ValueError):
+                self.collect(observer, "recreated")
+            observer.copy_stopped.assert_not_called()
+
+    def test_refuses_same_bytes_with_replaced_inode_before_sql(self):
+        observer = self.observer("recreated")
+        def replace_file(*_):
+            self.files[self.original_file] = (b"recreated content", 1, 41)
+        observer.copy_stopped.side_effect = replace_file
+        with self.assertRaises(ValueError):
+            self.collect(observer, "recreated")
+        self.project.assert_not_called()
+
+    def test_invalid_stage_or_extra_copy_path_never_reads_device(self):
+        for stage, paths in (("unknown", set()), ("downloaded", {"vault/notes/original.md"})):
+            observer = self.observer(stage)
+            observer.allowed.update(paths)
+            with self.subTest(stage=stage), self.assertRaises(ValueError):
+                self.collect(observer, stage)
+            self.assertEqual(self.commands, [])
+            observer.discover_data_root.assert_not_called()
 
 
 if __name__ == "__main__":

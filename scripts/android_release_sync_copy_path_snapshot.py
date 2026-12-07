@@ -1,14 +1,16 @@
 """Read copy-path fixture rows from a stopped, owned Android snapshot."""
 from contextlib import closing
+from hashlib import sha256
 import os
 from pathlib import Path
 import re
 import sqlite3
 
-from android_release_observation import APP, DATABASES, MAX_FILE, admit_identity
+from android_release_observation import APP, DATABASES, MAX_FILE, StoppedReleaseObserver, admit_identity, admit_root
 from android_release_sync_quota_snapshot import (
     bounded_bytes, copy_originals, file_hash, open_copy, rows, safe_path, strict_json,
 )
+from android_sync_conflict_path_tree import ALTERNATE_CONTENT, ALTERNATE_HEAD_PATH, ORIGINAL_CONTENT, ORIGINAL_PATH
 
 _ERROR = "RELEASE_SYNC_COPY_PATH_SNAPSHOT_SCOPE"
 _HOST = DATABASES[1]
@@ -21,6 +23,7 @@ _LAYOUT = {
 }
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _HASH = re.compile(r"[0-9a-f]{64}")
+_ALTERNATE_PARENT = ALTERNATE_HEAD_PATH.rsplit("/", 1)[0]
 _COLUMNS = {
     "sync_bindings": ("id,remote_vault,state,cursor", 1),
     "sync_heads": ("binding,file_id,revision,path,hash", 2),
@@ -140,3 +143,90 @@ def project_copy_path_database(snapshot, working, *, identity, association_id):
         else:
             _need(file_hash(path) == (metadata["bytes"], metadata["sha256"]))
     return {**value, "identity": dict(identity)}
+
+
+def _reply(observer, *args, statuses=(0,), limit=0):
+    result = observer.shell(*args, check=False)
+    _need(type(result.returncode) is int and result.returncode in statuses
+          and type(result.stdout) is bytes and len(result.stdout) <= limit
+          and type(result.stderr) is bytes and result.stderr == b"")
+    return result
+
+
+def _canonical(observer, name):
+    resolved = _reply(observer, "realpath", name, limit=1024).stdout
+    aliases = (name, name.replace("/data/user/0/", "/data/data/", 1))
+    _need(any(resolved == (path + "\n").encode("utf-8") for path in aliases))
+
+
+def _directory(observer, name):
+    _reply(observer, "test", "!", "-L", name)
+    _reply(observer, "test", "-d", name)
+    _canonical(observer, name)
+
+
+def _file_metadata(observer, name, content):
+    _reply(observer, "test", "!", "-L", name)
+    _reply(observer, "test", "-f", name)
+    _canonical(observer, name)
+    args = ("stat", "-c", "%s:%h:%i", name)
+    before = _reply(observer, *args, limit=64).stdout
+    match = re.fullmatch(rb"([0-9]{1,20}):1:([0-9]{1,20})\n", before)
+    _need(match is not None)
+    size, inode = map(int, match.groups())
+    _need(size == len(content) and 0 < inode < 2**64)
+    digest = sha256(content).hexdigest()
+    hashed = _reply(observer, "sha256sum", name, limit=1024).stdout
+    _need(re.fullmatch(digest.encode("ascii") + rb"[ \t]+" + re.escape(name.encode("utf-8")) + rb"\n", hashed))
+    _need(_reply(observer, *args, limit=64).stdout == before)
+    return {"kind": "regular", "size": size, "hash": digest}, inode
+
+
+def _sample_copy_path_files(observer, root, stage):
+    app = "/data/user/0/" + APP
+    _directory(observer, app)
+    parent = app
+    for component in (root.removeprefix(app + "/") + "vault/notes").split("/"):
+        parent += "/" + component
+        _directory(observer, parent)
+
+    vault = root + "vault/"
+    if stage == "downloaded":
+        _directory(observer, vault + _ALTERNATE_PARENT)
+        first, first_inode = _file_metadata(observer, vault + ORIGINAL_PATH, ORIGINAL_CONTENT)
+        alternate, alternate_inode = _file_metadata(observer, vault + ALTERNATE_HEAD_PATH, ALTERNATE_CONTENT)
+        _need(first_inode != alternate_inode)
+        return {ORIGINAL_PATH: first, ALTERNATE_HEAD_PATH: alternate}, (first_inode, alternate_inode)
+
+    # A missing, non-link parent under the verified notes directory also
+    # establishes absence of the two fixed descendants without traversing it.
+    parent = vault + _ALTERNATE_PARENT
+    _reply(observer, "test", "!", "-L", parent)
+    _need(_reply(observer, "test", "-e", parent, statuses=(0, 1)).returncode == 1)
+    recreated, inode = _file_metadata(observer, vault + ORIGINAL_PATH, ALTERNATE_CONTENT)
+    paths = {ORIGINAL_PATH: recreated}
+    for name in (_ALTERNATE_PARENT, ALTERNATE_HEAD_PATH, ALTERNATE_HEAD_PATH + "/nested-copy.md"):
+        paths[name] = {"kind": "absent"}
+    return paths, (inode,)
+
+
+def collect_copy_path_snapshot(observer, working, *, stage, association_id):
+    """Bracket a DB-only stopped capture with the fixed copy-path metadata."""
+    _need(type(stage) is str and stage in ("downloaded", "recreated")
+          and type(association_id) is str and _UUID.fullmatch(association_id)
+          and type(observer) is StoppedReleaseObserver and observer.allowed == _DATABASE_FILES)
+    identity = dict(admit_identity(observer.identity, os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]))
+    root = admit_root(observer.discover_data_root())
+    observer.require_stopped()
+    _need(_reply(observer, "id", "-u", limit=16).stdout == b"0\n")
+    before = _sample_copy_path_files(observer, root, stage)
+    _need(observer.allowed == _DATABASE_FILES and observer.identity == identity)
+    observer.copy_stopped(root, "snapshot")
+    after = _sample_copy_path_files(observer, root, stage)
+    observer.require_stopped()
+    _need(_reply(observer, "id", "-u", limit=16).stdout == b"0\n")
+    _need(before == after and observer.identity == identity)
+    value = project_copy_path_database(
+        observer.output / "snapshot", working, identity=identity, association_id=association_id,
+    )
+    return {**value, "rows": {**value["rows"], "paths": before[0]}, "android_root": root, "stage": stage}
