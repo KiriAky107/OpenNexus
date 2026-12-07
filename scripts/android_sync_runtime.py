@@ -89,22 +89,14 @@ def read_original_object(endpoint, vault, content_hash, token):
 
 
 def validate_incoming(receipt,provider,native,device):
-    require(receipt['vault_id']==provider['vault']['id']==native['binding']['remote_vault']
-        and receipt['path']=='peer-note.md' and receipt['operation']=='put'
+    require(receipt['path']=='peer-note.md' and receipt['operation']=='put'
         and receipt['hash']==hashlib.sha256(PEER_NOTE).hexdigest() and receipt['size']==len(PEER_NOTE),
         'Original independent-peer content differs')
-    revisions=[row for row in provider['rows']['revisions'] if row['operation_id']==receipt['operation_id']]
-    require(len(revisions)==1 and all(revisions[0][key]==receipt[key] for key in
-        ('sequence','device_id','file_id','hash','size','path')),'Actual peer receipt does not match provider revision')
-    heads=[row for row in native['heads'] if row['file_id']==receipt['file_id']]
-    require(len(heads)==1 and heads[0]['hash']==receipt['hash'] and heads[0]['revision']==receipt['sequence']
-        and heads[0]['path']==receipt['path'] and not native['conflicts']
-        and native['binding']['cursor']==provider['vault']['sequence'],'Native incoming head/cursor is not confirmed')
-    progress={row['device_id']:row for row in provider['rows']['device_progress']}
-    require(device in progress and progress[device]['offered_sequence']==provider['vault']['sequence']
-        and receipt['device_id']!=device and receipt['device_id'] in progress
-        and progress[receipt['device_id']]['committed_sequence']==receipt['sequence'],
-        'Actual generated changes/peer commit observations differ; no API apply ACK is inferred')
+    validate_peer_applied([receipt],provider,native,device)
+    committed=[row['committed_sequence'] for row in provider['rows']['device_progress']
+        if row['device_id']==receipt['device_id']]
+    require(committed==[receipt['sequence']],
+        'Independent peer progress differs from the original committed sequence')
 
 
 def validate_peer_applied(receipts,provider,native,device):

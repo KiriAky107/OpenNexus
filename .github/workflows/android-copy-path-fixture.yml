@@ -59,3 +59,11 @@ jobs:
           InitialSyncBoundaries.test_rejected_original_object_does_not_read_response_body
           InitialSyncBoundaries.test_immutable_original_object_read_cannot_follow_a_redirect_or_accept_bad_bytes
           InitialSyncBoundaries.test_untrusted_original_object_target_rejects_before_credentials_or_network
+      - name: Test native incoming Sync note receipts
+        run: >-
+          python -B scripts/test_android_sync_runtime.py -v
+          InitialSyncBoundaries.test_generated_changes_do_not_replace_original_native_head_and_cursor_evidence
+          InitialSyncBoundaries.test_incoming_note_requires_the_original_applied_inbox_revision
+          InitialSyncBoundaries.test_incoming_peer_must_preserve_vault_scope_and_actual_distinct_device_progress
+          InitialSyncBoundaries.test_peer_generated_pages_cannot_substitute_for_original_native_inbox_apply
+          InitialSyncBoundaries.test_original_delete_requires_actual_tombstone_and_native_empty_hash_head

@@ -196,11 +196,15 @@ class InitialSyncBoundaries(unittest.TestCase):
 
     def incoming(self):
         receipt={'vault_id':'1'*32,'operation_id':'peer-original','device_id':'peer-device','file_id':'peer-file',
-            'path':'peer-note.md','operation':'put','hash':hashlib.sha256(PEER_NOTE).hexdigest(),'size':len(PEER_NOTE),'sequence':2}
+            'path':'peer-note.md','operation':'put','hash':hashlib.sha256(PEER_NOTE).hexdigest(),
+            'size':len(PEER_NOTE),'sequence':2,'base_revision':0,'fingerprint':'2'*64}
         provider={'vault':{'id':'1'*32,'sequence':2},'rows':{'revisions':[receipt.copy()],
+            'files':[{'file_id':'peer-file','sequence':2,'path_key':'peer-note.md','deleted':0}],
             'device_progress':[{'device_id':'android','offered_sequence':2,'committed_sequence':1},
                 {'device_id':'peer-device','offered_sequence':1,'committed_sequence':2}]}}
+        original={key:value for key,value in receipt.items() if key not in ('device_id','fingerprint')}
         native={'heads':[{'file_id':'peer-file','hash':receipt['hash'],'revision':2,'path':'peer-note.md'}],
+            'inbox':[{'sequence':2,'revision':json.dumps(original),'state':'applied'}],
             'conflicts':[],'binding':{'remote_vault':'1'*32,'cursor':2}}
         return receipt,provider,native
 
@@ -210,6 +214,15 @@ class InitialSyncBoundaries(unittest.TestCase):
             with self.subTest(changed=changed),self.assertRaises(RuntimeError):validate_incoming(receipt,provider,dict(native,**changed),'android')
         changed=deepcopy(native);changed['heads'][0]['hash']='0'*64
         with self.assertRaises(RuntimeError):validate_incoming(receipt,provider,changed,'android')
+
+    def test_incoming_note_requires_the_original_applied_inbox_revision(self):
+        receipt,provider,native=self.incoming()
+        original=native['inbox'][0]
+        substituted=json.loads(original['revision'])
+        substituted['operation_id']='other-operation'
+        for inbox in ([],[dict(original,state='pending')],[dict(original,revision=json.dumps(substituted))]):
+            with self.subTest(inbox=inbox),self.assertRaises(RuntimeError):
+                validate_incoming(receipt,provider,dict(native,inbox=inbox),'android')
 
     def test_incoming_peer_must_preserve_vault_scope_and_actual_distinct_device_progress(self):
         receipt,provider,native=self.incoming()
