@@ -7,6 +7,7 @@ on:
       - .github/workflows/android-copy-path-fixture.yml
       - scripts/android_auth_fixture.py
       - scripts/android_release_observation.py
+      - scripts/android_release_sync_copy_path.py
       - scripts/android_release_sync_copy_path_snapshot.py
       - scripts/android_release_sync_quota_snapshot.py
       - scripts/android_sync_conflict_path_tree.py
@@ -16,6 +17,7 @@ on:
       - scripts/test_android_sync_conflict_path_tree.py
       - scripts/test_android_sync_setup_fresh_quota32.py
       - scripts/test_android_release_sync_copy_path_snapshot.py
+      - scripts/test_android_release_sync_copy_path.py
 
 permissions:
   contents: read
@@ -37,3 +39,5 @@ jobs:
         run: python -B scripts/test_android_sync_setup_fresh_quota32.py -v
       - name: Test copy-path snapshot projections
         run: python -B scripts/test_android_release_sync_copy_path_snapshot.py -v
+      - name: Test signed copy-path scene ordering
+        run: python -B scripts/test_android_release_sync_copy_path.py -v
