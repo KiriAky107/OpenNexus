@@ -264,11 +264,16 @@ public class RuntimeProbe extends Instrumentation {
     @Override public void onStart() {
         Bundle result = new Bundle();
         final String privateNamespace = privatePhaseNamespace();
+        final boolean copyPath = ReleaseSyncCopyPathLocalRuntimeProbe.NAMESPACE.equals(privateNamespace);
         try {
-            if (privateNamespace != null) require(PRIVATE_QUOTA_SEED_NAMESPACE.equals(privateNamespace)
-                && stableRelease && "cc.kronecker.opennexus".equals(APP)
-                && arguments != null && arguments.size() == 1 && arguments.get("phase") instanceof String
-                && "markdown".equals(arguments.get("phase")), "Private Note scope refused");
+            if (privateNamespace != null) {
+                require(stableRelease && "cc.kronecker.opennexus".equals(APP)
+                    && arguments != null && arguments.size() == 1, "Private phase scope refused");
+                Object wanted = arguments.get("phase");
+                require(copyPath ? ReleaseSyncCopyPathLocalRuntimeProbe.allowed(wanted)
+                    : PRIVATE_QUOTA_SEED_NAMESPACE.equals(privateNamespace) && "markdown".equals(wanted),
+                    "Private phase refused");
+            }
             ui = getUiAutomation();
             AccessibilityServiceInfo info = ui.getServiceInfo();
             info.flags |= AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
@@ -278,6 +283,11 @@ public class RuntimeProbe extends Instrumentation {
             require(ReleaseScene.identityMatches(stableRelease, phase), "Release phase requires the fixed stable driver identity");
             CompositionIme.attach(getContext(), APP);
             switch (phase) {
+                case ReleaseSyncCopyPathLocalRuntimeProbe.DELETE:
+                case ReleaseSyncCopyPathLocalRuntimeProbe.MOVE:
+                    require(copyPath, "Copy-path phase is driver-private");
+                    copyPathLocalEdit(ReleaseSyncCopyPathLocalRuntimeProbe.DELETE.equals(phase));
+                    break;
                 case "motion-seed": case "motion-open": case "motion-move": case "motion-resize":
                 case "motion-pan": case "motion-pinch": case "motion-cancel": case "motion-takeover":
                 case "motion-background": case "motion-cold": case "motion-inspector":
@@ -718,14 +728,15 @@ public class RuntimeProbe extends Instrumentation {
                 default: throw new IllegalStateException("Unknown runtime phase: " + phase);
             }
             result.putString("stream", privateNamespace == null
-                ? progress + "OPENNEXUS_RUNTIME_PHASE_OK " + phase + "\n" : PRIVATE_QUOTA_SEED_OK);
+                ? progress + "OPENNEXUS_RUNTIME_PHASE_OK " + phase + "\n"
+                : copyPath ? ReleaseSyncCopyPathLocalRuntimeProbe.OK : PRIVATE_QUOTA_SEED_OK);
             result.putString("phase", phase);
             finish(0, result);
         } catch (Throwable error) {
             result.putString("stream", privateNamespace == null
                 ? progress + "OPENNEXUS_RUNTIME_FAILED while " + waitingFor
                     + "\n" + Log.getStackTraceString(error) + "\n" + tree()
-                : PRIVATE_QUOTA_SEED_FAILED);
+                : copyPath ? ReleaseSyncCopyPathLocalRuntimeProbe.FAILED : PRIVATE_QUOTA_SEED_FAILED);
             finish(1, result);
         }
     }
@@ -1428,6 +1439,91 @@ public class RuntimeProbe extends Instrumentation {
         if(expected==null)require(main==0&&control==0,"Empty actual search still has an owned result");
         else if(both)require(main==1&&control==1,"Original nested directory did not show both files");
         else require(main==(expected.equals(OriginalNoteSearch.NAME)?1:0)&&control==(expected.equals(OriginalNoteSearch.CONTROL_NAME)?1:0),"Search is not the exact literal result or leaked the nonmatching control");
+    }
+
+    private void copyPathDrawerRow(String name) {
+        Predicate<AccessibilityNodeInfo> row = node -> label(node, name, false) && node.isEnabled()
+            && fileDrawerRow(node);
+        activate(waitNode(row, "fixed copy-path file drawer row"), row);
+    }
+
+    private String copyPathReview(String path, String destination, String expected) {
+        List<AccessibilityNodeInfo> observed = nodes();
+        try {
+            java.util.Set<String> labels = new java.util.HashSet<>();
+            StringBuilder text = new StringBuilder();
+            require(observed.size() <= 3000, "Copy-path review node limit");
+            for (AccessibilityNodeInfo node : observed) {
+                if (!APP.equals(string(node.getPackageName())) || !node.isVisibleToUser()
+                    || node.isEditable() || node.isPassword()) continue;
+                String value = string(node.getText());
+                String description = string(node.getContentDescription());
+                require(value.length() <= 4096 && description.length() <= 4096
+                    && text.length() + value.length() + description.length() < 16384,
+                    "Copy-path review exceeds the fixed bound");
+                text.append(value).append('\n').append(description).append('\n');
+                labels.add(value);
+                labels.add(description);
+            }
+            require(labels.contains("Awaiting confirmation") && labels.contains("Original operation")
+                && labels.contains("Saved version") && labels.contains(path)
+                && labels.contains(destination == null ? "Review deletion" : "Review a new note path")
+                && (destination == null || labels.contains(destination))
+                && expected.equals(OriginalFileActions.expected(text.toString())), "Wrong original copy-path review");
+            return OriginalFileActions.operation(text.toString());
+        } finally {
+            for (AccessibilityNodeInfo node : observed) node.recycle();
+        }
+    }
+
+    private void copyPathLocalEdit(boolean delete) throws Exception {
+        final String original = "notes/original.md";
+        final String alternate = "notes/Résumé.md/part.md";
+        final String expected = delete
+            ? "34a780ad578b997db55b260beb60b501f3e04d30ba1a51fcf43cd8dd1241780d"
+            : "89ea49e719d56eb4e81afde612123723dfaed28af6e6e226998b2e9fcdca6b6e";
+        File directory = getContext().getNoBackupFilesDir();
+        require(directory != null && directory.isDirectory(), "Unowned copy-path intent root");
+        String canonical = directory.getCanonicalPath();
+        String legacy = "/data/data/cc.kronecker.opennexus.testdriver/no_backup";
+        String current = "/data/user/0/cc.kronecker.opennexus.testdriver/no_backup";
+        require((legacy.equals(canonical) || current.equals(canonical))
+            && (legacy.equals(directory.getAbsolutePath()) || current.equals(directory.getAbsolutePath())),
+            "Unowned copy-path intent root");
+        java.nio.file.Path intent = java.nio.file.Path.of(canonical).resolve(delete
+            ? "owned-copy-path-local-delete-intent" : "owned-copy-path-local-move-intent");
+        require(java.nio.file.Files.notExists(intent, java.nio.file.LinkOption.NOFOLLOW_LINKS),
+            "Original copy-path action already admitted");
+
+        if (!visibleFilePanel()) clickTitleBar("Files");
+        copyPathDrawerRow("notes");
+        if (!delete) copyPathDrawerRow("Résumé.md");
+        String leaf = delete ? "original.md" : "part.md";
+        copyPathDrawerRow(leaf);
+        waitNode(node -> APP.equals(string(node.getPackageName())) && !node.isClickable()
+            && label(node, leaf, false) && titleBarControl(node), "opened fixed copy-path document");
+        hideKeyboard();
+        localDocumentAction(delete ? "Delete" : "Rename");
+        if (!delete) {
+            setText(waitNode(node -> APP.equals(string(node.getPackageName())) && node.isEditable()
+                && label(node, "Note path", false), "fixed copy-path destination field"), original);
+            hideKeyboard();
+            localFileButton("Review action");
+        }
+        waitLabel("Awaiting confirmation");
+        String path = delete ? original : alternate;
+        String destination = delete ? null : original;
+        String operation = copyPathReview(path, destination, expected);
+        byte[] raw = (operation + "\n" + expected + "\n").getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        try (java.nio.channels.FileChannel channel = java.nio.channels.FileChannel.open(intent,
+                java.nio.file.StandardOpenOption.CREATE_NEW, java.nio.file.StandardOpenOption.WRITE,
+                java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            require(channel.write(java.nio.ByteBuffer.wrap(raw)) == raw.length, "Incomplete private copy-path intent");
+            channel.force(true);
+        }
+        require(operation.equals(copyPathReview(path, destination, expected)), "Original copy-path review changed");
+        localFileButton("Apply reviewed action");
+        waitLabel("Completed");
     }
 
     private void localFileActions(String phase) throws Exception {

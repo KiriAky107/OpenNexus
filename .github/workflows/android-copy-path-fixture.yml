@@ -5,6 +5,10 @@ on:
     branches: [feat/android-sync-foreground]
     paths:
       - .github/workflows/android-copy-path-fixture.yml
+      - scripts/android-runtime/OriginalFileActions.java
+      - scripts/android-runtime/ReleaseSyncCopyPathLocalRuntimeProbe.java
+      - scripts/android-runtime/RuntimeProbe.java
+      - scripts/android-runtime-tests/ReleaseSyncCopyPathLocalEntryCheck.java
       - scripts/android_auth_fixture.py
       - scripts/android_release_observation.py
       - scripts/android_release_sync_copy_path.py
@@ -33,6 +37,10 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
       - name: Test the fixed copy-path actions and receipts
         run: python -B scripts/test_android_sync_conflict_path_tree.py -v
       - name: Test fresh setup sources
@@ -41,3 +49,5 @@ jobs:
         run: python -B scripts/test_android_release_sync_copy_path_snapshot.py -v
       - name: Test signed copy-path scene ordering
         run: python -B scripts/test_android_release_sync_copy_path.py -v
+      - name: Test signed copy-path local entry
+        run: java -Xmx128m -XX:-UsePerfData --source 21 scripts/android-runtime-tests/ReleaseSyncCopyPathLocalEntryCheck.java scripts/android-runtime/ReleaseSyncCopyPathLocalRuntimeProbe.java
