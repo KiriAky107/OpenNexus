@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from android_runtime_probe import Probe
-from android_storage_probe import APP, CAPACITY, ORIGINAL, UPDATED, OwnedFilesystem, file_identity, mount_identity, original_pending, space, storage_paths
+from android_storage_probe import APP, CAPACITY, NOTE, ORIGINAL, UPDATED, OwnedFilesystem, file_identity, mount_identity, original_pending, space, storage_paths
 
 
 class StorageBoundaries(unittest.TestCase):
@@ -65,25 +65,42 @@ class StorageBoundaries(unittest.TestCase):
             with self.subTest(raw=raw), self.assertRaises(RuntimeError):
                 mount_identity(raw, target, 'onx-owned-123')
 
-    def pending_fixture(self):
+    def pending_fixture(self, path=NOTE, original=ORIGINAL, updated=UPDATED):
         file_id = '11111111-1111-4111-8111-111111111111'
-        before = {'saves': [{'state': 'committed'}], 'drafts': [{'id': 'own-draft', 'file_id': file_id, 'saved_generation': 1}],
-                  'files': [{'id': file_id, 'hash': hashlib.sha256(ORIGINAL).hexdigest()}], 'outbox': []}
-        intent = {'state': 'prepared', 'operation_id': '22222222-2222-4222-8222-222222222222',
-                  'content': UPDATED.decode(), 'error': 'FILESYSTEM_ERROR', 'file_id': file_id,
-                  'expected': hashlib.sha256(ORIGINAL).hexdigest(), 'generation': 2}
-        failed = {'saves': [{'state': 'committed'}, intent],
-                  'drafts': [{'id': 'own-draft', 'content': UPDATED.decode(), 'generation': 2, 'saved_generation': 1}],
-                  'files': deepcopy(before['files']),
-                  'operations': [{'operation_id': intent['operation_id'], 'state': 'pending'}],
-                  'journal': [{'operation_id': intent['operation_id'], 'state': 'pending'}],
-                  'payloads': [{'operation_id': intent['operation_id'], 'hash': hashlib.sha256(UPDATED).hexdigest(), 'size': len(UPDATED)}],
-                  'outbox': []}
+        draft = dict(id='own-draft', file_id=file_id, path=path, base_hash=hashlib.sha256(original).hexdigest(),
+                     content=original.decode(), generation=1, saved_generation=1)
+        seed = dict(state='committed', operation_id='33333333-3333-4333-8333-333333333333',
+                    path=path, draft_id=draft['id'])
+        before = dict(saves=[seed], drafts=[draft], files=[dict(id=file_id, path=path, hash=draft['base_hash'], deleted=0)],
+                      outbox=[])
+        intent = dict(state='prepared', operation_id='22222222-2222-4222-8222-222222222222', draft_id=draft['id'],
+                      path=path, content=updated.decode(), error='FILESYSTEM_ERROR', file_id=file_id,
+                      expected=draft['base_hash'], generation=2)
+        failed = dict(saves=[seed.copy(), intent], drafts=[dict(draft, content=updated.decode(), generation=2)],
+                      files=deepcopy(before['files']), outbox=[],
+                      operations=[dict(operation_id=intent['operation_id'], state='pending', result=None)],
+                      journal=[dict(operation_id=intent['operation_id'], state='pending', file_id=file_id,
+                                    path=path, expected=draft['base_hash'])],
+                      payloads=[dict(operation_id=intent['operation_id'], hash=hashlib.sha256(updated).hexdigest(),
+                                     size=len(updated))])
         return before, failed
 
     def test_real_file_error_contract_keeps_original_id_payload_and_pending_journal(self):
         before, failed = self.pending_fixture()
         self.assertEqual(original_pending(before, failed), failed['saves'][1])
+
+    def test_failed_save_binds_the_original_path_draft_and_pending_journal(self):
+        before, failed = self.pending_fixture()
+        for table, field, value in (
+            ('saves', 'draft_id', 'wrong-draft'), ('saves', 'path', 'other.md'),
+            ('drafts', 'file_id', 'wrong-file'), ('drafts', 'base_hash', '0' * 64),
+            ('journal', 'file_id', 'wrong-file'), ('journal', 'path', 'other.md'),
+            ('journal', 'expected', '0' * 64), ('operations', 'result', '{}'),
+        ):
+            bad = deepcopy(failed)
+            bad[table][-1][field] = value
+            with self.subTest(table=table, field=field), self.assertRaises(RuntimeError):
+                original_pending(before, bad)
 
     def test_database_full_or_changed_content_does_not_prove_original_file_ENOSPC(self):
         before, failed = self.pending_fixture()

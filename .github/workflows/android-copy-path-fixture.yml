@@ -11,6 +11,9 @@ on:
       - scripts/android-runtime-tests/ReleaseSyncCopyPathLocalEntryCheck.java
       - scripts/android_auth_fixture.py
       - scripts/android_atomic_probe.py
+      - scripts/android_storage_probe.py
+      - scripts/test_android_storage_probe.py
+      - scripts/test_android_canvas_storage_probe.py
       - scripts/test_android_atomic_probe.py
       - scripts/android_release_observation.py
       - scripts/android_release_sync.py
@@ -85,3 +88,13 @@ jobs:
           AtomicContracts.test_cold_recovery_requires_the_live_original_file_and_acknowledged_draft
           AtomicContracts.test_replacement_operation_identity_and_duplicate_outbox_cannot_pass_recovery
           AtomicContracts.test_pending_journal_or_changed_native_revision_refuses_cold_completion
+      - name: Test original disk-full receipt identities
+        run: |
+          python -B scripts/test_android_storage_probe.py -v \
+            StorageBoundaries.test_real_file_error_contract_keeps_original_id_payload_and_pending_journal \
+            StorageBoundaries.test_failed_save_binds_the_original_path_draft_and_pending_journal \
+            StorageBoundaries.test_database_full_or_changed_content_does_not_prove_original_file_ENOSPC \
+            StorageBoundaries.test_missing_journal_payload_or_premature_outbox_is_not_recoverable_proof \
+            StorageBoundaries.test_changed_original_file_or_lost_durable_draft_refuses_recovery_claim
+          python -B scripts/test_android_canvas_storage_probe.py -v \
+            CanvasStorageBoundaries.test_exact_reviewed_canvas_bytes_bind_pending_native_cas_and_spool_hash

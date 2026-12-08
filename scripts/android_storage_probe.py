@@ -79,25 +79,34 @@ def mount_identity(raw, target, source):
 
 
 def original_pending(before, failed, original=ORIGINAL, updated=UPDATED):
-    require(len(before['saves']) == 1 and before['saves'][0]['state'] == 'committed', 'Original seed save is not unique')
+    require(len(before['saves']) == len(before['files']) == len(before['drafts']) == 1
+            and before['saves'][0]['state'] == 'committed', 'Original seed save is not unique')
+    seed, file, prior = before['saves'][0], before['files'][0], before['drafts'][0]
     pending = [s for s in failed['saves'] if s['state'] == 'prepared']
     require(len(failed['saves']) == 2 and len(pending) == 1 and pending[0]['content'].encode() == updated
             and pending[0]['error'] == 'FILESYSTEM_ERROR', 'Actual failed original save was not preserved')
     intent = pending[0]
-    require(len(failed['drafts']) == len(failed['files']) == 1
-            and failed['saves'][0] == before['saves'][0]
-            and failed['drafts'][0]['id'] == before['drafts'][0]['id']
-            and failed['drafts'][0]['content'].encode() == updated
-            and failed['drafts'][0]['generation'] == intent['generation']
-            and failed['drafts'][0]['saved_generation'] == before['drafts'][0]['saved_generation']
-            and failed['files'] == before['files'] and failed['outbox'] == before['outbox'],
+    require(len(failed['drafts']) == 1 and failed['files'] == before['files']
+            and failed['outbox'] == before['outbox'] and failed['saves'][0] == seed,
             'File ENOSPC changed the original saved metadata or lost its actual durable draft')
-    require(intent['file_id'] == before['drafts'][0]['file_id'] and intent['expected'] == hashlib.sha256(original).hexdigest()
-            and intent['generation'] > before['drafts'][0]['saved_generation'], 'Failed intent replaced the original file or generation')
+    draft = failed['drafts'][0]
+    original_hash = hashlib.sha256(original).hexdigest()
+    require(file['deleted'] == 0 and file['hash'] == original_hash
+            and seed['operation_id'] != intent['operation_id']
+            and file['id'] == prior['file_id'] == draft['file_id'] == intent['file_id']
+            and file['path'] == seed['path'] == prior['path'] == draft['path'] == intent['path']
+            and seed['draft_id'] == prior['id'] == draft['id'] == intent['draft_id']
+            and prior['base_hash'] == draft['base_hash'] == intent['expected'] == original_hash
+            and draft['content'].encode() == updated
+            and draft['generation'] == intent['generation'] > draft['saved_generation'] == prior['saved_generation'],
+            'Failed intent replaced the original file or generation')
     rows = [r for r in failed['operations'] if r['operation_id'] == intent['operation_id']]
     journal = [r for r in failed['journal'] if r['operation_id'] == intent['operation_id']]
     payload = [r for r in failed['payloads'] if r['operation_id'] == intent['operation_id']]
     require(len(rows) == len(journal) == len(payload) == 1 and rows[0]['state'] == journal[0]['state'] == 'pending'
+            and rows[0]['result'] is None
+            and (journal[0]['file_id'], journal[0]['path'], journal[0]['expected']) ==
+                (intent['file_id'], intent['path'], original_hash)
             and payload[0]['hash'] == hashlib.sha256(updated).hexdigest() and payload[0]['size'] == len(updated)
             and not any(r['operation_id'] == intent['operation_id'] for r in failed['outbox']),
             'File ENOSPC did not retain the original accepted journal outside its filesystem')

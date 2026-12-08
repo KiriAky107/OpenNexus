@@ -1,9 +1,8 @@
 """Canvas-only contracts and workflow admission, not an executed ENOSPC claim."""
 from copy import deepcopy
 from pathlib import Path
-import hashlib,json,unittest
+import json,unittest
 from unittest.mock import Mock,patch
-import yaml
 import android_storage_probe as subject
 import test_android_storage_probe as storage_fixtures
 from android_workflow_gate import admitted
@@ -24,10 +23,8 @@ class CanvasStorageBoundaries(unittest.TestCase):
                 subject.validate_canvas_draft(ORIGINAL,json.dumps(wrong).encode())
 
     def test_exact_reviewed_canvas_bytes_bind_pending_native_cas_and_spool_hash(self):
-        before,failed=storage_fixtures.StorageBoundaries().pending_fixture();raw=updated();digest=hashlib.sha256(raw).hexdigest()
-        before['files'][0]['hash']=hashlib.sha256(ORIGINAL).hexdigest()
-        failed['files']=deepcopy(before['files']);failed['saves'][1].update(content=raw.decode(),expected=hashlib.sha256(ORIGINAL).hexdigest())
-        failed['drafts'][0]['content']=raw.decode();failed['payloads'][0].update(hash=digest,size=len(raw))
+        raw=updated()
+        before,failed=storage_fixtures.StorageBoundaries().pending_fixture(subject.CANVAS_NOTE,ORIGINAL,raw)
         self.assertEqual(subject.original_pending(before,failed,ORIGINAL,raw),failed['saves'][1])
         with self.assertRaises(RuntimeError):subject.original_pending(before,failed)
         wrong=deepcopy(failed);wrong['payloads'][0]['hash']='0'*64
@@ -39,6 +36,7 @@ class CanvasStorageBoundaries(unittest.TestCase):
         probe.shell.assert_not_called();probe.device.assert_not_called()
 
     def test_workflow_admits_only_reused_runtime_and_no_new_apk_or_desktop(self):
+        import yaml
         root=Path(__file__).resolve().parents[1];workflow=yaml.load((root/'.github/workflows/android.yml').read_text('utf-8'),Loader=yaml.BaseLoader)
         scope='canvas-storage-recovery'
         for job in ('debug-apk','desktop-startup','desktop-pair','android-desktop-pair'):
