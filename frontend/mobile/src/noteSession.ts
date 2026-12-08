@@ -149,20 +149,26 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     if (!c || !id || state.saving) return
     state.saving = true; clearError()
     return enqueue(async () => {
+      let receivedResult = false
       try {
-        // Always observe the original before an explicit original-content retry/cancel.
+        // Only a still-prepared original accepts an explicit retry or cancellation.
         let result = await rpc<SaveIntent>({ kind: 'observe_save', operation_id: id })
-        if (result.state !== 'committed') result = await rpc<SaveIntent>({ kind: action, operation_id: id })
+        if (result.state === 'prepared') result = await rpc<SaveIntent>({ kind: action, operation_id: id })
+        receivedResult = true
         if (current(c)) {
           state.pendingSave = result.state === 'prepared' ? result : null
           state.unknownSave = result.state === 'prepared'
           if (result.state === 'committed') state.savedGeneration = result.generation
+          if (result.state === 'rejected') reportError(result.error ?? 'SAVE_REQUIRES_REVIEW')
         }
         await refresh(c)
       } catch (error) {
         fail(c, error)
-        if (current(c)) state.unknownSave = !knownRejection.has(errorCode(error))
-        if (knownRejection.has(errorCode(error))) await refresh(c).catch(() => undefined)
+        if (!receivedResult) {
+          const rejected = knownRejection.has(errorCode(error))
+          if (current(c)) state.unknownSave = !rejected
+          if (rejected) await refresh(c).catch(() => undefined)
+        }
         throw error
       }
       finally { if (current(c)) state.saving = false }

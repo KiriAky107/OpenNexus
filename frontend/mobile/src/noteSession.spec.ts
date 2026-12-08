@@ -103,6 +103,50 @@ describe('mobile editor persistence and request ownership', () => {
     expect(s.state.unknownSave).toBe(false); expect(s.state.savedGeneration).toBe(2)
   })
 
+  it.each(['retryOriginal', 'cancelOriginal'] as const)(
+    'keeps later input and never sends %s for an original rejected by an external edit',
+    async action => {
+      const initial = view()
+      const frozen = intent(initial.draft, 'frozen before the external edit')
+      const pending = { ...initial, pending_save: frozen }
+      const { s, rpc } = session(async request => {
+        if (request.kind === 'open_draft') return pending
+        if (request.kind === 'observe_save') return { ...frozen, state: 'rejected', error: 'REVISION_CONFLICT' }
+        if (request.kind === 'draft_status') return initial
+        throw Error(`Unexpected ${request.kind}`)
+      })
+      await s.openDraft('a')
+      s.edit('newer typing')
+      await s[action]()
+      expect(rpc.mock.calls.map(([request]) => request)).toEqual([
+        { kind: 'open_draft', draft_id: 'a' },
+        { kind: 'observe_save', operation_id: 'original-save-id' },
+        { kind: 'draft_status', draft_id: 'a' },
+      ])
+      expect(s.state.pendingSave).toBeNull()
+      expect(s.state.unknownSave).toBe(false)
+      expect(s.state.error).toBe('REVISION_CONFLICT')
+      expect(s.state.content).toBe('newer typing')
+      expect(s.state.savedGeneration).toBe(0)
+    },
+  )
+
+  it('keeps a known cancellation when refreshing the draft fails', async () => {
+    const initial = view(), frozen = intent(initial.draft, 'cancelled original')
+    const { s, rpc } = session(async request => {
+      if (request.kind === 'open_draft') return { ...initial, pending_save: frozen }
+      if (request.kind === 'observe_save') return { ...frozen, state: 'cancelled' }
+      if (request.kind === 'draft_status') throw Error('MOBILE_HOST_INTERRUPTED')
+      throw Error(`Unexpected ${request.kind}`)
+    })
+    await s.openDraft('a')
+    await expect(s.retryOriginal()).rejects.toThrow('MOBILE_HOST_INTERRUPTED')
+    expect(rpc.mock.calls.map(([r]) => r.kind)).toEqual(['open_draft', 'observe_save', 'draft_status'])
+    expect(s.state.pendingSave).toBeNull()
+    expect(s.state.unknownSave).toBe(false)
+    expect(s.state.savedGeneration).toBe(0)
+  })
+
   it('serializes opening requests and ignores an earlier failed navigation', async () => {
     const first = deferred<DraftView>()
     const { s, rpc } = session(async request => {

@@ -1,0 +1,35 @@
+name: Android editor save recovery
+
+on:
+  push:
+    branches: [feat/android-sync-foreground]
+    paths:
+      - .github/workflows/android-editor-save-recovery.yml
+      - frontend/mobile/src/noteSession.ts
+      - frontend/mobile/src/noteSession.spec.ts
+      - frontend/mobile/src/canvasSession.spec.ts
+
+permissions:
+  contents: read
+
+jobs:
+  editor-save-recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - run: corepack enable
+      - run: corepack prepare pnpm@10.28.0 --activate
+      - run: pnpm install --frozen-lockfile
+      - name: Test Markdown and Canvas save recovery
+        run: >-
+          pnpm test --maxWorkers=1 --no-cache
+          mobile/src/noteSession.spec.ts mobile/src/canvasSession.spec.ts
