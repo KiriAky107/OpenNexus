@@ -5,6 +5,8 @@ on:
     branches: [feat/android-sync-foreground]
     paths:
       - .github/workflows/android-editor-save-recovery.yml
+      - frontend/mobile/src/App.vue
+      - frontend/mobile/src/AppOffline.spec.ts
       - frontend/mobile/src/noteSession.ts
       - frontend/mobile/src/noteSession.spec.ts
       - frontend/mobile/src/canvasSession.spec.ts
@@ -32,4 +34,4 @@ jobs:
       - name: Test Markdown and Canvas save recovery
         run: >-
           pnpm test --maxWorkers=1 --no-cache
-          mobile/src/noteSession.spec.ts mobile/src/canvasSession.spec.ts
+          mobile/src/AppOffline.spec.ts mobile/src/noteSession.spec.ts mobile/src/canvasSession.spec.ts

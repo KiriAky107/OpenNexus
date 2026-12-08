@@ -15,7 +15,7 @@ let wrapper: VueWrapper | undefined
 let doc: NoteDocument, draft: Draft, pending: SaveIntent | null, mutation: MutationIntent | null, present: boolean
 let image: ImageIntent | null
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
-const snapshot = (): DraftView => clone({ draft, current: draft.file_id && present ? doc : null, current_error: null, pending_save: pending, pending_mutation: mutation?.state === 'prepared' ? mutation : null, pending_image: image?.state === 'prepared' ? image : null })
+const snapshot = (): DraftView => clone({ draft, current: draft.file_id && present ? doc : null, current_error: draft.file_id && !present ? 'FILE_NOT_FOUND' : null, pending_save: pending, pending_mutation: mutation?.state === 'prepared' ? mutation : null, pending_image: image?.state === 'prepared' ? image : null })
 async function api(request: MobileRequest): Promise<unknown> {
   switch (request.kind) {
     case 'list_notes': return { items: present ? [clone(doc)] : [], total: present ? 1 : 0, directories: [], unsearched_large_notes: 0 }
@@ -145,6 +145,37 @@ it('wires real editor bytes through draft persistence and the original frozen sa
   expect(wrapper!.get('.save-status').text()).toBe('Saved')
   expect(doc.content).toBe('original\r\n中文 😀\r\nmore')
   expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'apply_save').map(([r]) => r)).toEqual([{ kind: 'apply_save', operation_id: 'original-native-save' }])
+})
+
+it.each(['missing', 'moved', 'replaced'])('offers a new note when the original save target is %s', async (target) => {
+  draft = { ...draft, content: 'retained draft', generation: 1 }
+  if (target === 'missing') present = false
+  if (target === 'moved') doc = { ...doc, path: 'moved.md' }
+  if (target === 'replaced') doc = { ...doc, file_id: 'file-b' }
+  const original = clone(doc)
+  await start()
+  await wrapper!.get('button[title="Recover drafts"]').trigger('click')
+  await flushPromises()
+  await wrapper!.get('.notes-page .note-row').trigger('click')
+  await flushPromises()
+
+  const feedback = wrapper!.get('.save-target-feedback')
+  expect(feedback.text()).toContain('no longer available')
+  expect((button('Save').element as HTMLButtonElement).disabled).toBe(true)
+  await button('Save').trigger('click')
+  expect(host.mobileRequest.mock.calls.some(([request]) => request.kind === 'prepare_save' || request.kind === 'apply_save')).toBe(false)
+
+  const view = EditorView.findFromDOM(wrapper!.get('.cm-editor').element as HTMLElement)!
+  view.dispatch({ changes: { from: view.state.doc.length, insert: ' with new edits' } })
+  await feedback.get('button').trigger('click')
+  await wrapper!.get('.mobile-dialog input').setValue('Recovered')
+  await button('Create and edit').trigger('click')
+  await flushPromises()
+  expect(host.mobileRequest.mock.calls.filter(([request]) => request.kind === 'create_draft').map(([request]) => request)).toEqual([
+    { kind: 'create_draft', path: 'Recovered.md', content: 'retained draft with new edits' },
+  ])
+  expect(doc).toEqual(original)
+  expect(wrapper!.find('.save-target-feedback').exists()).toBe(false)
 })
 
 it('preserves a frozen deletion across an accessible dialog language switch', async () => {

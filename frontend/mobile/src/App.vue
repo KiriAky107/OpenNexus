@@ -68,6 +68,13 @@ const status = computed(() => session.state.composing ? copy.value.input : sessi
   : session.state.persistedGeneration >= session.state.generation ? copy.value.draftKept : copy.value.unkept)
 const total = computed(() => tab.value === 'notes' ? notePage.value.total : tab.value === 'drafts' ? draftPage.value.total : pendingPage.value.total)
 const current = computed(() => session.state.view?.current ?? null)
+const unavailableSaveTarget = computed(() => {
+  const view = session.state.view
+  if (!view?.draft.file_id) return false
+  if (view.current_error === 'FILE_NOT_FOUND' || session.state.error === 'FILE_IDENTITY_CHANGED') return true
+  const target = view.current
+  return target !== null && (target.file_id !== view.draft.file_id || target.path !== view.draft.path)
+})
 const documentKey = () => session.state.view ? `${session.state.view.draft.id}:${session.state.view.draft.edit_session}` : ''
 watch(documentKey, () => { images.bind(); imageSelection = null; preview.value = false; canvasFieldsPending.value = false })
 const basename = (path: string) => path.split('/').at(-1) || path
@@ -196,7 +203,10 @@ async function changeEditorMode(mode: string) {
   if (disposed || owner!==documentKey() || revision!==modeRevision || session.state.error || session.state.composing || dialog.value || exportOpen.value) return
   preview.value=false;editorMode.value=mode as 'source'|'wysiwyg'
 }
-async function save() { await runEditor(async () => { await session.save(); await load() }) }
+async function save() {
+  if (unavailableSaveTarget.value) return
+  await runEditor(async () => { await session.save(); await load() })
+}
 function undo() { if (isCanvas.value) canvas.value?.undo(); else editor.value?.undo() }
 function redo() { if (isCanvas.value) canvas.value?.redo(); else editor.value?.redo() }
 function selectImage() {
@@ -405,7 +415,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
     </main>
 
     <main v-else-if="session.state.view" class="editor-page" :aria-busy="session.state.loading">
-      <EditorToolbar touch :modes="isCanvas ? [] : [{id:'wysiwyg',label:t('写作','Writing')},{id:'source',label:t('源码','Source')}]" :mode="editorMode" @mode="changeEditorMode" :status-text="status" :status-kind="session.state.unknownSave ? 'conflict' : dirty ? 'dirty' : 'saved'" :save-label="session.state.saving ? copy.saving : copy.save" :can-save="!navigationBusy && dirty && !session.state.saving && !session.state.composing && !session.state.pendingSave && !session.state.unknownSave && !imageBlocked && !canvasFieldsPending" @save="save">
+      <EditorToolbar touch :modes="isCanvas ? [] : [{id:'wysiwyg',label:t('写作','Writing')},{id:'source',label:t('源码','Source')}]" :mode="editorMode" @mode="changeEditorMode" :status-text="status" :status-kind="session.state.unknownSave ? 'conflict' : dirty ? 'dirty' : 'saved'" :save-label="session.state.saving ? copy.saving : copy.save" :can-save="!navigationBusy && !unavailableSaveTarget && dirty && !session.state.saving && !session.state.composing && !session.state.pendingSave && !session.state.unknownSave && !imageBlocked && !canvasFieldsPending" @save="save">
         <template #actions>
         <button class="button-secondary" :disabled="preview || session.state.composing || Boolean(dialog) || imageBlocked" @click="undo">{{ copy.undo }}</button>
         <button class="button-secondary" :disabled="preview || session.state.composing || Boolean(dialog) || imageBlocked" @click="redo">{{ copy.redo }}</button>
@@ -430,9 +440,13 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
           <div class="button-row"><button class="quiet" :disabled="images.state.busy" @click="images.check">{{ copy.check }}</button><button v-if="images.state.pending" :disabled="images.state.busy" @click="images.retry">{{ copy.retryOriginal }}</button><button v-if="images.state.pending" class="quiet" :disabled="images.state.busy" @click="images.cancel">{{ copy.cancelOriginal }}</button></div>
         </template>
       </section>
-      <section v-if="session.state.error" class="feedback" role="alert">
+      <section v-if="unavailableSaveTarget" class="feedback save-target-feedback" role="status">
+        <p>{{ copy.missing }}</p>
+        <button class="quiet" :disabled="session.state.composing || session.state.saving || imageBlocked || canvasFieldsPending" @click="openPath('copy')">{{ copy.copy }}</button>
+      </section>
+      <section v-if="session.state.error && (!unavailableSaveTarget || session.state.error !== 'FILE_IDENTITY_CHANGED')" class="feedback" role="alert">
         <p>{{ displayError(session.state.error) }}</p><small>{{ session.state.error }}</small>
-        <div class="button-row"><button class="quiet" @click="runEditor(session.flush)">{{ copy.retryDraft }}</button><button class="quiet" @click="openPath('copy')">{{ copy.copy }}</button></div>
+        <div class="button-row"><button class="quiet" @click="runEditor(session.flush)">{{ copy.retryDraft }}</button><button v-if="!unavailableSaveTarget" class="quiet" @click="openPath('copy')">{{ copy.copy }}</button></div>
       </section>
       <section v-if="session.state.pendingSave || session.state.unknownSave" class="feedback">
         <p>{{ copy.resultPending }}</p>
@@ -444,7 +458,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
         </div>
       </section>
       <details v-if="session.state.error === 'REVISION_CONFLICT' && current" class="feedback"><summary>{{ copy.currentVersion }}</summary><pre>{{ current.content }}</pre><button class="quiet" @click="openPath('copy')">{{ copy.copy }}</button></details>
-      <p v-if="session.state.view.current_error" class="feedback">{{ copy.missing }}</p>
+      <p v-if="session.state.view.current_error && !unavailableSaveTarget" class="feedback">{{ copy.missing }}</p>
       <MobileCanvas v-if="isCanvas" :key="documentKey()" ref="canvas" :model-value="session.state.content" :language="language"
         :read-only="Boolean(dialog) || exportOpen || actionBusy || imageBlocked || navigationBusy" @update:model-value="session.edit" @composition-start="session.compositionStart"
         @composition-end="session.compositionEnd" @error="session.reportError" @image="selectImage" @validation="pending => canvasFieldsPending = pending" @link="href => dialog = { kind: 'link', href, busy: false, error: '' }" />
