@@ -10,6 +10,8 @@ on:
       - scripts/android-runtime/RuntimeProbe.java
       - scripts/android-runtime-tests/ReleaseSyncCopyPathLocalEntryCheck.java
       - scripts/android_auth_fixture.py
+      - scripts/android_atomic_probe.py
+      - scripts/test_android_atomic_probe.py
       - scripts/android_release_observation.py
       - scripts/android_release_sync.py
       - scripts/android_release_sync_image.py
@@ -76,3 +78,10 @@ jobs:
         run: >-
           python -B scripts/test_android_release_sync.py -v
           ReleaseSyncChecks.test_incoming_needs_actual_applied_inbox_and_original_heads_not_just_offered_sequence
+      - name: Test original save recovery receipts
+        run: >-
+          python -B scripts/test_android_atomic_probe.py -v
+          AtomicContracts.test_cold_same_original_operation_and_one_receipt_outbox
+          AtomicContracts.test_cold_recovery_requires_the_live_original_file_and_acknowledged_draft
+          AtomicContracts.test_replacement_operation_identity_and_duplicate_outbox_cannot_pass_recovery
+          AtomicContracts.test_pending_journal_or_changed_native_revision_refuses_cold_completion

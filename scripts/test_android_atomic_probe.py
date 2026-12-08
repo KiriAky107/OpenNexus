@@ -17,7 +17,8 @@ class AtomicContracts(unittest.TestCase):
         saved=dict(operation_id=old,state='committed',file_id=None,path=NOTE,content=ORIGINAL.decode(),expected='',generation=1,error=None,draft_id='own')
         original_result=dict(file_id=file_id,path=NOTE,hash=digest(ORIGINAL),revision=1,deleted=False)
         before={'saves':[saved],'files':[dict(id=file_id,path=NOTE,hash=digest(ORIGINAL),revision=1,deleted=0)],
-            'drafts':[dict(id='own',file_id=file_id,content=ORIGINAL.decode(),generation=1,saved_generation=1)],
+            'drafts':[dict(id='own',file_id=file_id,path=NOTE,base_hash=digest(ORIGINAL),
+                content=ORIGINAL.decode(),generation=1,saved_generation=1)],
             'outbox':[dict(operation_id=old,file_id=file_id,path=NOTE,hash=digest(ORIGINAL),revision=1,operation='put',state='pending')],
             'operations':[dict(operation_id=old,fingerprint='a'*64,state='committed',result=json.dumps(original_result))],
             'journal':[],'payloads':[dict(operation_id=old,hash=digest(ORIGINAL),size=len(ORIGINAL))]}
@@ -26,7 +27,8 @@ class AtomicContracts(unittest.TestCase):
         held['operations'].append(dict(operation_id=new,fingerprint='b'*64,state='pending',result=None))
         held['journal'].append(dict(operation_id=new,file_id=file_id,path=NOTE,expected=digest(ORIGINAL),state='pending'))
         held['payloads'].append(dict(operation_id=new,hash=digest(UPDATED),size=len(UPDATED)))
-        cold=deepcopy(held);cold['saves'][1].update(state='committed');cold['drafts'][0]['saved_generation']=2
+        cold=deepcopy(held);cold['saves'][1].update(state='committed')
+        cold['drafts'][0].update(saved_generation=2,base_hash=digest(UPDATED))
         cold['files'][0].update(hash=digest(UPDATED),revision=2);cold['journal']=[]
         result=dict(original_result,hash=digest(UPDATED),revision=2);cold['operations'][1].update(state='committed',result=json.dumps(result))
         cold['outbox'].append(dict(before['outbox'][0],operation_id=new,hash=digest(UPDATED),revision=2))
@@ -89,6 +91,22 @@ class AtomicContracts(unittest.TestCase):
     def test_cold_same_original_operation_and_one_receipt_outbox(self):
         before,held,cold=self.fixture();value=recovered(before,held,cold)
         self.assertEqual(value['operation_id'],held['saves'][1]['operation_id']);self.assertEqual(value['fingerprint'],'b'*64)
+    def test_cold_recovery_requires_the_live_original_file_and_acknowledged_draft(self):
+        before,held,cold=self.fixture()
+        for table,field,value in (
+            ('files','path','other.md'),('files','deleted',1),
+            ('drafts','path','other.md'),('drafts','id','other-draft'),('drafts','file_id','other-file'),
+            ('drafts','base_hash',digest(ORIGINAL)),('drafts','content',ORIGINAL.decode()),
+        ):
+            changed=deepcopy(cold);changed[table][0][field]=value
+            with self.subTest(table=table,field=field),self.assertRaisesRegex(RuntimeError,'ATOMIC_RECOVERY_FILE_OR_GENERATION'):
+                recovered(before,held,changed)
+        changed=deepcopy(cold)
+        result=json.loads(changed['operations'][1]['result'])
+        changed['operations'][1]['result']=json.dumps(dict(result,deleted=True))
+        with self.assertRaisesRegex(RuntimeError,'ATOMIC_RECOVERY_ONE_ORIGINAL_OUTBOX'):
+            recovered(before,held,changed)
+
     def test_replacement_operation_identity_and_duplicate_outbox_cannot_pass_recovery(self):
         before,held,cold=self.fixture()
         for table,key,value in [('saves','operation_id','44444444-4444-4444-8444-444444444444'),('operations','fingerprint','c'*64)]:

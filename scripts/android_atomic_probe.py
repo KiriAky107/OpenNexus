@@ -127,10 +127,15 @@ def recovered(before,held,cold):
     original=pending(before,held);identity=original['operation_id']
     require(len(cold['saves'])==2 and cold['saves'][0]==held['saves'][0]
         and cold['saves'][1]==dict(original,state='committed',error=None),'ATOMIC_RECOVERY_REPLACED_INTENT')
-    require(not cold['journal'] and len(cold['files'])==len(cold['drafts'])==1 and len(cold['outbox'])==2
-        and cold['files'][0]['id']==original['file_id'] and cold['files'][0]['hash']==digest(UPDATED)
-        and cold['files'][0]['revision']==before['files'][0]['revision']+1
-        and cold['drafts'][0]['generation']==cold['drafts'][0]['saved_generation']==original['generation'],
+    require(not cold['journal'] and len(cold['files'])==len(cold['drafts'])==1 and len(cold['outbox'])==2,
+        'ATOMIC_RECOVERY_FILE_OR_GENERATION')
+    file,draft=cold['files'][0],cold['drafts'][0]
+    expected_hash=digest(UPDATED)
+    require(file['id']==original['file_id'] and file['path']==original['path'] and file['deleted']==0
+        and file['hash']==expected_hash and file['revision']==before['files'][0]['revision']+1
+        and draft['id']==original['draft_id'] and draft['file_id']==file['id'] and draft['path']==file['path']
+        and draft['base_hash']==expected_hash and draft['content']==original['content']
+        and draft['generation']==draft['saved_generation']==original['generation'],
         'ATOMIC_RECOVERY_FILE_OR_GENERATION')
     old={r['operation_id']:r for r in held['operations']};new={r['operation_id']:r for r in cold['operations']}
     require(set(old)==set(new) and all(new[k]==v for k,v in old.items() if k!=identity)
@@ -138,8 +143,9 @@ def recovered(before,held,cold):
         'ATOMIC_RECOVERY_ORIGINAL_RECEIPT')
     result=json.loads(new[identity]['result']);rows=[v for v in cold['outbox'] if v['operation_id']==identity]
     require(len(rows)==1 and result['file_id']==rows[0]['file_id']==original['file_id']
-        and result['hash']==rows[0]['hash']==digest(UPDATED) and result['path']==rows[0]['path']==NOTE
-        and rows[0]['operation']=='put' and result['revision']==rows[0]['revision']==cold['files'][0]['revision']
+        and result['hash']==rows[0]['hash']==expected_hash and result['path']==rows[0]['path']==file['path']
+        and result['deleted'] is False and rows[0]['operation']=='put'
+        and result['revision']==rows[0]['revision']==file['revision']
         and all(v in cold['outbox'] for v in before['outbox']),'ATOMIC_RECOVERY_ONE_ORIGINAL_OUTBOX')
     return {'operation_id':identity,'fingerprint':new[identity]['fingerprint'],'file_id':original['file_id']}
 
