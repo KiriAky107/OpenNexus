@@ -475,14 +475,14 @@ impl DraftStore {
 
     pub fn cancel_save(&mut self, ws: &Workspace, operation_id: &str) -> Result<SaveIntent> {
         let observed = self.observe_save(ws, operation_id)?;
-        if observed.state == "committed" {
+        if observed.state != "prepared" {
             return Ok(observed);
         }
         if ws.operation(operation_id)?.is_some() {
             return Err(HostError::new("OPERATION_RECOVERY_REQUIRED"));
         }
         self.db.execute(
-            "UPDATE save_intents SET state='cancelled' WHERE operation_id=?1",
+            "UPDATE save_intents SET state='cancelled' WHERE operation_id=?1 AND state='prepared'",
             [operation_id],
         )?;
         self.intent(operation_id)
@@ -500,7 +500,13 @@ impl DraftStore {
         let new_file_id = match (ws.operation(operation_id)?, &intent.file_id) {
             (None, Some(file_id)) => {
                 ws.tree()?;
-                if ws.path_for_id(file_id)? != intent.path {
+                if !ws.entry(&intent.path)?.is_some_and(|entry| {
+                    !entry.deleted && !entry.is_folder && &entry.file_id == file_id
+                }) {
+                    self.db.execute(
+                        "UPDATE save_intents SET state='rejected',error='FILE_IDENTITY_CHANGED' WHERE operation_id=?1 AND state='prepared'",
+                        [operation_id],
+                    )?;
                     return Err(HostError::new("FILE_IDENTITY_CHANGED"));
                 }
                 None

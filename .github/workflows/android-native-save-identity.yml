@@ -1,0 +1,36 @@
+name: Android native save identity
+
+on:
+  push:
+    branches: [feat/android-sync-foreground]
+    paths:
+      - .github/workflows/android-native-save-identity.yml
+      - frontend/src-tauri/src/mobile_drafts.rs
+      - frontend/src-tauri/src/mobile_workspace.rs
+
+permissions:
+  contents: read
+
+jobs:
+  native-save-identity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: '2'
+    defaults:
+      run:
+        working-directory: frontend/src-tauri
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test that a frozen save cannot overwrite a moved or replaced file
+        shell: bash
+        run: |
+          set -euo pipefail
+          result=$(cargo test --lib --no-default-features --locked \
+            mobile_workspace::tests::stale_mobile_save_rejects_moved_or_replaced_file_and_keeps_later_draft \
+            -- --exact --nocapture)
+          printf '%s\n' "$result"
+          grep -Fq '1 passed; 0 failed; 0 ignored' <<< "$result"

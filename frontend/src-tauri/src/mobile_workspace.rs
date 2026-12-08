@@ -719,6 +719,129 @@ mod tests {
     }
 
     #[test]
+    fn stale_mobile_save_rejects_moved_or_replaced_file_and_keeps_later_draft() {
+        for moved in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut engine = MobileWorkspace::open(temp.path()).unwrap();
+            let original = engine
+                .workspace
+                .write("a.md", "", b"saved original\r\n", "local")
+                .unwrap();
+            let opened = engine
+                .dispatch(MobileRequest::OpenNote {
+                    file_id: original.file_id.clone(),
+                })
+                .unwrap();
+            let draft: Draft = serde_json::from_value(opened["draft"].clone()).unwrap();
+            let persist = |generation, content: &str| MobileRequest::PersistDraft {
+                draft_id: draft.id.clone(),
+                edit_session: draft.edit_session.clone(),
+                generation,
+                content: content.into(),
+            };
+            engine
+                .dispatch(persist(draft.generation + 1, "frozen pending content"))
+                .unwrap();
+            let prepared = engine
+                .dispatch(MobileRequest::PrepareSave {
+                    draft_id: draft.id.clone(),
+                    edit_session: draft.edit_session.clone(),
+                    generation: draft.generation + 1,
+                })
+                .unwrap();
+            let operation_id = prepared["operation_id"].as_str().unwrap().to_owned();
+            engine
+                .dispatch(persist(draft.generation + 2, "later local draft"))
+                .unwrap();
+
+            let protected_path = if moved {
+                engine
+                    .workspace
+                    .rename("a.md", "moved.md", &original.hash)
+                    .unwrap();
+                "moved.md"
+            } else {
+                engine.workspace.delete("a.md", &original.hash).unwrap();
+                let replacement = engine
+                    .workspace
+                    .write_with_identity(
+                        "a.md",
+                        "",
+                        b"saved original\r\n",
+                        "local",
+                        &uuid::Uuid::new_v4().to_string(),
+                        Some(&uuid::Uuid::new_v4().to_string()),
+                    )
+                    .unwrap();
+                assert_ne!(replacement.file_id, original.file_id);
+                "a.md"
+            };
+            let before = engine.workspace.read(protected_path).unwrap();
+            let outbox_before: i64 = engine
+                .workspace
+                .db
+                .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+                .unwrap();
+
+            let reopened = engine
+                .dispatch(MobileRequest::OpenDraft {
+                    draft_id: draft.id.clone(),
+                })
+                .unwrap();
+            assert_eq!(reopened["pending_save"], prepared);
+            assert_eq!(reopened["draft"]["content"], "later local draft");
+            assert_eq!(
+                engine
+                    .dispatch(MobileRequest::ApplySave {
+                        operation_id: operation_id.clone()
+                    })
+                    .unwrap_err()
+                    .code,
+                "FILE_IDENTITY_CHANGED"
+            );
+            let rejected = engine
+                .dispatch(MobileRequest::ObserveSave {
+                    operation_id: operation_id.clone(),
+                })
+                .unwrap();
+            assert_eq!(rejected["operation_id"], operation_id);
+            assert_eq!(rejected["state"], "rejected");
+            assert_eq!(rejected["error"], "FILE_IDENTITY_CHANGED");
+            assert_eq!(rejected["content"], "frozen pending content");
+            assert_eq!(
+                engine
+                    .dispatch(MobileRequest::CancelSave {
+                        operation_id: operation_id.clone()
+                    })
+                    .unwrap(),
+                rejected
+            );
+
+            let retained = engine
+                .dispatch(MobileRequest::DraftStatus { draft_id: draft.id })
+                .unwrap();
+            assert!(retained["pending_save"].is_null());
+            assert_eq!(retained["draft"]["content"], "later local draft");
+            assert_eq!(
+                retained["draft"]["saved_generation"],
+                draft.saved_generation
+            );
+            assert_eq!(retained["draft"]["base_hash"], original.hash);
+            assert!(engine.workspace.operation(&operation_id).unwrap().is_none());
+            let after = engine.workspace.read(protected_path).unwrap();
+            assert_eq!(after.entry.file_id, before.entry.file_id);
+            assert_eq!(after.content, before.content);
+            let outbox_after: i64 = engine
+                .workspace
+                .db
+                .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(outbox_after, outbox_before);
+            assert_eq!(engine.workspace.root.join("a.md").exists(), !moved);
+        }
+    }
+
+    #[test]
     fn typed_mobile_requests_deny_extra_roots_unknown_methods_and_private_paths() {
         assert!(serde_json::from_value::<MobileRequest>(
             json!({"kind":"create_draft","path":"a.md","root":"C:/user"})
