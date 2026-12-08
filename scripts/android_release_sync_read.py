@@ -91,7 +91,7 @@ class ReleaseSyncRead(ReleaseSync):
             receipt=peer.publish(label,path,body);receipts.append(receipt);atomic_json(self.output/(label+'-receipt.json'),receipt)
         self.phase('cycle-incoming','download-cycle')
         incoming,content=self.download_snapshot('downloaded',True);provider=self.sync_provider('downloaded')
-        validate_incoming(receipts,provider,associated['native'],incoming['native'],login['device_id'])
+        validate_incoming(receipts,provider,associated['native'],incoming,login['device_id'])
         require(content=={PEER[0]:PEER_NOTE,PEER[1]:PEER_CANVAS,ASSET:IMAGE_BYTES} and not incoming['all_clean_drafts'],
                 'RELEASE_SYNC_READ_ACTUAL_DOWNLOAD_BYTES')
         before=incoming;read_pids=[]

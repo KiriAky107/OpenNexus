@@ -90,10 +90,15 @@ def validate_upload(provider, projection, device):
     return latest
 
 
-def validate_incoming(receipts, provider, before, after, device):
+def validate_incoming(receipts, provider, before, projection, device):
+    after = projection['native']
     require(len(receipts) == 3 and {v['path'] for v in receipts} == set(PEER + (ASSET,))
-            and len({v['operation_id'] for v in receipts}) == 3, 'RELEASE_SYNC_PEER_ORIGINAL_SET')
-    require(after['binding']['id'] == before['binding']['id'] and after['binding']['cursor'] == provider['vault']['sequence']
+            and len({v['operation_id'] for v in receipts}) == len({v['file_id'] for v in receipts}) == 3,
+            'RELEASE_SYNC_PEER_ORIGINAL_SET')
+    require({k: v for k, v in after['binding'].items() if k != 'cursor'} ==
+            {k: v for k, v in before['binding'].items() if k != 'cursor'}
+            and after['binding']['remote_vault'] == provider['vault']['id']
+            and after['binding']['cursor'] == provider['vault']['sequence']
             and not after['conflicts'] and all(after[k] == before[k] for k in ('jobs', 'attempts', 'issuers', 'association', 'outbox')),
             'RELEASE_SYNC_INCOMING_CHANGED_ORIGINAL_UPLOADS')
     for receipt in receipts:
@@ -101,13 +106,20 @@ def validate_incoming(receipts, provider, before, after, device):
         inbox = [v for v in after['inbox'] if v['sequence'] == receipt['sequence']]
         head = [v for v in after['heads'] if v['file_id'] == receipt['file_id']]
         require(receipt['vault_id'] == provider['vault']['id'] and receipt['device_id'] != device
+                and receipt['operation'] == 'put' and receipt['base_revision'] == 0
+                and before['binding']['cursor'] < receipt['sequence'] <= after['binding']['cursor']
                 and len(remote) == len(inbox) == len(head) == 1 and inbox[0]['state'] == 'applied'
-                and all(remote[0][k] == receipt[k] for k in ('file_id', 'path', 'hash', 'size', 'sequence', 'device_id', 'fingerprint')),
+                and all(remote[0][k] == receipt[k] for k in
+                        ('file_id', 'base_revision', 'path', 'operation', 'hash', 'size', 'sequence', 'device_id', 'fingerprint')),
                 'RELEASE_SYNC_PEER_PROVIDER_OR_APPLY_MISSING')
         original = json.loads(inbox[0]['revision'])
         require(all(original[k] == receipt[k] for k in ('operation_id', 'file_id', 'base_revision', 'path', 'operation', 'hash', 'size', 'sequence', 'vault_id'))
                 and head[0] == dict(file_id=receipt['file_id'], revision=receipt['sequence'], path=receipt['path'], hash=receipt['hash']),
                 'RELEASE_SYNC_PEER_ORIGINAL_INBOX_OR_HEAD_CHANGED')
+        files = [row for row in projection['files'] if row['path'] == receipt['path']]
+        require(len(files) == 1 and files[0]['id'] == receipt['file_id'] and files[0]['deleted'] == 0
+                and files[0]['hash'] == projection['raw_sha256'].get('vault/' + receipt['path']) == receipt['hash'],
+                'RELEASE_SYNC_PEER_MATERIALIZED_FILE_CHANGED')
     require(all(v in after['heads'] for v in before['heads']) and all(v in after['inbox'] for v in before['inbox']),
             'RELEASE_SYNC_INCOMING_REPLACED_PRIOR_RECORDS')
     progress = {v['device_id']: v for v in provider['rows']['device_progress']}
@@ -217,7 +229,7 @@ class ReleaseSync(ReleaseAuth):
             atomic_json(self.output / (label + '-receipt.json'), receipt)
         self.phase('cycle-incoming', 'incoming-cycle')
         incoming, incoming_bytes = self.content_snapshot('incoming', True); provider = self.sync_provider('incoming')
-        validate_incoming(receipts, provider, uploaded['native'], incoming['native'], login['device_id'])
+        validate_incoming(receipts, provider, uploaded['native'], incoming, login['device_id'])
         require(incoming_bytes == {**original, PEER[0]: PEER_NOTE, PEER[1]: PEER_CANVAS, ASSET: IMAGE_BYTES}, 'RELEASE_SYNC_APPLIED_ORIGINAL_BYTES')
         self.phase('status', 'incoming-cold-read'); cold, cold_bytes = self.content_snapshot('incoming-cold', True)
         same_projection(incoming, cold)

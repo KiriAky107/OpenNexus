@@ -147,22 +147,39 @@ class ReleaseSyncChecks(unittest.TestCase):
             with self.subTest(mode=mode),self.assertRaises(RuntimeError):runtime.validate_upload(p,n,'android')
 
     def test_incoming_needs_actual_applied_inbox_and_original_heads_not_just_offered_sequence(self):
-        provider,projection=self.upload();before=projection['native'];after=deepcopy(before);after['binding']['cursor']=5
+        provider,projection=self.upload();before=projection['native'];before['binding']['cursor']=2
+        incoming=deepcopy(projection);after=incoming['native'];after['binding']['cursor']=5
+        incoming['files']=[]
         receipts=[]
         for i,path in enumerate(runtime.PEER+(runtime.ASSET,)):
             receipt=dict(operation_id='peer-'+str(i),file_id='peer-file-'+str(i),base_revision=0,path=path,operation='put',hash='c'*64,size=16,sequence=i+3,vault_id=VAULT,device_id='peer',fingerprint='b'*64)
             receipts.append(receipt);provider['rows']['revisions'].append(receipt)
             after['inbox'].append(dict(sequence=i+3,state='applied',revision=json.dumps({k:v for k,v in receipt.items() if k not in ('device_id','fingerprint')})))
             after['heads'].append(dict(file_id=receipt['file_id'],revision=i+3,path=path,hash=receipt['hash']))
+            incoming['files'].append(dict(id=receipt['file_id'],path=path,hash=receipt['hash'],deleted=0))
+            incoming['raw_sha256']['vault/'+path]=receipt['hash']
         provider['vault']['sequence']=5;provider['rows']['device_progress']=[dict(device_id='android',offered_sequence=5)]
-        runtime.validate_incoming(receipts,provider,before,after,'android')
+        runtime.validate_incoming(receipts,provider,before,incoming,'android')
         for mode in ('not-applied','wrong-ID','changed-prior','missing-head'):
             changed=deepcopy(after)
             if mode=='not-applied':changed['inbox'][0]['state']='pending'
             if mode=='wrong-ID':original=json.loads(changed['inbox'][0]['revision']);original['operation_id']='other';changed['inbox'][0]['revision']=json.dumps(original)
             if mode=='changed-prior':changed['attempts'][0]['attempts']=2
             if mode=='missing-head':changed['heads'].pop()
-            with self.subTest(mode=mode),self.assertRaises(RuntimeError):runtime.validate_incoming(receipts,provider,before,changed,'android')
+            with self.subTest(mode=mode),self.assertRaises(RuntimeError):
+                runtime.validate_incoming(receipts,provider,before,dict(incoming,native=changed),'android')
+        attachment=next(i for i,row in enumerate(incoming['files']) if row['path']==runtime.ASSET)
+        for mode in ('wrong-file-id','tombstone','missing-bytes','wrong-bytes','changed-vault','old-window'):
+            changed=deepcopy(incoming)
+            prior=deepcopy(before)
+            if mode=='wrong-file-id':changed['files'][attachment]['id']='other'
+            if mode=='tombstone':changed['files'][attachment]['deleted']=1
+            if mode=='missing-bytes':del changed['raw_sha256']['vault/'+runtime.ASSET]
+            if mode=='wrong-bytes':changed['raw_sha256']['vault/'+runtime.ASSET]='d'*64
+            if mode=='changed-vault':changed['native']['binding']['remote_vault']='other'
+            if mode=='old-window':prior['binding']['cursor']=5
+            with self.subTest(mode=mode),self.assertRaises(RuntimeError):
+                runtime.validate_incoming(receipts,provider,prior,changed,'android')
 
     def test_frozen_association_cannot_switch_original_auth_or_setup_identity(self):
         prepared=dict(vault=dict(vault_id=VAULT),device_id='setup')

@@ -46,7 +46,7 @@ class ReleaseSyncImage(ReleaseSyncRead):
             receipt=peer.publish(label,path,body);receipts.append(receipt);atomic_json(self.output/(label+'-receipt.json'),receipt)
         self.phase('cycle-incoming','image-download')
         incoming,content=self.download_snapshot('downloaded',True);provider=self.sync_provider('downloaded')
-        validate_incoming(receipts,provider,associated['native'],incoming['native'],login['device_id'])
+        validate_incoming(receipts,provider,associated['native'],incoming,login['device_id'])
         require(content=={PEER[0]:PEER_NOTE,PEER[1]:PEER_CANVAS,ASSET:IMAGE_BYTES} and not incoming['all_clean_drafts'],
             'SYNC_IMAGE_ACTUAL_NEW_DOWNLOAD_BYTES')
         image=self.phase(PHASE,'canvas-image')

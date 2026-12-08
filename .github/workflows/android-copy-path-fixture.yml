@@ -11,6 +11,11 @@ on:
       - scripts/android-runtime-tests/ReleaseSyncCopyPathLocalEntryCheck.java
       - scripts/android_auth_fixture.py
       - scripts/android_release_observation.py
+      - scripts/android_release_sync.py
+      - scripts/android_release_sync_image.py
+      - scripts/android_release_sync_mutations.py
+      - scripts/android_release_sync_read.py
+      - scripts/test_android_release_sync.py
       - scripts/android_release_sync_copy_path.py
       - scripts/android_release_sync_copy_path_snapshot.py
       - scripts/android_release_sync_quota_snapshot.py
@@ -67,3 +72,7 @@ jobs:
           InitialSyncBoundaries.test_incoming_peer_must_preserve_vault_scope_and_actual_distinct_device_progress
           InitialSyncBoundaries.test_peer_generated_pages_cannot_substitute_for_original_native_inbox_apply
           InitialSyncBoundaries.test_original_delete_requires_actual_tombstone_and_native_empty_hash_head
+      - name: Test signed incoming file and attachment identities
+        run: >-
+          python -B scripts/test_android_release_sync.py -v
+          ReleaseSyncChecks.test_incoming_needs_actual_applied_inbox_and_original_heads_not_just_offered_sequence

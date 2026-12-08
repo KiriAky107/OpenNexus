@@ -124,7 +124,7 @@ class ReleaseSyncMutations(ReleaseSyncRead):
             receipt=peer.publish(label,path,bodies[path]);receipts.append(receipt);atomic_json(self.output/(label+'-receipt.json'),receipt)
         self.phase('cycle-incoming','mutation-download')
         downloaded,content=self.mutation_snapshot('downloaded','downloaded');provider=self.sync_provider('downloaded')
-        validate_incoming(receipts,provider,associated['native'],downloaded['native'],login['device_id'])
+        validate_incoming(receipts,provider,associated['native'],downloaded,login['device_id'])
         require(content==bodies,'RELEASE_SYNC_MUTATION_INITIAL_BYTES')
         for path,body in bodies.items():
             remote=read_original_object(setup.endpoint,prepared['vault']['vault_id'],hashlib.sha256(body).hexdigest(),setup.session()['access_token'])
