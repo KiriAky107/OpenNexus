@@ -58,12 +58,23 @@ mod tests {
     use zeroize::Zeroizing;
 
     fn origin(responses: Vec<(u16, Value)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        origin_bytes(
+            responses
+                .into_iter()
+                .map(|(status, body)| (status, serde_json::to_vec(&body).unwrap()))
+                .collect(),
+        )
+    }
+
+    fn origin_bytes(
+        responses: Vec<(u16, Vec<u8>)>,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         listener.set_nonblocking(true).unwrap();
         let thread = std::thread::spawn(move || {
             let mut requests = Vec::new();
-            for (status, body) in responses {
+            for (status, data) in responses {
                 let deadline = Instant::now() + Duration::from_secs(8);
                 let mut stream = loop {
                     match listener.accept() {
@@ -99,7 +110,6 @@ mod tests {
                 // Consume the request body before closing so a TCP reset cannot discard the reply.
                 stream.read_exact(&mut vec![0; body_length]).unwrap();
                 requests.push(request);
-                let data = serde_json::to_vec(&body).unwrap();
                 write!(stream,"HTTP/1.1 {status} Test response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",data.len()).unwrap();
                 stream.write_all(&data).unwrap();
             }
@@ -168,6 +178,98 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_attachment_download_preserves_the_frozen_window_and_original_job() {
+        let attachment = b"original attachment\r\n\x00\xff";
+        let digest = crate::workspace::hash(attachment);
+        let path = format!("attachments/{}/{}.bin", &digest[..2], digest);
+        let revision = json!({
+            "vault_id":"remote","sequence":1,"file_id":"remote-attachment-01",
+            "base_revision":0,"path":path,"operation":"put","hash":digest,
+            "size":attachment.len(),"operation_id":uuid::Uuid::new_v4().to_string()
+        });
+        let page = serde_json::to_vec(&json!({"boundary":1,"items":[revision]})).unwrap();
+        let object_request = format!("GET /sync/v1/vaults/remote/objects/{digest} ");
+        let (endpoint, server) = origin_bytes(vec![
+            (200, serde_json::to_vec(&handshake()).unwrap()),
+            (200, page.clone()),
+            (503, b"unavailable".to_vec()),
+            (200, page),
+            (200, attachment.to_vec()),
+        ]);
+        let root = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::open(root.path()).unwrap();
+        ws.write("original.md", "", b"local original\r\n", "local")
+            .unwrap();
+        let binding = ws.sync_bind_empty(&endpoint, "remote", "account").unwrap();
+        let pending = serde_json::to_value(ws.sync_next(&binding.id).unwrap().unwrap()).unwrap();
+        let workspace = Arc::new(Mutex::new(ws));
+        let client =
+            || SyncClient::new(&endpoint, Zeroizing::new("owned-test-only".into()), true).unwrap();
+        let assert_pending = |ws: &Workspace| -> crate::workspace::Result<()> {
+            assert_eq!(
+                serde_json::to_value(ws.sync_next(&binding.id)?.unwrap()).unwrap(),
+                pending
+            );
+            assert!(ws.sync_attempts(&binding.id)?.is_empty());
+            assert_eq!(
+                std::fs::read(ws.root.join("original.md"))?,
+                b"local original\r\n"
+            );
+            Ok(())
+        };
+
+        let error = run(client(), &workspace, &binding, Arc::new(|_| {}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "SYNC_DOWNLOAD_FAILED");
+        assert_eq!(error.status, 503);
+        workspace
+            .access(|ws| {
+                assert_eq!(ws.sync_binding()?.unwrap().cursor, 0);
+                assert_eq!(ws.sync_boundary(&binding.id)?, Some(1));
+                assert!(!ws.root.join(&path).exists());
+                assert!(!ws.sync_spool(&digest)?.exists());
+                let observed: i64 = ws.db.query_row(
+                    "SELECT (SELECT COUNT(*) FROM sync_inbox WHERE binding=?1) +
+                            (SELECT COUNT(*) FROM sync_heads WHERE binding=?1)",
+                    [&binding.id],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(observed, 0);
+                assert_pending(ws)
+            })
+            .unwrap();
+
+        assert_eq!(client().pull_page(&workspace, &binding).await.unwrap(), 1);
+        workspace
+            .access(|ws| {
+                assert_eq!(ws.sync_binding()?.unwrap().cursor, 1);
+                assert_eq!(ws.sync_boundary(&binding.id)?, None);
+                assert_eq!(std::fs::read(ws.root.join(&path))?, attachment);
+                assert_eq!(std::fs::read(ws.sync_spool(&digest)?)?, attachment);
+                assert_eq!(ws.path_for_id(revision["file_id"].as_str().unwrap())?, path);
+                let (encoded, state): (String, String) = ws.db.query_row(
+                    "SELECT revision,state FROM sync_inbox WHERE binding=?1 AND sequence=1",
+                    [&binding.id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                assert_eq!(serde_json::from_str::<Value>(&encoded).unwrap(), revision);
+                assert_eq!(state, "applied");
+                assert_pending(ws)
+            })
+            .unwrap();
+
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 5);
+        assert!(requests.iter().all(|request| request.starts_with("GET ")));
+        assert!(requests[1].starts_with("GET /sync/v1/vaults/remote/changes?cursor=0&limit=100 "));
+        assert!(requests[2].starts_with(&object_request));
+        assert!(requests[3]
+            .starts_with("GET /sync/v1/vaults/remote/changes?cursor=0&limit=100&boundary=1 "));
+        assert!(requests[4].starts_with(&object_request));
     }
 
     #[tokio::test]
