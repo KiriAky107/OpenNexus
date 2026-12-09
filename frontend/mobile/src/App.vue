@@ -81,7 +81,7 @@ const basename = (path: string) => path.split('/').at(-1) || path
 const parent = (path: string) => path.split('/').slice(0, -1).join('/')
 const fileNodes = computed<FileNode[]>(() => [
   ...notePage.value.directories.map(path => ({ id: `folder:${path}`, name: basename(path), path, type: 'folder' as const })),
-  ...notePage.value.items.map(entry => ({ id: entry.file_id, name: basename(entry.path), path: entry.path, type: 'file' as const })),
+  ...notePage.value.items.map(entry => ({ id: entry.file_id, name: entry.path, path: entry.path, type: 'file' as const })),
 ])
 const navigationGroups = computed(() => [
   { key: 'knowledge', label: t('知识与学习', 'Knowledge'), items: [

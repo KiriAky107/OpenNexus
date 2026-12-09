@@ -26,6 +26,7 @@ select option:checked { background: var(--color-accent-soft); color: var(--color
 .mobile-files .sidebar-header strong { flex: 1; }
 .mobile-files .sidebar-content { flex: 1; min-height: 0; overflow: auto; padding: 8px; }
 .android-workspace .mobile-files .tree-node { min-height: 44px; }
+.android-workspace .mobile-files .tree-node .name { white-space: normal; overflow-wrap: anywhere; }
 .mobile-files .sidebar-content > p { padding: 12px; font-size: var(--font-size-sm); color: var(--color-text-secondary); }
 .mobile-files .icon-btn { min-width: 44px; min-height: 44px; padding: 4px; display: grid; place-items: center; background: transparent; color: var(--color-text-secondary); }
 .file-search { display: flex; gap: 6px; padding: 8px; }

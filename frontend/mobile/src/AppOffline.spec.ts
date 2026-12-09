@@ -230,6 +230,36 @@ it('creates a recoverable draft without claiming the Markdown file is saved', as
   expect(host.mobileRequest.mock.calls.some(([r]) => r.kind === 'apply_save')).toBe(false)
 })
 
+it('shows the directory of each same-name search result and opens the selected file ID', async () => {
+  const hits = [
+    { ...doc, file_id: 'file-a', path: 'First/shared.md', content: '# Shared\r\nFirst original' },
+    { ...doc, file_id: 'file-b', path: 'Second/shared.md', content: '# Shared\r\nSecond original' },
+  ]
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    if (request.kind === 'list_notes' && request.query === 'shared') {
+      return { items: hits, total: hits.length, directories: [], unsearched_large_notes: 0 }
+    }
+    if (request.kind === 'open_note') {
+      const selected = hits.find(hit => hit.file_id === request.file_id)
+      if (!selected) throw Error('Unexpected requested file')
+      doc = clone(selected)
+      draft = { ...draft, file_id: doc.file_id, path: doc.path, content: doc.content }
+      return snapshot()
+    }
+    return api(request)
+  })
+  await start()
+  await wrapper!.get('.file-search input').setValue('shared')
+  await wrapper!.get('.file-search').trigger('submit')
+  await flushPromises()
+  expect(wrapper!.get('.tree-node[aria-label="First/shared.md"]').text()).toContain('First/shared.md')
+  const second = wrapper!.get('.tree-node[aria-label="Second/shared.md"]')
+  expect(second.text()).toContain('Second/shared.md')
+  await second.trigger('click'); await flushPromises()
+  expect(host.mobileRequest.mock.calls.filter(([request]) => request.kind === 'open_note')).toEqual([[{ kind: 'open_note', file_id: 'file-b' }]])
+  expect(wrapper!.get('.cm-editor').text()).toContain('Second original')
+})
+
 it('does not let an earlier failed search overwrite the current results', async () => {
   let rejectOld!: (reason: Error) => void
   const old = new Promise<unknown>((_, reject) => { rejectOld = reject })
