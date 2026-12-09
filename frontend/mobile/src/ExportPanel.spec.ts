@@ -50,6 +50,36 @@ it('recovers a lost output reply by reading its original delivery without a seco
   expect(host.mobileRequest.mock.calls.filter(([r])=>r.kind==='prepare_export')).toHaveLength(1)
 })
 
+it('shows newly confirmed delivery before allowing an explicit new location', async () => {
+  await start(); await freeze()
+  delivered = { ticket: receipt.ticket, delivery_id: 'original-output-attempt', state: 'saved', sha256: receipt.sha256, size: receipt.size }
+  await button('Choose save location').trigger('click'); await flushPromises()
+  expect(host.mobileSaveExport).not.toHaveBeenCalled()
+  expect(wrapper!.text()).toContain('Saved file bytes verified')
+  expect(wrapper!.text()).toContain('original-output-attempt')
+  await button('Save original snapshot at a new location').trigger('click'); await flushPromises()
+  expect(host.mobileSaveExport).toHaveBeenCalledExactlyOnceWith(receipt.ticket)
+})
+
+it('checks the latest attempt after a new-location save loses its reply', async () => {
+  await start(); await freeze()
+  await button('Choose save location').trigger('click'); await flushPromises()
+  host.mobileSaveExport.mockImplementationOnce(async () => {
+    delivered = { ticket: receipt.ticket, delivery_id: 'new-location-attempt', state: 'saved', sha256: receipt.sha256, size: receipt.size }
+    throw Error('MOBILE_EXPORT_RESULT_UNKNOWN')
+  })
+  host.mobileExportDelivery.mockImplementation(async (_ticket, deliveryId) => (
+    deliveryId === 'original-output-attempt' ? { ...delivered, delivery_id: deliveryId } : structuredClone(delivered)
+  ))
+  await button('Save original snapshot at a new location').trigger('click'); await flushPromises()
+  expect(wrapper!.text()).toContain('The save result needs checking.')
+  expect((button('Choose save location').element as HTMLButtonElement).disabled).toBe(true)
+  await button('Check original result').trigger('click'); await flushPromises()
+  expect(host.mobileExportDelivery).toHaveBeenLastCalledWith(receipt.ticket, undefined)
+  expect(wrapper!.text()).toContain('new-location-attempt')
+  expect(host.mobileSaveExport).toHaveBeenCalledTimes(2)
+})
+
 it('finds a sealed snapshot after losing preparation acknowledgement without preparing another ZIP',async()=>{
   host.mobileRequest.mockImplementation(async(request:MobileRequest)=>{
     if(request.kind==='list_exports')return {items:structuredClone(prepared),total:prepared.length}

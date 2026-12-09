@@ -51,14 +51,19 @@ async function check() {
   })
 }
 async function save() {
-  const original=snapshot.value;if (!original || checking.value) return
+  const original = snapshot.value, reviewed = delivery.value
+  if (!original || !reviewed || checking.value) return
   await perform(async current => {
-    // Preserve an unknown original before asking for an explicitly new destination.
-    const observed=await mobileExportDelivery(original.ticket,delivery.value?.delivery_id)
+    const observed = await mobileExportDelivery(original.ticket, reviewed.delivery_id)
     if (!current()) return
-    delivery.value=observed
-    const result=await mobileSaveExport(original.ticket)
-    if (current()) delivery.value=result
+    delivery.value = observed
+    if (observed.state !== reviewed.state || observed.delivery_id !== reviewed.delivery_id) return
+
+    // Until the picker replies, a result check must look up this ticket's latest attempt.
+    checking.value = true
+    delivery.value = null
+    const result = await mobileSaveExport(original.ticket)
+    if (current()) { delivery.value = result; checking.value = false }
   })
 }
 async function turn(delta: number) { await perform(async () => { offset.value=Math.max(0,offset.value+20*delta);await load() }) }
