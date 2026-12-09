@@ -1,4 +1,5 @@
 import { reactive } from 'vue'
+import { rebaseImportedImages } from './mobileMarkdown'
 import { mobileRequest } from './native'
 import type { Draft, DraftView, ImageIntent, NativeRequest, SaveIntent } from './types'
 
@@ -6,7 +7,7 @@ export function errorCode(error: unknown): string {
   return error instanceof Error ? error.message : typeof error === 'string' ? error : 'MOBILE_OPERATION_FAILED'
 }
 
-interface Capture { epoch: number; id: string; session: string; generation: number; content: string }
+interface Capture { epoch: number; id: string; session: string; path: string; generation: number; content: string }
 const knownRejection = new Set(['REVISION_CONFLICT', 'INVALID_OPERATION', 'UNSAFE_PATH', 'FILE_IDENTITY_CHANGED', 'SAVE_REQUIRES_REVIEW', 'DRAFT_SESSION_CHANGED', 'DRAFT_GENERATION_CONFLICT', 'PENDING_SAVE_REQUIRES_REVIEW', 'CANVAS_INVALID', 'CANVAS_TOO_LARGE', 'CANVAS_TOO_COMPLEX'])
 
 export function createNoteSession(rpc: NativeRequest = mobileRequest) {
@@ -26,7 +27,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   }
   function capture(): Capture | null {
     const draft = state.view?.draft
-    return draft ? { epoch, id: draft.id, session: draft.edit_session, generation: state.generation, content: state.content } : null
+    return draft ? { epoch, id: draft.id, session: draft.edit_session, path: draft.path, generation: state.generation, content: state.content } : null
   }
   function current(c: Capture): boolean {
     const view = state.view
@@ -194,7 +195,10 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       await flush().catch(error => {
         if (!['DRAFT_SESSION_CHANGED', 'DRAFT_NOT_FOUND'].includes(errorCode(error))) throw error
       })
-      const view = await enqueue(() => rpc<DraftView>({ kind: 'create_draft', path, content: c.content }))
+      const content = /\.canvas$/i.test(c.path)
+        ? c.content
+        : rebaseImportedImages(c.content, c.path, path) ?? c.content
+      const view = await enqueue(() => rpc<DraftView>({ kind: 'create_draft', path, content }))
       if (current(c) && request === navigation) applyView(view)
     } catch (error) { fail(c, error); throw error }
     finally { if (!disposed && request === navigation) state.loading = false }

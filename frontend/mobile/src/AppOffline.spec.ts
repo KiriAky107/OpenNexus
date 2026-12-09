@@ -178,6 +178,36 @@ it.each(['missing', 'moved', 'replaced'])('offers a new note when the original s
   expect(wrapper!.find('.save-target-feedback').exists()).toBe(false)
 })
 
+it('preserves an imported image when recovering a Markdown draft to another folder', async () => {
+  const asset = `attachments/ab/ab${'c'.repeat(62)}.png`
+  const originalAttachment = `![imported](${asset})`
+  const literal = '`' + `![literal](${asset})` + '`'
+  const original = [originalAttachment, literal, '[ordinary link](other.md)'].join('\n\n')
+  draft = { ...draft, content: original, generation: 1 }
+  present = false
+  await start()
+  await wrapper!.get('button[title="Recover drafts"]').trigger('click')
+  await flushPromises()
+  await wrapper!.get('.notes-page .note-row').trigger('click')
+  await flushPromises()
+
+  const view = EditorView.findFromDOM(wrapper!.get('.cm-editor').element as HTMLElement)!
+  view.dispatch({ changes: { from: view.state.doc.length, insert: '\n\nLatest edit' } })
+  await wrapper!.get('.save-target-feedback button').trigger('click')
+  await wrapper!.get('.mobile-dialog input').setValue('Recovered/Recovered')
+  await button('Create and edit').trigger('click')
+  await flushPromises()
+
+  const latest = original + '\n\nLatest edit'
+  expect(host.mobileRequest.mock.calls.filter(([request]) => request.kind === 'persist_draft').at(-1)?.[0]).toMatchObject({
+    draft_id: 'draft-a', content: latest,
+  })
+  expect(host.mobileRequest.mock.calls.filter(([request]) => request.kind === 'create_draft').map(([request]) => request)).toEqual([
+    { kind: 'create_draft', path: 'Recovered/Recovered.md', content: latest.replace(originalAttachment, `![imported](../${asset})`) },
+  ])
+  expect(host.mobileRequest.mock.calls.some(([request]) => request.kind === 'apply_save')).toBe(false)
+})
+
 it('preserves a frozen deletion across an accessible dialog language switch', async () => {
   await start(); await open(); await wrapper!.get('.file-actions summary').trigger('click')
   await button('Delete').trigger('click'); await flushPromises()

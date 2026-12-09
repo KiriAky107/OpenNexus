@@ -21,7 +21,7 @@ export function renderMobileMarkdown(content: string): string {
 
 const importedImagePath = /^\/attachments\/([0-9a-f]{2})\/(\1[0-9a-f]{62})\.(png|jpg|gif|webp)$/
 
-/** Update legacy Android import links in the document being moved. */
+/** Preserve references to imported images when a note changes directories. */
 export function rebaseImportedImages(content: string, source: string, destination: string): string | undefined {
   const sourcePrefix = '../'.repeat(source.split('/').length - 1)
   const destinationPrefix = '../'.repeat(destination.split('/').length - 1)
