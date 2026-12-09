@@ -79,10 +79,11 @@ const documentKey = () => session.state.view ? `${session.state.view.draft.id}:$
 watch(documentKey, () => { images.bind(); imageSelection = null; preview.value = false; canvasFieldsPending.value = false })
 const basename = (path: string) => path.split('/').at(-1) || path
 const parent = (path: string) => path.split('/').slice(0, -1).join('/')
-const fileNodes = computed<FileNode[]>(() => [
+const showNoteResults = computed(() => !loading.value && !listError.value)
+const fileNodes = computed<FileNode[]>(() => showNoteResults.value ? [
   ...notePage.value.directories.map(path => ({ id: `folder:${path}`, name: basename(path), path, type: 'folder' as const })),
   ...notePage.value.items.map(entry => ({ id: entry.file_id, name: entry.path, path: entry.path, type: 'file' as const })),
-])
+] : [])
 const navigationGroups = computed(() => [
   { key: 'knowledge', label: t('知识与学习', 'Knowledge'), items: [
     { name: 'workspace', icon: FolderOpened, label: t('工作区', 'Workspace') },
@@ -409,7 +410,20 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
       <aside class="secondary-sidebar mobile-files">
         <header class="sidebar-header"><strong>{{ t('文件', 'Files') }}</strong><button class="icon-btn" type="button" :disabled="!ready" :aria-label="copy.newNote" @click="openPath('create', 'markdown')">+</button><button class="icon-btn" type="button" :aria-label="copy.close" @click="secondaryOpen = false"><ControlIcon name="panelClose" /></button></header>
         <form v-if="ready" class="file-search" @submit.prevent="search"><input v-model="query" :aria-label="copy.search" :placeholder="copy.search" /><button class="button-secondary">{{ copy.find }}</button></form>
-        <div class="sidebar-content"><p v-if="!ready">{{ booting ? copy.checking : displayError(bootError) }}</p><template v-else><button v-if="directory" class="button-secondary" @click="enterDirectory(parent(directory))">../ {{ directory }}</button><FileTreeNode v-for="node in fileNodes" :key="node.id" :node="node" :active-path="session.state.view?.draft.path ?? null" @open="openTreeNode" /><p v-if="!fileNodes.length">{{ copy.noNotes }}</p><nav v-if="notePage.total > size" class="pagination"><button :disabled="offset === 0 || loading" @click="turnPage(-1)">{{ copy.previous }}</button><button :disabled="offset + size >= notePage.total || loading" @click="turnPage(1)">{{ copy.next }}</button></nav></template></div>
+        <div class="sidebar-content">
+          <p v-if="!ready">{{ booting ? copy.checking : displayError(bootError) }}</p>
+          <template v-else>
+            <button v-if="directory" class="button-secondary" @click="enterDirectory(parent(directory))">../ {{ directory }}</button>
+            <p v-if="loading" role="status">{{ copy.loading }}</p>
+            <p v-else-if="listError" role="alert">{{ displayError(listError) }}</p>
+            <template v-else>
+              <p v-if="notePage.unsearched_large_notes" class="muted">{{ copy.skipped }}</p>
+              <FileTreeNode v-for="node in fileNodes" :key="node.id" :node="node" :active-path="session.state.view?.draft.path ?? null" @open="openTreeNode" />
+              <p v-if="!fileNodes.length">{{ copy.noNotes }}</p>
+              <nav v-if="notePage.total > size" class="pagination"><button :disabled="offset === 0" @click="turnPage(-1)">{{ copy.previous }}</button><button :disabled="offset + size >= notePage.total" @click="turnPage(1)">{{ copy.next }}</button></nav>
+            </template>
+          </template>
+        </div>
       </aside>
     </template>
     <p v-if="themeError" class="theme-notice" role="status">{{ copy.themeNativeFailed }}<button class="quiet" @click="retryTheme">{{ copy.retry }}</button></p>
@@ -492,10 +506,12 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
       <template v-if="tab === 'notes'">
         <form class="search-row" @submit.prevent="search"><input v-model="query" :aria-label="copy.search" :placeholder="copy.search" /><button class="quiet" :disabled="loading">{{ copy.find }}</button></form>
         <nav class="directory-row" :aria-label="copy.path"><button class="quiet" @click="enterDirectory('')">{{ copy.root }}</button><button v-if="directory" class="quiet" @click="enterDirectory(parent(directory))">../</button><span>{{ directory }}</span></nav>
-        <button v-for="folder in notePage.directories" :key="folder" class="folder-row quiet" @click="enterDirectory(folder)">{{ basename(folder) }}/</button>
-        <p v-if="notePage.unsearched_large_notes" class="muted">{{ copy.skipped }}</p>
-        <button v-for="entry in notePage.items" :key="entry.file_id" class="note-row" data-note-row @click="openNote(entry)"><strong>{{ basename(entry.path) }}</strong><span>{{ entry.path }}</span></button>
-        <p v-if="!loading && !notePage.items.length" class="empty-message">{{ copy.noNotes }}</p>
+        <template v-if="showNoteResults">
+          <button v-for="folder in notePage.directories" :key="folder" class="folder-row quiet" @click="enterDirectory(folder)">{{ basename(folder) }}/</button>
+          <p v-if="notePage.unsearched_large_notes" class="muted">{{ copy.skipped }}</p>
+          <button v-for="entry in notePage.items" :key="entry.file_id" class="note-row" data-note-row @click="openNote(entry)"><strong>{{ basename(entry.path) }}</strong><span>{{ entry.path }}</span></button>
+          <p v-if="!notePage.items.length" class="empty-message">{{ copy.noNotes }}</p>
+        </template>
       </template>
       <template v-else-if="tab === 'drafts'">
         <button v-for="draft in draftPage.items" :key="draft.id" class="note-row" @click="openDraft(draft)"><strong>{{ draft.path }}</strong><span>{{ copy.draftKept }} · {{ number(draft.bytes) }} B</span></button>
@@ -506,7 +522,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
         <p v-if="!loading && !pendingPage.items.length" class="empty-message">{{ copy.noPending }}</p>
       </template>
       <p v-if="loading" role="status">{{ copy.loading }}</p>
-      <nav v-if="total > size" class="pagination" :aria-label="copy.notes"><button class="quiet" :disabled="offset === 0 || loading" @click="turnPage(-1)">{{ copy.previous }}</button><span>{{ number(offset + 1) }}–{{ number(Math.min(offset + size, total)) }} / {{ number(total) }}</span><button class="quiet" :disabled="offset + size >= total || loading" @click="turnPage(1)">{{ copy.next }}</button></nav>
+      <nav v-if="showNoteResults && total > size" class="pagination" :aria-label="copy.notes"><button class="quiet" :disabled="offset === 0 || loading" @click="turnPage(-1)">{{ copy.previous }}</button><span>{{ number(offset + 1) }}–{{ number(Math.min(offset + size, total)) }} / {{ number(total) }}</span><button class="quiet" :disabled="offset + size >= total || loading" @click="turnPage(1)">{{ copy.next }}</button></nav>
       <footer><p>{{ copy.storage }}</p><span>OpenNexus {{ version }}</span></footer>
     </main>
 

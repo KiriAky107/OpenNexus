@@ -260,6 +260,38 @@ it('shows the directory of each same-name search result and opens the selected f
   expect(wrapper!.get('.cm-editor').text()).toContain('Second original')
 })
 
+it('shows a failed sidebar search without leaving stale results openable', async () => {
+  let rejectSearch!: (reason: Error) => void
+  const pendingSearch = new Promise<unknown>((_, reject) => { rejectSearch = reject })
+  let recover = false
+  host.mobileRequest.mockImplementation((request: MobileRequest) => {
+    if (request.kind === 'list_notes' && request.query === 'new query') {
+      if (!recover) return pendingSearch
+      return Promise.resolve({ items: [{ ...doc, path: 'New/result.md' }], total: 1, directories: [], unsearched_large_notes: 1 })
+    }
+    return api(request)
+  })
+  await start(); await open()
+  await wrapper!.get('button[aria-label="Files"]').trigger('click')
+  const sidebar = wrapper!.get('.mobile-files')
+  expect(sidebar.find('.tree-node').exists()).toBe(true)
+  await sidebar.get('.file-search input').setValue('new query')
+  await sidebar.get('.file-search').trigger('submit')
+  expect(sidebar.find('.tree-node').exists()).toBe(false)
+  rejectSearch(Error('MOBILE_OPERATION_FAILED'))
+  await flushPromises()
+  expect(sidebar.find('[role="alert"]').exists()).toBe(true)
+  expect(sidebar.find('.tree-node').exists()).toBe(false)
+  expect(wrapper!.get('.cm-editor').text()).toContain('original')
+
+  recover = true
+  await sidebar.get('.file-search').trigger('submit'); await flushPromises()
+  expect(sidebar.find('[role="alert"]').exists()).toBe(false)
+  expect(sidebar.get('.tree-node[aria-label="New/result.md"]').text()).toContain('New/result.md')
+  expect(sidebar.text()).toContain('Large notes were searched by name only.')
+  expect(host.mobileRequest.mock.calls.filter(([request]) => request.kind === 'open_note')).toHaveLength(1)
+})
+
 it('does not let an earlier failed search overwrite the current results', async () => {
   let rejectOld!: (reason: Error) => void
   const old = new Promise<unknown>((_, reject) => { rejectOld = reject })
