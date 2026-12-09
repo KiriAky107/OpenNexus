@@ -255,7 +255,13 @@ function openPath(action: 'create' | 'copy', format: 'markdown' | 'canvas' = isC
   dialog.value = { kind: 'path', action, path: '', format, doc: null, busy: false, error: '' }
   void nextTick(() => pathInput.value?.focus())
 }
-function notePath(value: string, format: 'markdown' | 'canvas') { const path = value.trim(), suffix = format === 'canvas' ? '.canvas' : '.md'; return path.toLowerCase().endsWith(suffix) ? path : `${path}${suffix}` }
+function notePath(value: string, format: 'markdown' | 'canvas') {
+  const path = value.trim(), suffix = format === 'canvas' ? '.canvas' : '.md'
+  const withExtension = path.toLowerCase().endsWith(suffix) ? path : `${path}${suffix}`
+  // Match native path components for interior separators and dots. Keep root or parent markers for native validation.
+  const [first, ...parts] = withExtension.split('/')
+  return [first, ...parts.filter(part => part !== '' && part !== '.')].join('/')
+}
 async function reviewFile(action: 'rename' | 'delete') {
   const key = documentKey(), generation = session.state.generation, file = session.state.view?.draft.file_id
   if (!key || !file || dirty.value || session.state.composing || actionBusy.value) return

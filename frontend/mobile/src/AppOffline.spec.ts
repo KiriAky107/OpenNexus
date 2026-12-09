@@ -178,7 +178,7 @@ it.each(['missing', 'moved', 'replaced'])('offers a new note when the original s
   expect(wrapper!.find('.save-target-feedback').exists()).toBe(false)
 })
 
-it('preserves an imported image when recovering a Markdown draft to another folder', async () => {
+it.each(['Recovered/Recovered', 'Recovered//./Recovered'])('preserves an imported image when recovering a Markdown draft to %s', async (destination) => {
   const asset = `attachments/ab/ab${'c'.repeat(62)}.png`
   const originalAttachment = `![imported](${asset})`
   const literal = '`' + `![literal](${asset})` + '`'
@@ -194,7 +194,7 @@ it('preserves an imported image when recovering a Markdown draft to another fold
   const view = EditorView.findFromDOM(wrapper!.get('.cm-editor').element as HTMLElement)!
   view.dispatch({ changes: { from: view.state.doc.length, insert: '\n\nLatest edit' } })
   await wrapper!.get('.save-target-feedback button').trigger('click')
-  await wrapper!.get('.mobile-dialog input').setValue('Recovered/Recovered')
+  await wrapper!.get('.mobile-dialog input').setValue(destination)
   await button('Create and edit').trigger('click')
   await flushPromises()
 
