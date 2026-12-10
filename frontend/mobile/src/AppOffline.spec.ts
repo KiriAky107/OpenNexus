@@ -320,6 +320,37 @@ it('returns to the first search page when a refresh removes the final page', asy
   expect(offsets).toEqual([0, 20, 20, 0])
 })
 
+it('pages the file sidebar independently of the recovery draft list', async () => {
+  const notes = Array.from({ length: 21 }, (_, i) => ({ ...doc, file_id: `note-${i}`, path: `Note-${i}.md` }))
+  const drafts = Array.from({ length: 21 }, (_, i) => ({ ...draft, id: `draft-${i}`, path: `Draft-${i}.md`, bytes: 12 }))
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    if (request.kind === 'list_notes') {
+      return { items: notes.slice(request.offset, request.offset + request.limit), total: notes.length, directories: [], unsearched_large_notes: 0 }
+    }
+    if (request.kind === 'list_drafts') {
+      return { items: drafts.slice(request.offset, request.offset + request.limit), total: drafts.length }
+    }
+    return api(request)
+  })
+  await start()
+  await wrapper!.get('button[title="Recover drafts"]').trigger('click'); await flushPromises()
+  await wrapper!.get('button[aria-label="Files"]').trigger('click')
+  const sidebar = wrapper!.get('.mobile-files')
+  const library = wrapper!.get('.notes-page')
+  expect(sidebar.findAll('.tree-node')).toHaveLength(20)
+  expect(library.findAll('.note-row')).toHaveLength(20)
+
+  await sidebar.get('.pagination button:last-child').trigger('click'); await flushPromises()
+  expect(sidebar.findAll('.tree-node')).toHaveLength(1)
+  expect(sidebar.get('.tree-node').text()).toContain('Note-20.md')
+  expect(library.findAll('.note-row')).toHaveLength(20)
+
+  await library.get('.pagination button:last-child').trigger('click'); await flushPromises()
+  expect(library.findAll('.note-row')).toHaveLength(1)
+  expect(library.get('.note-row').text()).toContain('Draft-20.md')
+  expect(sidebar.get('.tree-node').text()).toContain('Note-20.md')
+})
+
 it('does not let an earlier failed search overwrite the current results', async () => {
   let rejectOld!: (reason: Error) => void
   const old = new Promise<unknown>((_, reject) => { rejectOld = reject })

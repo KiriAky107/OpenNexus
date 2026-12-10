@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { Brush, CircleCheck, Document, FolderOpened, Search } from '@element-plus/icons-vue'
 import WorkspaceFrame from '../../src/components/common/WorkspaceFrame.vue'
 import TitleBarFrame from '../../src/components/common/TitleBarFrame.vue'
@@ -56,7 +56,10 @@ const exportOpen = ref(false), exportAllowed = ref(false), externalAllowed = ref
 const exportPanel = ref<InstanceType<typeof ExportPanel>>()
 const navigationBusy = ref(false)
 let backListener: MobileBackListener | undefined, backRegistration: Promise<void> | undefined
-const tab = ref<'notes' | 'drafts' | 'pending'>('notes'), query = ref(''), directory = ref(''), offset = ref(0)
+type LibraryTab = 'notes' | 'drafts' | 'pending'
+const tab = ref<LibraryTab>('notes'), query = ref(''), directory = ref('')
+const pageOffsets = reactive({ notes: 0, drafts: 0, pending: 0 })
+const offset = computed(() => pageOffsets[tab.value])
 const notePage = ref<NotePage>({ items: [], total: 0, directories: [], unsearched_large_notes: 0 })
 const draftPage = ref<Page<DraftSummary>>({ items: [], total: 0 }), pendingPage = ref<Page<PendingOperation>>({ items: [], total: 0 })
 const loading = ref(false), listError = ref(''), notice = ref(''), actionBusy = ref(false)
@@ -123,23 +126,26 @@ const dialog = ref<PathDialog | MutationDialog | DiscardDialog | LinkDialog | nu
 watch(language, value => { appLocale.value = value; document.documentElement.lang = value; try { localStorage.setItem(languageKey, value) } catch { /* Session preference still works. */ } }, { immediate: true })
 
 async function load() {
-  const revision = ++listRevision, selected = tab.value, page = offset.value, q = query.value, folder = directory.value
+  const revision = ++listRevision, pages = { ...pageOffsets }, q = query.value, folder = directory.value
   loading.value = true; listError.value = ''
   if (!session.state.view) session.clearError()
   try {
     const [notes, drafts, pending] = await Promise.all([
-      mobileRequest<NotePage>({ kind: 'list_notes', offset: selected === 'notes' ? page : 0, limit: size, query: q, directory: folder }),
-      mobileRequest<Page<DraftSummary>>({ kind: 'list_drafts', offset: selected === 'drafts' ? page : 0, limit: size }),
-      mobileRequest<Page<PendingOperation>>({ kind: 'list_pending', offset: selected === 'pending' ? page : 0, limit: size }),
+      mobileRequest<NotePage>({ kind: 'list_notes', offset: pages.notes, limit: size, query: q, directory: folder }),
+      mobileRequest<Page<DraftSummary>>({ kind: 'list_drafts', offset: pages.drafts, limit: size }),
+      mobileRequest<Page<PendingOperation>>({ kind: 'list_pending', offset: pages.pending, limit: size }),
     ])
     if (disposed || revision !== listRevision) return
-    const selectedTotal = selected === 'notes' ? notes.total : selected === 'drafts' ? drafts.total : pending.total
-    if (page > 0 && page >= selectedTotal) {
-      offset.value = 0
-      if (selectedTotal > 0) {
-        await load()
-        return
+    let needsFirstPage = false
+    for (const [list, total] of [['notes', notes.total], ['drafts', drafts.total], ['pending', pending.total]] as const) {
+      if (pages[list] > 0 && pages[list] >= total) {
+        pageOffsets[list] = 0
+        needsFirstPage ||= total > 0
       }
+    }
+    if (needsFirstPage) {
+      await load()
+      return
     }
     notePage.value = notes; draftPage.value = drafts; pendingPage.value = pending
   } catch (error) { if (!disposed && revision === listRevision) listError.value = errorCode(error) }
@@ -161,10 +167,10 @@ async function boot() {
   } catch (error) { if (!disposed && revision === bootRevision) bootError.value = errorCode(error) }
   finally { if (!disposed && revision === bootRevision) booting.value = false }
 }
-function selectTab(value: typeof tab.value) { inspectionRevision++; tab.value = value; offset.value = 0; void load() }
-function enterDirectory(path: string) { inspectionRevision++; directory.value = path; query.value = ''; offset.value = 0; void load() }
-function search() { inspectionRevision++; offset.value = 0; void load() }
-function turnPage(delta: number) { inspectionRevision++; offset.value = Math.max(0,offset.value+delta*size); void load() }
+function selectTab(value: LibraryTab) { inspectionRevision++; tab.value = value; pageOffsets[value] = 0; void load() }
+function enterDirectory(path: string) { inspectionRevision++; directory.value = path; query.value = ''; pageOffsets.notes = 0; void load() }
+function search() { inspectionRevision++; pageOffsets.notes = 0; void load() }
+function turnPage(delta: number, list = tab.value) { inspectionRevision++; pageOffsets[list] = Math.max(0, pageOffsets[list] + delta * size); void load() }
 async function runEditor(action: () => Promise<unknown>) { try { await action() } catch { /* The session owns and scopes its feedback. */ } }
 async function closeEditor() { await session.close(); if (!disposed) await load() }
 async function leave() {
@@ -428,7 +434,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
               <p v-if="notePage.unsearched_large_notes" class="muted">{{ copy.skipped }}</p>
               <FileTreeNode v-for="node in fileNodes" :key="node.id" :node="node" :active-path="session.state.view?.draft.path ?? null" @open="openTreeNode" />
               <p v-if="!fileNodes.length">{{ copy.noNotes }}</p>
-              <nav v-if="notePage.total > size" class="pagination"><button :disabled="offset === 0" @click="turnPage(-1)">{{ copy.previous }}</button><button :disabled="offset + size >= notePage.total" @click="turnPage(1)">{{ copy.next }}</button></nav>
+              <nav v-if="notePage.total > size" class="pagination"><button :disabled="pageOffsets.notes === 0 || loading" @click="turnPage(-1, 'notes')">{{ copy.previous }}</button><button :disabled="pageOffsets.notes + size >= notePage.total || loading" @click="turnPage(1, 'notes')">{{ copy.next }}</button></nav>
             </template>
           </template>
         </div>
