@@ -22,20 +22,27 @@ async function perform(action: (current: () => boolean) => Promise<void>) {
   try { await action(current) } catch (cause) { if (current()) error.value = errorCode(cause) }
   finally { if (current()) busy.value = false }
 }
+function clearSnapshot() {
+  snapshot.value = null
+  delivery.value = null
+  checking.value = false
+}
 async function select(value: ExportReceipt) {
   await perform(async current => {
+    clearSnapshot()
     const original = await mobileRequest<ExportReceipt>({kind:'export_status',ticket:value.ticket})
     if (!current()) return
-    snapshot.value = original;delivery.value = null;checking.value = true
+    snapshot.value = original;checking.value = true
     const result = await mobileExportDelivery(original.ticket)
     if (current()) { delivery.value=result;checking.value=false }
   })
 }
 async function freeze() {
   await perform(async current => {
+    clearSnapshot()
     try {
       const result=await mobileRequest<ExportReceipt>({kind:'prepare_export'})
-      if (current()) { snapshot.value=result;delivery.value={ticket:result.ticket,state:'not_started'};checking.value=false }
+      if (current()) { snapshot.value=result;delivery.value={ticket:result.ticket,state:'not_started'} }
     } catch (cause) {
       // A lost preparation reply is recovered from the original sealed tickets, never auto-prepared again.
       await load();throw cause

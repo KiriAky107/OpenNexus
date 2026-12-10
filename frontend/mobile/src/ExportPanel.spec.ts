@@ -95,6 +95,56 @@ it('finds a sealed snapshot after losing preparation acknowledgement without pre
   expect(host.mobileRequest.mock.calls.filter(([r])=>r.kind==='prepare_export')).toHaveLength(1)
 })
 
+it('clears the previous save actions when a different snapshot cannot be opened', async () => {
+  const other = { ...receipt, ticket: 'other-sealed-ticket', filename: 'OpenNexus-content-other.zip' }
+  prepared = [other]
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    if (request.kind === 'list_exports') return { items: structuredClone(prepared), total: prepared.length }
+    if (request.kind === 'prepare_export') { prepared.push(receipt); return receipt }
+    if (request.kind === 'export_status') {
+      if (request.ticket === other.ticket) throw Error('MOBILE_EXPORT_CHANGED')
+      return receipt
+    }
+    throw Error('unexpected request')
+  })
+  await start(); await freeze()
+  expect(button('Choose save location').exists()).toBe(true)
+  await wrapper!.findAll('.note-row')[0]!.trigger('click'); await flushPromises()
+  expect(wrapper!.get('[role="alert"]').text()).toContain('MOBILE_EXPORT_CHANGED')
+  expect(wrapper!.find('.export-snapshot').exists()).toBe(false)
+  expect(host.mobileSaveExport).not.toHaveBeenCalled()
+
+  await wrapper!.findAll('.note-row')[1]!.trigger('click'); await flushPromises()
+  expect(wrapper!.get('.export-snapshot').text()).toContain(receipt.ticket)
+  expect(button('Choose save location').exists()).toBe(true)
+})
+
+it('does not keep an old destination action after losing a new preparation reply', async () => {
+  const next = { ...receipt, ticket: 'next-sealed-ticket', filename: 'OpenNexus-content-next.zip' }
+  await start(); await freeze()
+  expect(button('Choose save location').exists()).toBe(true)
+
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    if (request.kind === 'list_exports') return { items: structuredClone(prepared), total: prepared.length }
+    if (request.kind === 'prepare_export') {
+      prepared.push(next)
+      throw Error('MOBILE_HOST_INTERRUPTED')
+    }
+    if (request.kind === 'export_status' && request.ticket === next.ticket) return next
+    throw Error('unexpected request')
+  })
+  host.mobileExportDelivery.mockResolvedValue({ ticket: next.ticket, state: 'not_started' })
+  await freeze()
+  expect(wrapper!.get('[role="alert"]').text()).toContain('MOBILE_HOST_INTERRUPTED')
+  expect(wrapper!.find('.export-snapshot').exists()).toBe(false)
+  expect(host.mobileSaveExport).not.toHaveBeenCalled()
+
+  await wrapper!.findAll('.note-row')[1]!.trigger('click'); await flushPromises()
+  expect(wrapper!.get('.export-snapshot').text()).toContain(next.ticket)
+  expect(host.mobileExportDelivery).toHaveBeenCalledExactlyOnceWith(next.ticket)
+  expect(host.mobileRequest.mock.calls.filter(([request]) => request.kind === 'prepare_export')).toHaveLength(2)
+})
+
 it('does not claim success when the picker was cancelled and preserves the original frozen snapshot',async()=>{
   host.mobileSaveExport.mockResolvedValue({ticket:receipt.ticket,delivery_id:'cancelled-output',state:'cancelled'})
   await start();await freeze();await button('Choose save location').trigger('click');await flushPromises()
