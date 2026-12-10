@@ -133,6 +133,14 @@ async function load() {
       mobileRequest<Page<PendingOperation>>({ kind: 'list_pending', offset: selected === 'pending' ? page : 0, limit: size }),
     ])
     if (disposed || revision !== listRevision) return
+    const selectedTotal = selected === 'notes' ? notes.total : selected === 'drafts' ? drafts.total : pending.total
+    if (page > 0 && page >= selectedTotal) {
+      offset.value = 0
+      if (selectedTotal > 0) {
+        await load()
+        return
+      }
+    }
     notePage.value = notes; draftPage.value = drafts; pendingPage.value = pending
   } catch (error) { if (!disposed && revision === listRevision) listError.value = errorCode(error) }
   finally { if (!disposed && revision === listRevision) loading.value = false }

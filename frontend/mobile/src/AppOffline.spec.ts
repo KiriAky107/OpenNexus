@@ -292,6 +292,34 @@ it('shows a failed sidebar search without leaving stale results openable', async
   expect(host.mobileRequest.mock.calls.filter(([request]) => request.kind === 'open_note')).toHaveLength(1)
 })
 
+it('returns to the first search page when a refresh removes the final page', async () => {
+  const hits = Array.from({ length: 21 }, (_, i) => ({
+    ...doc, file_id: `match-${i}`, path: `Match-${String(i).padStart(2, '0')}.md`,
+  }))
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    if (request.kind === 'list_notes' && request.query === 'Match') {
+      return { items: hits.slice(request.offset, request.offset + request.limit), total: hits.length, directories: [], unsearched_large_notes: 0 }
+    }
+    return api(request)
+  })
+  await start()
+  await wrapper!.get('.file-search input').setValue('Match')
+  await wrapper!.get('.file-search').trigger('submit'); await flushPromises()
+  const sidebar = wrapper!.get('.mobile-files')
+  await sidebar.get('.pagination button:last-child').trigger('click'); await flushPromises()
+  expect(sidebar.findAll('.tree-node')).toHaveLength(1)
+  expect(sidebar.get('.tree-node').text()).toContain('Match-20.md')
+
+  hits.pop()
+  await button('Refresh').trigger('click'); await flushPromises()
+  expect(sidebar.findAll('.tree-node')).toHaveLength(20)
+  expect(sidebar.text()).not.toContain('Match-20.md')
+  expect(wrapper!.findAll('[data-note-row]')).toHaveLength(20)
+  expect(wrapper!.find('.notes-page .pagination').exists()).toBe(false)
+  const offsets = host.mobileRequest.mock.calls.flatMap(([request]) => request.kind === 'list_notes' && request.query === 'Match' ? [request.offset] : [])
+  expect(offsets).toEqual([0, 20, 20, 0])
+})
+
 it('does not let an earlier failed search overwrite the current results', async () => {
   let rejectOld!: (reason: Error) => void
   const old = new Promise<unknown>((_, reject) => { rejectOld = reject })
