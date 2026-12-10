@@ -28,7 +28,7 @@ import { canvasText } from './canvasLocale'
 import { useMobileTheme } from './theme'
 import { resolveCanvasFile } from '../../src/services/workspaceDocuments'
 import { rebaseImportedImages } from './mobileMarkdown'
-import type { DraftSummary, Entry, MutationIntent, NoteDocument, NotePage, Page, PendingOperation, SaveIntent } from './types'
+import type { DraftSummary, DraftView, Entry, MutationIntent, NoteDocument, NotePage, Page, PendingOperation, SaveIntent } from './types'
 
 const language = ref<Language>(savedLanguage()), copy = computed(() => text(language.value))
 const appearanceEnabled = ref(false)
@@ -115,6 +115,7 @@ async function openTreeNode(node: FileNode) {
     if (revision === inspectionRevision && !session.state.error && session.state.view?.draft.file_id === entry.file_id) closePanels()
   }
 }
+const saveNeedsReview = computed(() => Boolean(session.state.pendingSave || session.state.unknownSave))
 const pendingSaveError = computed(() => session.state.pendingSave?.error)
 const displayError = (code: string) => errorText(code, language.value)
 const number = (value: number) => new Intl.NumberFormat(language.value).format(value)
@@ -385,6 +386,7 @@ async function inspect(operation: PendingOperation) {
   } catch (error) { if (active()) listError.value = errorCode(error) }
 }
 function reviewDiscard() {
+  if (saveNeedsReview.value) return
   const draft = session.state.view?.draft
   if (draft) dialog.value = { kind: 'discard', id: draft.id, edit_session: draft.edit_session, busy: false, error: '' }
 }
@@ -394,8 +396,14 @@ async function discard() {
   active.busy = true
   try {
     let missing = false
-    try { await mobileRequest({ kind: 'draft_status', draft_id: active.id }) }
-    catch (error) { if (errorCode(error) === 'DRAFT_NOT_FOUND') missing = true; else throw error }
+    try {
+      const status = await mobileRequest<DraftView>({ kind: 'draft_status', draft_id: active.id })
+      if (status.pending_save || saveNeedsReview.value) throw new Error('PENDING_SAVE_REQUIRES_REVIEW')
+    } catch (error) {
+      if (errorCode(error) !== 'DRAFT_NOT_FOUND') throw error
+      missing = true
+    }
+    if (dialog.value !== active) return
     if (!missing) await mobileRequest({ kind: 'discard_draft', draft_id: active.id, edit_session: active.edit_session })
     if (dialog.value !== active) return
     dialog.value = null
@@ -450,7 +458,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
     </main>
 
     <main v-else-if="session.state.view" class="editor-page" :aria-busy="session.state.loading">
-      <EditorToolbar touch :modes="isCanvas ? [] : [{id:'wysiwyg',label:t('写作','Writing')},{id:'source',label:t('源码','Source')}]" :mode="editorMode" @mode="changeEditorMode" :status-text="status" :status-kind="session.state.unknownSave ? 'conflict' : dirty ? 'dirty' : 'saved'" :save-label="session.state.saving ? copy.saving : copy.save" :can-save="!navigationBusy && !unavailableSaveTarget && dirty && !session.state.saving && !session.state.composing && !session.state.pendingSave && !session.state.unknownSave && !imageBlocked && !canvasFieldsPending" @save="save">
+      <EditorToolbar touch :modes="isCanvas ? [] : [{id:'wysiwyg',label:t('写作','Writing')},{id:'source',label:t('源码','Source')}]" :mode="editorMode" @mode="changeEditorMode" :status-text="status" :status-kind="session.state.unknownSave ? 'conflict' : dirty ? 'dirty' : 'saved'" :save-label="session.state.saving ? copy.saving : copy.save" :can-save="!navigationBusy && !unavailableSaveTarget && dirty && !session.state.saving && !session.state.composing && !saveNeedsReview && !imageBlocked && !canvasFieldsPending" @save="save">
         <template #actions>
         <button class="button-secondary" :disabled="preview || session.state.composing || Boolean(dialog) || imageBlocked" @click="undo">{{ copy.undo }}</button>
         <button class="button-secondary" :disabled="preview || session.state.composing || Boolean(dialog) || imageBlocked" @click="redo">{{ copy.redo }}</button>
@@ -462,7 +470,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
           <button class="quiet" :disabled="session.state.composing || canvasFieldsPending" @click="openPath('copy')">{{ copy.copy }}</button>
           <button class="quiet" :disabled="dirty || session.state.saving || actionBusy || imageBlocked" @click="reviewFile('rename')">{{ copy.rename }}</button>
           <button class="quiet danger" :disabled="dirty || session.state.saving || actionBusy || imageBlocked" @click="reviewFile('delete')">{{ copy.delete }}</button>
-          <button class="quiet" :disabled="session.state.saving || session.state.composing" @click="reviewDiscard">{{ copy.discard }}</button>
+          <button class="quiet" :disabled="session.state.saving || session.state.composing || saveNeedsReview" @click="reviewDiscard">{{ copy.discard }}</button>
         </div></details>
         </template>
       </EditorToolbar>
@@ -483,7 +491,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
         <p>{{ displayError(session.state.error) }}</p><small>{{ session.state.error }}</small>
         <div class="button-row"><button class="quiet" @click="runEditor(session.flush)">{{ copy.retryDraft }}</button><button v-if="!unavailableSaveTarget" class="quiet" @click="openPath('copy')">{{ copy.copy }}</button></div>
       </section>
-      <section v-if="session.state.pendingSave || session.state.unknownSave" class="feedback">
+      <section v-if="saveNeedsReview" class="feedback">
         <p>{{ copy.resultPending }}</p>
         <p v-if="pendingSaveError && pendingSaveError !== session.state.error" role="alert">
           {{ displayError(pendingSaveError) }} <small>{{ pendingSaveError }}</small>

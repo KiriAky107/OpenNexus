@@ -366,6 +366,42 @@ it('does not let an earlier failed search overwrite the current results', async 
   expect(wrapper!.find('[role="alert"]').exists()).toBe(false)
 })
 
+it('keeps a draft until a lost save preparation is found and resolved', async () => {
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    if (request.kind === 'prepare_save') {
+      await api(request)
+      throw Error('MOBILE_HOST_INTERRUPTED')
+    }
+    if (request.kind === 'cancel_save') {
+      const cancelled = { ...pending!, state: 'cancelled' }
+      pending = null
+      return cancelled
+    }
+    return api(request)
+  })
+  await start(); await open()
+  const editor = EditorView.findFromDOM(wrapper!.get('.cm-editor').element as HTMLElement)!
+  editor.dispatch({ changes: { from: editor.state.doc.length, insert: ' changed' } }); await flushPromises()
+  await button('Save').trigger('click'); await flushPromises()
+  expect(wrapper!.get('.save-status').text()).toBe('Save result needs checking')
+  expect(wrapper!.text()).not.toContain('original-native-save')
+  expect((button('Save').element as HTMLButtonElement).disabled).toBe(true)
+  expect((button('Discard draft').element as HTMLButtonElement).disabled).toBe(true)
+
+  await button('Check original result').trigger('click'); await flushPromises()
+  expect(wrapper!.text()).toContain('original-native-save')
+  expect((button('Discard draft').element as HTMLButtonElement).disabled).toBe(true)
+  await button('Cancel original intent').trigger('click'); await flushPromises()
+  expect((button('Discard draft').element as HTMLButtonElement).disabled).toBe(false)
+  const calls = host.mobileRequest.mock.calls.map(([request]) => request)
+  expect(calls.filter(request => request.kind === 'prepare_save')).toHaveLength(1)
+  expect(calls.filter(request => request.kind === 'cancel_save')).toEqual([
+    { kind: 'cancel_save', operation_id: 'original-native-save' },
+  ])
+  expect(calls.some(request => request.kind === 'apply_save' || request.kind === 'discard_draft')).toBe(false)
+  expect(editor.state.doc.toString()).toContain('changed')
+})
+
 it('shows the persisted failure when reopening and checking the original save', async () => {
   draft = { ...draft, generation: 1, content: 'edited text' }
   pending = {
