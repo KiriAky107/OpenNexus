@@ -115,6 +115,7 @@ async function openTreeNode(node: FileNode) {
     if (revision === inspectionRevision && !session.state.error && session.state.view?.draft.file_id === entry.file_id) closePanels()
   }
 }
+const pendingSaveError = computed(() => session.state.pendingSave?.error)
 const displayError = (code: string) => errorText(code, language.value)
 const number = (value: number) => new Intl.NumberFormat(language.value).format(value)
 
@@ -484,6 +485,9 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
       </section>
       <section v-if="session.state.pendingSave || session.state.unknownSave" class="feedback">
         <p>{{ copy.resultPending }}</p>
+        <p v-if="pendingSaveError && pendingSaveError !== session.state.error" role="alert">
+          {{ displayError(pendingSaveError) }} <small>{{ pendingSaveError }}</small>
+        </p>
         <details v-if="session.state.pendingSave"><summary>{{ copy.details }}</summary><code>{{ session.state.pendingSave.operation_id }}</code><pre>{{ session.state.pendingSave.content }}</pre></details>
         <div class="button-row">
           <button class="quiet" :disabled="session.state.saving" @click="runEditor(session.checkResult)">{{ copy.check }}</button>

@@ -75,6 +75,7 @@ const errors: Record<string, [string, string]> = {
   MOBILE_HOST_REQUIRED: ['请在 OpenNexus Android 应用中打开。', 'Open this in the OpenNexus Android app.'],
   MOBILE_NOTES_UNAVAILABLE: ['此宿主尚不支持本机编辑，请使用对应的新版本。', 'This Host does not support local editing; use the corresponding updated app.'],
   MOBILE_HOST_INCOMPATIBLE: ['应用与宿主不兼容。', 'The app and native Host are incompatible.'],
+  FILESYSTEM_ERROR: ['无法读写本地文件，请检查可用存储空间。', 'Could not read or write a local file. Check available storage.'],
   QUOTA_EXCEEDED: ['存储空间不足，请释放空间后重试。', 'Storage is full. Free space and try again.'],
   REVISION_CONFLICT: ['已保存的内容发生了变化。请审阅当前版本，或将草稿保留为新笔记。', 'Saved content has changed. Review it or keep your draft as a new note.'],
   FILE_IDENTITY_CHANGED: ['原笔记的位置已改变，请重新审阅。', 'The original note moved. Review the action again.'],

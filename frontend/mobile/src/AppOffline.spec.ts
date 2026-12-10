@@ -366,6 +366,31 @@ it('does not let an earlier failed search overwrite the current results', async 
   expect(wrapper!.find('[role="alert"]').exists()).toBe(false)
 })
 
+it('shows the persisted failure when reopening and checking the original save', async () => {
+  draft = { ...draft, generation: 1, content: 'edited text' }
+  pending = {
+    operation_id: 'original-native-save', draft_id: draft.id, file_id: draft.file_id,
+    generation: draft.generation, path: draft.path, expected: draft.base_hash,
+    content: draft.content, state: 'prepared', error: 'FILESYSTEM_ERROR',
+  }
+  await start()
+  await wrapper!.get('button[title="Recover drafts"]').trigger('click'); await flushPromises()
+  await wrapper!.get('.notes-page .note-row').trigger('click'); await flushPromises()
+  const assertFailure = () => {
+    expect(wrapper!.get('.save-status').text()).toBe('Save result needs checking')
+    const alert = wrapper!.get('[role="alert"]').text()
+    expect(alert).toContain('Could not read or write a local file.')
+    expect(alert).toContain('FILESYSTEM_ERROR')
+    expect(wrapper!.text()).toContain('original-native-save')
+  }
+  assertFailure()
+  await button('Check original result').trigger('click'); await flushPromises()
+  assertFailure()
+  expect(host.mobileRequest.mock.calls.filter(([request]) => request.kind === 'draft_status')).toHaveLength(1)
+  expect(host.mobileRequest.mock.calls.some(([request]) => ['prepare_save', 'apply_save'].includes(request.kind))).toBe(false)
+  expect(doc.content).toBe('original\r\n中文 😀')
+})
+
 it('checks read-only before an explicit retry of the same original save', async () => {
   let dropped = false
   host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
