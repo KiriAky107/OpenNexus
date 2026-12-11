@@ -121,6 +121,22 @@ it('explains the effect of each recreated-path deletion choice before confirmati
   expect(vi.mocked(mobileSyncCycle).mock.calls.map(([command]) => command.action === 'run' && command.request.action)).toEqual(['status', 'decision', 'review'])
 })
 
+it('explains keeping local and copying local in the confirmation for the exact choice', async () => {
+  wrapper = mount(MobileSyncCycle, { props: { target } }); await flushPromises()
+  await button('读取原决策与正文差异')
+  await button('保留本地')
+  expect(wrapper.get('dialog').get('p').text()).toBe('保留本次审核中显示的本地版本。')
+  await button('取消')
+
+  await wrapper.get('input').setValue('notes/本地副本.md')
+  await button('另存本地副本并采用远端')
+  expect(wrapper.get('dialog').get('p').text()).toBe('将已审核的本地正文保存到副本路径，再采用已审核的远端版本。')
+  expect(wrapper.get('dialog').text()).toContain('notes/本地副本.md')
+  appLocale.value = 'en'; await flushPromises()
+  expect(wrapper.get('dialog').get('p').text()).toBe('Save the reviewed local content at the copy path, then use the reviewed remote version.')
+  expect(vi.mocked(mobileSyncCycle).mock.calls.map(([command]) => command.action === 'run' && command.request.action)).toEqual(['status', 'decision', 'review'])
+})
+
 it('keeps frozen body across language changes and reads a lost original before explicit retry', async () => {
   wrapper = mount(MobileSyncCycle, { props: { target } }); await flushPromises()
   await button('读取原决策与正文差异'); await button('采用远端')

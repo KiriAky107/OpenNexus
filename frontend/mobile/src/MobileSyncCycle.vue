@@ -13,7 +13,7 @@ const props = defineProps<{ target: SyncTarget }>()
 const emit = defineEmits<{ busy: [value: boolean] }>()
 const session = createCycleSession(mobileSyncCycle), state = session.state
 type Confirmation =
-  | { kind: 'new'; frozen: Resolution; deletesRecreatedPath: boolean }
+  | { kind: 'new'; frozen: Resolution; deletesRecreatedPath: boolean; remoteDeletes: boolean }
   | { kind: 'resume'; frozen: Resolution }
 const confirmation = ref<Confirmation | null>(null), destination = ref(''), listenerError = ref(false)
 const blocked = computed(() => state.busy || state.cycling || state.stopping)
@@ -73,7 +73,10 @@ watch(() => state.decision, decision => {
 function close() { if (!confirmation.value) return false; confirmation.value = null; return true }
 function freeze(choice: Resolution['choice']) {
   const frozen = session.freeze(choice, destination.value)
-  if (frozen) confirmation.value = { kind: 'new', frozen, deletesRecreatedPath: deletesRecreatedPath.value }
+  if (frozen) confirmation.value = {
+    kind: 'new', frozen, deletesRecreatedPath: deletesRecreatedPath.value,
+    remoteDeletes: state.review?.remote.operation === 'delete',
+  }
 }
 function resume() {
   if (state.original && state.originalChecked && state.decision?.state !== 'completed') {
@@ -178,6 +181,11 @@ defineExpose({ handleBack: close })
       <h3>{{ t('审核同步冲突决策', 'Review sync conflict decision') }}</h3>
       <p v-if="confirmation.kind === 'resume'">{{ t('只继续已读取的原决策和原内容，不替换编号或重新批准其他内容。', 'Continue only the read original decision and content, preserving IDs without approving other content.') }}</p>
       <p v-else-if="confirmation.deletesRecreatedPath">{{ recreatedPathEffect(confirmation.frozen.choice) }}</p>
+      <p v-else-if="confirmation.frozen.choice === 'local'">{{ t('保留本次审核中显示的本地版本。', 'Keep the local version shown in this review.') }}</p>
+      <p v-else-if="confirmation.frozen.choice === 'copy'">{{ confirmation.remoteDeletes
+        ? t('将已审核的本地正文保存到副本路径，再应用已审核的远端删除。', 'Save the reviewed local content at the copy path, then apply the reviewed remote deletion.')
+        : t('将已审核的本地正文保存到副本路径，再采用已审核的远端版本。', 'Save the reviewed local content at the copy path, then use the reviewed remote version.') }}</p>
+      <p v-else-if="confirmation.remoteDeletes">{{ t('应用本次审核中显示的远端删除。', 'Apply the remote deletion shown in this review.') }}</p>
       <p v-else>{{ t('采用远端会替换已保存的本地内容。请核对本次选择、目标路径和已审核摘要。', 'Using remote replaces the saved local content. Check this choice, destination and reviewed digest.') }}</p>
       <dl><dt>{{ t('服务', 'Service') }}</dt><dd>{{ confirmation.frozen.target.expected.endpoint }}</dd><dt>{{ t('账户', 'Account') }}</dt><dd>{{ confirmation.frozen.target.expected.account }}</dd><dt>{{ t('选择', 'Choice') }}</dt><dd>{{ choiceLabel(confirmation.frozen.choice) }}</dd><dt>{{ t('副本路径', 'Copy path') }}</dt><dd>{{ confirmation.frozen.destination || '—' }}</dd><dt>{{ t('远端序号', 'Remote sequence') }}</dt><dd>{{ confirmation.frozen.sequence }}</dd><dt>{{ t('审核摘要', 'Review digest') }}</dt><dd><code>{{ confirmation.frozen.fingerprint }}</code></dd></dl>
       <div class="actions"><button class="button-secondary" @click="close">{{ t('取消', 'Cancel') }}</button><button class="button-primary" :disabled="blocked" @click="confirm">{{ t('确认此原内容', 'Confirm this original content') }}</button></div>
