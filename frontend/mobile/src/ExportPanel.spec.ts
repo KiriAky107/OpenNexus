@@ -145,6 +145,32 @@ it('does not keep an old destination action after losing a new preparation reply
   expect(host.mobileRequest.mock.calls.filter(([request]) => request.kind === 'prepare_export')).toHaveLength(2)
 })
 
+it('keeps the current page after a failed export list read and retries the same offset', async () => {
+  prepared = Array.from({ length: 41 }, (_, i) => ({ ...receipt, ticket: 'ticket-' + i, filename: 'Snapshot ' + i + '.zip' }))
+  let failed = false
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    if (request.kind !== 'list_exports') throw Error('unexpected request')
+    if (request.offset === 20 && !failed) {
+      failed = true
+      throw Error('FILESYSTEM_ERROR')
+    }
+    return { items: prepared.slice(request.offset, request.offset + request.limit), total: prepared.length }
+  })
+  await start()
+  const rows = () => wrapper!.findAll('.note-row')
+  expect(rows()[0]!.text()).toContain('Snapshot 0.zip')
+  await wrapper!.get('.pagination button:last-child').trigger('click'); await flushPromises()
+  expect(wrapper!.get('[role="alert"]').text()).toContain('FILESYSTEM_ERROR')
+  expect(wrapper!.get('.pagination span').text()).toBe('1 / 41')
+  expect(rows()[0]!.text()).toContain('Snapshot 0.zip')
+
+  await wrapper!.get('.pagination button:last-child').trigger('click'); await flushPromises()
+  expect(wrapper!.get('.pagination span').text()).toBe('21 / 41')
+  expect(rows()[0]!.text()).toContain('Snapshot 20.zip')
+  expect(host.mobileRequest.mock.calls.map(([request]) => request.offset)).toEqual([0, 20, 20])
+  expect(host.mobileSaveExport).not.toHaveBeenCalled()
+})
+
 it('does not claim success when the picker was cancelled and preserves the original frozen snapshot',async()=>{
   host.mobileSaveExport.mockResolvedValue({ticket:receipt.ticket,delivery_id:'cancelled-output',state:'cancelled'})
   await start();await freeze();await button('Choose save location').trigger('click');await flushPromises()
