@@ -14,7 +14,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   const state = reactive({
     view: null as DraftView | null, content: '', generation: 0, persistedGeneration: 0, savedGeneration: 0,
     loading: false, saving: false, persisting: false, composing: false, error: '',
-    pendingSave: null as SaveIntent | null, unknownSave: false,
+    pendingSave: null as SaveIntent | null, unknownSave: false, saveRefreshError: '',
   })
   let epoch = 0, navigation = 0, disposed = false
   let feedback = 0
@@ -42,6 +42,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     state.view = view; state.content = view.draft.content; state.generation = view.draft.generation
     state.persistedGeneration = view.draft.generation; state.savedGeneration = view.draft.saved_generation
     state.pendingSave = view.pending_save; state.unknownSave = Boolean(view.pending_save)
+    state.saveRefreshError = ''
     clearError(); state.composing = false
   }
   async function persist(c: Capture): Promise<Draft> {
@@ -97,16 +98,24 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     state.persistedGeneration = Math.max(state.persistedGeneration, result.draft.generation)
     state.savedGeneration = result.draft.saved_generation
     state.pendingSave = result.pending_save; state.unknownSave = Boolean(result.pending_save)
+    state.saveRefreshError = ''
+  }
+  async function refreshAfterSave(c: Capture) {
+    try {
+      await refresh(c)
+    } catch (error) {
+      if (current(c)) state.saveRefreshError = errorCode(error)
+    }
   }
   async function save() {
     if (state.composing) throw new Error('INPUT_COMPOSITION_ACTIVE')
     const c = capture()
-    if (!c || state.saving) return
+    if (!c || state.saving || state.saveRefreshError) return
     if (state.pendingSave) throw new Error('PENDING_SAVE_REQUIRES_REVIEW')
     if (state.generation === state.savedGeneration && state.view?.draft.file_id) return
     stopTimer(); state.saving = true; clearError()
     return enqueue(async () => {
-      let phase: 'persist' | 'prepare' | 'apply' | 'refresh' = 'persist'
+      let phase: 'persist' | 'prepare' | 'apply' = 'persist'
       try {
         await persist(c)
         phase = 'prepare'
@@ -116,8 +125,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         if (intent.state !== 'committed') intent = await rpc<SaveIntent>({ kind: 'apply_save', operation_id: intent.operation_id })
         if (intent.state !== 'committed') throw new Error('MOBILE_SAVE_NOT_CONFIRMED')
         if (current(c)) { state.savedGeneration = intent.generation; state.pendingSave = null; state.unknownSave = false }
-        phase = 'refresh'
-        await refresh(c)
+        await refreshAfterSave(c)
       } catch (error) {
         if (current(c)) {
           reportError(errorCode(error))
@@ -132,8 +140,15 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     const c = capture(); if (!c) return
     return enqueue(async () => {
       const owner = feedback
-      try { await refresh(c); if (current(c) && feedback === owner) clearError() }
-      catch (error) { fail(c, error); throw error }
+      const recoveringSavedView = Boolean(state.saveRefreshError)
+      try {
+        await refresh(c)
+        if (current(c) && feedback === owner && !recoveringSavedView) clearError()
+      } catch (error) {
+        if (current(c) && recoveringSavedView) state.saveRefreshError = errorCode(error)
+        else fail(c, error)
+        throw error
+      }
     })
   }
   async function acceptImage(intent: ImageIntent, updateEditor: () => boolean) {
@@ -162,7 +177,8 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
           if (result.state === 'committed') state.savedGeneration = result.generation
           if (result.state === 'rejected') reportError(result.error ?? 'SAVE_REQUIRES_REVIEW')
         }
-        await refresh(c)
+        if (result.state === 'committed') await refreshAfterSave(c)
+        else await refresh(c)
       } catch (error) {
         fail(c, error)
         if (!receivedResult) {

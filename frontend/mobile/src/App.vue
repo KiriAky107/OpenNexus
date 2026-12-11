@@ -65,7 +65,7 @@ const draftPage = ref<Page<DraftSummary>>({ items: [], total: 0 }), pendingPage 
 const loading = ref(false), listError = ref(''), notice = ref(''), actionBusy = ref(false)
 let disposed = false, bootRevision = 0, listRevision = 0, inspectionRevision = 0
 const size = 20
-const dirty = computed(() => Boolean(session.state.view && (!session.state.view.draft.file_id || session.state.generation !== session.state.savedGeneration)))
+const dirty = computed(() => Boolean(session.state.view && (session.state.generation !== session.state.savedGeneration || (!session.state.view.draft.file_id && session.state.savedGeneration === 0))))
 const status = computed(() => session.state.composing ? copy.value.input : session.state.saving ? copy.value.saving
   : canvasFieldsPending.value ? copy.value.unkept : session.state.unknownSave ? copy.value.needsCheck : !dirty.value ? copy.value.saved
   : session.state.persistedGeneration >= session.state.generation ? copy.value.draftKept : copy.value.unkept)
@@ -458,7 +458,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
     </main>
 
     <main v-else-if="session.state.view" class="editor-page" :aria-busy="session.state.loading">
-      <EditorToolbar touch :modes="isCanvas ? [] : [{id:'wysiwyg',label:t('写作','Writing')},{id:'source',label:t('源码','Source')}]" :mode="editorMode" @mode="changeEditorMode" :status-text="status" :status-kind="session.state.unknownSave ? 'conflict' : dirty ? 'dirty' : 'saved'" :save-label="session.state.saving ? copy.saving : copy.save" :can-save="!navigationBusy && !unavailableSaveTarget && dirty && !session.state.saving && !session.state.composing && !saveNeedsReview && !imageBlocked && !canvasFieldsPending" @save="save">
+      <EditorToolbar touch :modes="isCanvas ? [] : [{id:'wysiwyg',label:t('写作','Writing')},{id:'source',label:t('源码','Source')}]" :mode="editorMode" @mode="changeEditorMode" :status-text="status" :status-kind="session.state.unknownSave ? 'conflict' : dirty ? 'dirty' : 'saved'" :save-label="session.state.saving ? copy.saving : copy.save" :can-save="!navigationBusy && !unavailableSaveTarget && dirty && !session.state.saving && !session.state.composing && !saveNeedsReview && !session.state.saveRefreshError && !imageBlocked && !canvasFieldsPending" @save="save">
         <template #actions>
         <button class="button-secondary" :disabled="preview || session.state.composing || Boolean(dialog) || imageBlocked" @click="undo">{{ copy.undo }}</button>
         <button class="button-secondary" :disabled="preview || session.state.composing || Boolean(dialog) || imageBlocked" @click="redo">{{ copy.redo }}</button>
@@ -490,6 +490,10 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
       <section v-if="session.state.error && (!unavailableSaveTarget || session.state.error !== 'FILE_IDENTITY_CHANGED')" class="feedback" role="alert">
         <p>{{ displayError(session.state.error) }}</p><small>{{ session.state.error }}</small>
         <div class="button-row"><button class="quiet" @click="runEditor(session.flush)">{{ copy.retryDraft }}</button><button v-if="!unavailableSaveTarget" class="quiet" @click="openPath('copy')">{{ copy.copy }}</button></div>
+      </section>
+      <section v-if="session.state.saveRefreshError" class="feedback" role="alert">
+        <p>{{ copy.savedRefreshFailed }} <small>{{ session.state.saveRefreshError }}</small></p>
+        <button class="quiet" @click="runEditor(session.checkResult)">{{ copy.refreshSavedNote }}</button>
       </section>
       <section v-if="saveNeedsReview" class="feedback">
         <p>{{ copy.resultPending }}</p>

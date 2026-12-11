@@ -221,6 +221,41 @@ it('preserves a frozen deletion across an accessible dialog language switch', as
   expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'apply_mutation').map(([r]) => r)).toEqual([{ kind: 'apply_mutation', operation_id: 'original-native-file-action' }])
 })
 
+it('keeps the first save confirmed when reading back the new note fails', async () => {
+  let failedRead = false
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    if (request.kind === 'draft_status' && !failedRead) {
+      failedRead = true
+      throw Error('MOBILE_HOST_INTERRUPTED')
+    }
+    return api(request)
+  })
+  await start(); await button('New note').trigger('click')
+  await wrapper!.get('.mobile-dialog input').setValue('New original')
+  await button('Create and edit').trigger('click'); await flushPromises()
+  const editor = EditorView.findFromDOM(wrapper!.get('.cm-editor').element as HTMLElement)!
+  editor.dispatch({ changes: { from: 0, insert: 'Saved 中文 😀' } }); await flushPromises()
+  await button('Save').trigger('click'); await flushPromises()
+
+  expect(doc.content).toBe('Saved 中文 😀')
+  expect(wrapper!.get('.save-status').text()).toBe('Saved')
+  expect(wrapper!.text()).toContain('The note was saved, but its status could not be refreshed.')
+  expect((button('Save').element as HTMLButtonElement).disabled).toBe(true)
+
+  editor.dispatch({ changes: { from: editor.state.doc.length, insert: ' later edit' } }); await flushPromises()
+  expect((button('Save').element as HTMLButtonElement).disabled).toBe(true)
+  await button('Refresh note status').trigger('click'); await flushPromises()
+  expect(editor.state.doc.toString()).toBe('Saved 中文 😀 later edit')
+  expect(doc.content).toBe('Saved 中文 😀')
+  expect(wrapper!.get('.save-status').text()).not.toBe('Saved')
+  expect((button('Save').element as HTMLButtonElement).disabled).toBe(false)
+  expect(wrapper!.text()).not.toContain('The note was saved, but its status could not be refreshed.')
+  const requests = host.mobileRequest.mock.calls.map(([request]) => request)
+  expect(requests.filter(request => request.kind === 'prepare_save')).toHaveLength(1)
+  expect(requests.filter(request => request.kind === 'apply_save')).toHaveLength(1)
+  expect(requests.filter(request => request.kind === 'draft_status')).toHaveLength(2)
+})
+
 it('creates a recoverable draft without claiming the Markdown file is saved', async () => {
   await start(); await button('New note').trigger('click')
   await wrapper!.get('.mobile-dialog input').setValue('新笔记')
