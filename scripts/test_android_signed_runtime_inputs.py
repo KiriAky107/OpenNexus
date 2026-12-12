@@ -149,4 +149,81 @@ class SignedRuntimeInputs(unittest.TestCase):
             with self.assertRaisesRegex(ReleaseError, 'REDIRECT'): api.stream(11)
 
 
+    def linked(self, *, wrong_source=False):
+        old, release, payloads, ref = fixture()
+        item = copy.deepcopy(old['successor'])
+        for kind in ('apk', 'signature', 'input'):
+            item[kind]['name'] = item[kind]['name'].replace('successor', 'predecessor')
+        if wrong_source:
+            item['source_commit'] = 'f'*40
+        new = dict(old, schema=2, previous_pointer=ref, draft_id=456, nonce='e'*32, predecessor=item,
+                   successor=dict(source_commit='e'*40, version='0.1.0-alpha2', version_code=3, abi='x86_64'))
+        assets = []
+
+        def add(index, name, raw):
+            digest = hashlib.sha256(raw).hexdigest()
+            payloads[index] = raw
+            assets.append(dict(id=index, name=name, size=len(raw), digest='sha256:'+digest, state='uploaded'))
+            return dict(id=index, name=name, bytes=len(raw), sha256=digest)
+
+        for index, kind in enumerate(('apk', 'signature', 'input'), 20):
+            new['successor'][kind] = add(index, old['successor'][kind]['name'], kind.encode())
+        record = add(100, 'runtime-inputs.json', json.dumps(new).encode())
+        current = dict(release, id=456, tag_name='android-runtime-inputs-'+new['nonce'], assets=assets)
+
+        class Pair(FakeReadOnly):
+            def json(self, path):
+                if path == '/releases/456':
+                    return copy.deepcopy(current)
+                if path.startswith('/releases/assets/'):
+                    for asset in assets:
+                        if path.endswith('/'+str(asset['id'])):
+                            return copy.deepcopy(asset)
+                return super().json(path)
+
+            def stream(self, index):
+                if index in (100, 20, 21, 22):
+                    if self.after_stream:
+                        self.after_stream(index)
+                    return io.BytesIO(self.payloads[index])
+                return super().stream(index)
+
+        return Pair(release, payloads), '456:100:'+record['sha256']
+
+    def test_reuse_only_previous_successor_without_uploading_it_again(self):
+        api, text = self.linked()
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)/'pair'
+            receipt = fetch(text, out, api)
+            self.assertEqual((out/'predecessor.apk').read_bytes(), api.payloads[13])
+            self.assertEqual((out/'successor.apk').read_bytes(), api.payloads[20])
+            self.assertEqual(receipt['files']['predecessor.apk']['id'], 13)
+            self.assertEqual([a['download_count'] for a in api.release['assets']], [0, 0, 0, 1, 1, 1, 1])
+
+    def test_predecessor_source_mismatch_before_apk_get(self):
+        api, text = self.linked(wrong_source=True)
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(ReleaseError, 'PREDECESSOR_CHANGED'):
+                fetch(text, Path(folder)/'pair', api)
+            self.assertEqual(api.release['assets'][3]['download_count'], 0)
+
+    def test_linked_draft_publication_during_download_refuses_receipt(self):
+        api, text = self.linked()
+        def mutate(index):
+            if index == 22:
+                api.release['draft'] = False
+        api.after_stream = mutate
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)/'pair'
+            with self.assertRaisesRegex(ReleaseError, 'PREVIOUS_DRAFT_CHANGED'):
+                fetch(text, out, api)
+            self.assertFalse((out/'download-proof.json').exists())
+
+    def test_bad_previous_pointer_or_self_reference_rejected(self):
+        value, _, _, ref = fixture()
+        for link in ('unbound', ref):
+            with self.assertRaises(ReleaseError):
+                manifest(dict(value, schema=2, previous_pointer=link), 123)
+
+
 if __name__ == '__main__': unittest.main()

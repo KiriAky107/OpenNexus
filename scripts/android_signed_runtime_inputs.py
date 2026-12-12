@@ -1,4 +1,4 @@
-"""Fetch already signed APK inputs from one owned unpublished GitHub draft.
+"""Fetch already signed APK inputs from owned unpublished GitHub drafts.
 
 This tool has no write API or signing key access. Its receipt proves downloaded
 bytes only; an emulator job must independently verify and execute those binaries.
@@ -47,10 +47,15 @@ def asset_record(value, name, limit):
 
 
 def manifest(value, draft_id):
-    exact(value, ('schema', 'kind', 'repository', 'draft_id', 'nonce', 'application_id',
-                  'certificate_sha256', 'predecessor', 'successor'), 'ANDROID_RUNTIME_MANIFEST_FIELDS')
-    require(type(value['schema']) is int and value['schema'] == 1
-            and value['kind'] == 'android-signed-runtime-inputs'
+    require(type(value) is dict and type(value.get('schema')) is int and value['schema'] in (1, 2),
+            'ANDROID_RUNTIME_MANIFEST_SCHEMA')
+    linked = value['schema'] == 2
+    fields = ('schema', 'kind', 'repository', 'draft_id', 'nonce', 'application_id',
+              'certificate_sha256', 'predecessor', 'successor')
+    exact(value, fields + (('previous_pointer',) if linked else ()), 'ANDROID_RUNTIME_MANIFEST_FIELDS')
+    if linked:
+        require(pointer(value['previous_pointer'])[0] != draft_id, 'ANDROID_RUNTIME_SELF_REFERENCE')
+    require(value['kind'] == 'android-signed-runtime-inputs'
             and value['repository'] == REPOSITORY and type(value['draft_id']) is int
             and value['draft_id'] == draft_id and type(value['nonce']) is str
             and NONCE.fullmatch(value['nonce']) and value['application_id'] == PACKAGE
@@ -163,9 +168,8 @@ def download(api, expected, output):
     partial.replace(output)
 
 
-def fetch(text, output, api):
+def read_draft(text, output, api, *, previous=False):
     draft_id, manifest_id, expected_hash = pointer(text)
-    require(not output.exists(), 'ANDROID_RUNTIME_OUTPUT_EXISTS_RECONCILE_ONLY')
     release = api.json('/releases/' + str(draft_id))
     require(type(release) is dict and type(release.get('id')) is int and release['id'] == draft_id
             and release.get('draft') is True and release.get('prerelease') is False
@@ -173,29 +177,57 @@ def fetch(text, output, api):
             and re.fullmatch('android-runtime-inputs-[0-9a-f]{32}', release['tag_name']),
             'ANDROID_RUNTIME_UNPUBLISHED_OWNED_DRAFT_REQUIRED')
     assets = release.get('assets')
-    require(type(assets) is list and len(assets) == 7, 'ANDROID_RUNTIME_CLOSED_DRAFT_ASSETS_REQUIRED')
+    require(type(assets) is list and len(assets) in (4, 7), 'ANDROID_RUNTIME_CLOSED_DRAFT_ASSETS_REQUIRED')
     candidates = [v for v in assets if type(v) is dict and v.get('id') == manifest_id]
     require(len(candidates) == 1, 'ANDROID_RUNTIME_ORIGINAL_MANIFEST_ID_REQUIRED')
     item = candidates[0]
     expected = dict(id=manifest_id, name='runtime-inputs.json', bytes=item.get('size'), sha256=expected_hash)
     asset_record(expected, 'runtime-inputs.json', MANIFEST_LIMIT)
     metadata_asset(item, expected)
-    output.mkdir(parents=True)
-    atomic_json(output / 'download-intent.json', dict(schema=1, repository=REPOSITORY, pointer=text,
-        draft_id=draft_id, manifest_asset_id=manifest_id, automatic_retry=False,
-        signing_or_API_write_or_emulator_execution=False))
-    download(api, expected, output / 'runtime-inputs.json')
-    raw = (output / 'runtime-inputs.json').read_bytes()
-    value = manifest(strict_json(raw), draft_id)
+    if not previous:
+        output.mkdir(parents=True)
+        atomic_json(output / 'download-intent.json', dict(schema=1, repository=REPOSITORY, pointer=text,
+            draft_id=draft_id, manifest_asset_id=manifest_id, automatic_retry=False,
+            signing_or_API_write_or_emulator_execution=False))
+    path = output / ('previous-runtime-inputs.json' if previous else 'runtime-inputs.json')
+    download(api, expected, path)
+    value = manifest(strict_json(path.read_bytes()), draft_id)
     require(release['tag_name'] == 'android-runtime-inputs-' + value['nonce'], 'ANDROID_RUNTIME_DRAFT_NONCE_CHANGED')
-    records = [value[role][kind] for role in ('predecessor', 'successor') for kind in LIMITS]
-    require({v.get('id') for v in assets} == {manifest_id, *(v['id'] for v in records)}
-            and len({v.get('id') for v in assets}) == 7, 'ANDROID_RUNTIME_DRAFT_ASSETS_CHANGED')
+    roles = ('predecessor', 'successor') if value['schema'] == 1 else ('successor',)
+    records = [value[role][kind] for role in roles for kind in LIMITS]
+    ids = {manifest_id, *(v['id'] for v in records)}
+    require(len(ids) == len(assets) == 1 + len(records) and {v.get('id') for v in assets} == ids,
+            'ANDROID_RUNTIME_DRAFT_ASSETS_CHANGED')
     for record in records:
-        matches = [a for a in assets if a.get('id') == record['id']]
-        require(len(matches) == 1, 'ANDROID_RUNTIME_DRAFT_ASSET_MISSING')
-        metadata_asset(matches[0], record)
-        download(api, record, output / record['name'])
+        metadata_asset(next(a for a in assets if a.get('id') == record['id']), record)
+    return release, expected, value
+
+
+def fetch(text, output, api):
+    require(not output.exists(), 'ANDROID_RUNTIME_OUTPUT_EXISTS_RECONCILE_ONLY')
+    release, expected, value = read_draft(text, output, api)
+    draft_id, manifest_id, expected_hash = pointer(text)
+    records = [value[role][kind] for role in ('predecessor', 'successor') for kind in LIMITS]
+    previous = None
+    if value['schema'] == 2:
+        # Reuse the exact previous successor. Only the local destination names change.
+        previous, old_manifest, old = read_draft(value['previous_pointer'], output, api, previous=True)
+        item = old['successor']
+        renamed = {**item, **{k: {**item[k], 'name': item[k]['name'].replace('successor', 'predecessor')}
+                               for k in LIMITS}}
+        require(old['certificate_sha256'] == value['certificate_sha256'] and renamed == value['predecessor'],
+                'ANDROID_RUNTIME_PREDECESSOR_CHANGED')
+        for kind in LIMITS:
+            download(api, item[kind], output / renamed[kind]['name'])
+    for role in (('successor',) if previous else ('predecessor', 'successor')):
+        for kind in LIMITS:
+            record = value[role][kind]
+            download(api, record, output / record['name'])
+    if previous:
+        require(release_identity(api.json('/releases/' + str(previous['id']))) == release_identity(previous),
+                'ANDROID_RUNTIME_PREVIOUS_DRAFT_CHANGED')
+        require(hashlib.sha256((output / 'previous-runtime-inputs.json').read_bytes()).hexdigest()
+                == old_manifest['sha256'], 'ANDROID_RUNTIME_PREVIOUS_MANIFEST_CHANGED')
     # Recheck the draft after transfer. Never switch to a published or other draft.
     final = api.json('/releases/' + str(draft_id))
     require(release_identity(final) == release_identity(release), 'ANDROID_RUNTIME_DRAFT_CHANGED_DURING_TRANSFER')
