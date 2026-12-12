@@ -45,6 +45,7 @@ const session = createNoteSession(), editor = ref<InstanceType<typeof MobileEdit
 const canvas = ref<InstanceType<typeof MobileCanvas>>()
 const canvasFieldsPending = ref(false)
 const isCanvas = computed(() => /\.canvas$/i.test(session.state.view?.draft.path ?? ''))
+const canvasNavigationBlocked = computed(() => isCanvas.value && (canvasFieldsPending.value || session.state.composing || session.state.loading))
 const canvasCopy = computed(() => canvasText(language.value))
 const images = createImageSession(session, () => isCanvas.value ? canvas.value : editor.value), imageInput = ref<HTMLInputElement>()
 const editorMode=ref<'source'|'wysiwyg'>('source')
@@ -108,6 +109,10 @@ async function navigateSection(name: string) {
 }
 async function openTreeNode(node: FileNode) {
   if (node.type === 'folder') { enterDirectory(node.path); return }
+  if (canvasNavigationBlocked.value) {
+    if (canvasFieldsPending.value) closePanels()
+    return
+  }
   const entry = notePage.value.items.find(entry => entry.file_id === node.id)
   if (entry) {
     const opening = openNote(entry), revision = inspectionRevision
@@ -431,7 +436,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
     <template #primary><PrimaryNavigation :groups="navigationGroups" :current-name="tab === 'notes' ? 'workspace' : tab" :expanded="compact || primaryExpanded" :system-open="false" @navigate="navigateSection" @toggle-expanded="togglePrimaryExpansion" @toggle-system="() => undefined" /></template>
     <template #secondary>
       <aside class="secondary-sidebar mobile-files">
-        <header class="sidebar-header"><strong>{{ t('文件', 'Files') }}</strong><button class="icon-btn" type="button" :disabled="!ready" :aria-label="copy.newNote" @click="openPath('create', 'markdown')">+</button><button class="icon-btn" type="button" :aria-label="copy.close" @click="secondaryOpen = false"><ControlIcon name="panelClose" /></button></header>
+        <header class="sidebar-header"><strong>{{ t('文件', 'Files') }}</strong><button class="icon-btn" type="button" :disabled="!ready || canvasNavigationBlocked" :aria-label="copy.newNote" @click="openPath('create', 'markdown')">+</button><button class="icon-btn" type="button" :aria-label="copy.close" @click="secondaryOpen = false"><ControlIcon name="panelClose" /></button></header>
         <form v-if="ready" class="file-search" @submit.prevent="search"><input v-model="query" :aria-label="copy.search" :placeholder="copy.search" /><button class="button-secondary">{{ copy.find }}</button></form>
         <div class="sidebar-content">
           <p v-if="!ready">{{ booting ? copy.checking : displayError(bootError) }}</p>
@@ -510,7 +515,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
       <details v-if="session.state.error === 'REVISION_CONFLICT' && current" class="feedback"><summary>{{ copy.currentVersion }}</summary><pre>{{ current.content }}</pre><button class="quiet" @click="openPath('copy')">{{ copy.copy }}</button></details>
       <p v-if="session.state.view.current_error && !unavailableSaveTarget" class="feedback">{{ copy.missing }}</p>
       <MobileCanvas v-if="isCanvas" :key="documentKey()" ref="canvas" :model-value="session.state.content" :language="language"
-        :read-only="Boolean(dialog) || exportOpen || actionBusy || imageBlocked || navigationBusy" @update:model-value="session.edit" @composition-start="session.compositionStart"
+        :read-only="session.state.loading || Boolean(dialog) || exportOpen || actionBusy || imageBlocked || navigationBusy" @update:model-value="session.edit" @composition-start="session.compositionStart"
         @composition-end="session.compositionEnd" @error="session.reportError" @image="selectImage" @validation="pending => canvasFieldsPending = pending" @link="href => dialog = { kind: 'link', href, busy: false, error: '' }" />
       <RichEditor v-else-if="editorMode==='wysiwyg'" v-show="!preview" :key="documentKey()" ref="editor" :model-value="session.state.content" :path="session.state.view.draft.path" :label="copy.body" :language="language" :theme="resolvedTheme" :read-only="Boolean(dialog) || exportOpen || actionBusy || imageBlocked || navigationBusy" @update:model-value="session.edit" @composition-start="session.compositionStart" @composition-end="session.compositionEnd" @error="session.reportError" @image="selectImage" @link="href => dialog = { kind: 'link', href, busy: false, error: '' }" />
       <MobileEditor v-else v-show="!preview" :key="documentKey()" ref="editor" :model-value="session.state.content" :label="copy.body" :language="language"

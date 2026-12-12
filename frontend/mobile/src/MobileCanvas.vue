@@ -83,7 +83,7 @@ const scenePreviews = computed(() => Object.fromEntries(nodes.value.flatMap(node
   return [path, { url: image?.url, text: image?.error === 'limit' ? copy.value.imageLimit : image?.url ? undefined : copy.value.imageUnavailable }]
 })))
 function imageError(path: string) { const key = canvasImagePath(path); if (key) imageCache.failed(key) }
-function requestOpen(node: CanvasNode) { if (composing.value || invalidFields.value.size) return; if (node.type === 'link') emit('link',node.url!); else if (node.type === 'file' && resolveCanvasFile(node.file)) emit('link',node.file!) }
+function requestOpen(node: CanvasNode) { if (props.readOnly || composing.value || invalidFields.value.size) return; if (node.type === 'link') emit('link',node.url!); else if (node.type === 'file' && resolveCanvasFile(node.file)) emit('link',node.file!) }
 const sceneOrder = computed(() => new Map(nodes.value.map((node,index) => [node.id,index])))
 const sceneNodeLookup = computed(() => { revision.value; return geometry?.nodes })
 function selectEdge(id: string) { if (composing.value || invalidFields.value.size || props.readOnly) return; edgeId.value = id; selected.value = [] }
@@ -188,7 +188,13 @@ function keyboardSelect(id: string) {
 function nodeField(key: keyof CanvasNode, value: unknown) { const node = activeNode.value; return node ? guarded(() => model!.updateNode(node.id, { [key]: value }, batch), true) : false }
 function edgeField(key: keyof CanvasEdge, value: unknown) { const edge = activeEdge.value; return edge ? guarded(() => model!.updateEdge(edge.id, { [key]: value }, batch), true) : false }
 function field(event: Event, key: string, edge = false, numeric = false) {
-  const raw = (event.target as HTMLInputElement).value, owner = fieldKey(key, edge)
+  const control = event.target as HTMLInputElement
+  if (disposed) return
+  if (props.readOnly) {
+    control.value = String(fieldValue(key, edge))
+    return
+  }
+  const raw = control.value, owner = fieldKey(key, edge)
   rawFields.value[owner] = raw
   if (composing.value) return
   const value = numeric ? Number(raw) : raw || undefined
@@ -196,10 +202,25 @@ function field(event: Event, key: string, edge = false, numeric = false) {
   const accepted = edge ? edgeField(key, value) : nodeField(key, key === 'text' || key === 'label' ? raw : value)
   if (accepted) invalidFields.value.delete(owner); else invalidFields.value.add(owner)
 }
-function startComposition() { connectionTap = undefined; composing.value = true; emit('compositionStart') }
+function startComposition() {
+  if (disposed || props.readOnly) return
+  connectionTap = undefined
+  composing.value = true
+  emit('compositionStart')
+}
 function finishComposition() { composing.value = false; emit('compositionEnd') }
 function repairInput() { if (!composing.value && !props.readOnly) emit('update:modelValue', repairValue.value) }
-function endComposition(event: CompositionEvent, key: string, edge = false) { composing.value = false; field(event, key, edge); emit('compositionEnd') }
+function endComposition(event: CompositionEvent, key: string, edge = false) {
+  if (disposed) return
+  if (!composing.value) {
+    const control = event.target as HTMLInputElement
+    control.value = String(fieldValue(key, edge))
+    return
+  }
+  composing.value = false
+  field(event, key, edge)
+  emit('compositionEnd')
+}
 function reconcileSelection(canvas: CanvasModel) {
   // A pending pointer-up belongs to the previous document, even if its node survives.
   cancel()
@@ -233,9 +254,7 @@ function redo() {
   })
 }
 function openReference() {
-  const node = activeNode.value
-  if (node?.type === 'link') emit('link', node.url!)
-  else if (node?.type === 'file' && resolveCanvasFile(node.file)) emit('link', node.file!)
+  if (activeNode.value) requestOpen(activeNode.value)
 }
 function applyRepair() { if (props.readOnly || composing.value) return; initialize(repairValue.value); if (model) { emit('update:modelValue', model.source); repairOpen.value = false } }
 function visibility() { if (document.visibilityState === 'hidden') { cancel(); closeToolbar() } }
@@ -288,7 +307,7 @@ defineExpose({ undo, redo, cancel, source: () => model?.source ?? props.modelVal
         <template #hint>{{ copy.hint }}</template>
         <CanvasProperties :node="activeNode" :edge="activeEdge" :node-values="nodePropertyValues" :edge-values="edgePropertyValues" :selection-count="selected.length" :read-only="Boolean(readOnly)" :language="language" touch immediate @node-input="propertyInput" @edge-input="(key,event)=>propertyInput(key,event,true)" @composition-start="startComposition" @node-composition-end="propertyEnd" @edge-composition-end="(key,event)=>propertyEnd(key,event,true)">
           <template #nodeExtra><label v-if="activeNode?.type!=='group'">{{ copy.label }}<input class="input" :aria-label="copy.label" :value="fieldValue('label')" :readonly="readOnly" @input="field($event,'label')" @compositionstart="startComposition" @compositionend="endComposition($event,'label')" /></label><label v-if="activeNode?.type==='group'">{{ copy.background }}<input class="input" :aria-label="copy.background" :value="fieldValue('background')" :readonly="readOnly" @input="field($event,'background')" @compositionstart="startComposition" @compositionend="endComposition($event,'background')" /></label></template>
-          <template #nodeActions><button v-if="activeNode?.type==='file'||activeNode?.type==='link'" type="button" class="button-secondary" :disabled="composing" @click="openReference">{{ copy.openReference }}</button></template>
+          <template #nodeActions><button v-if="activeNode?.type==='file'||activeNode?.type==='link'" type="button" class="button-secondary" :disabled="readOnly || composing || Boolean(invalidFields.size)" @click="openReference">{{ copy.openReference }}</button></template>
           <template #edgeExtra><label v-for="key in (['fromNode','toNode'] as const)" :key="key">{{ key==='fromNode'?copy.from:copy.to }}<select class="select" :aria-label="key==='fromNode'?copy.from:copy.to" :value="fieldValue(key,true)" :disabled="readOnly" @change="field($event,key,true)"><option v-for="node in nodes" :key="node.id" :value="node.id">{{ title(node).slice(0,80)||node.id }}</option></select></label></template>
           <template #edgeActions><label>{{ copy.color }}<select class="select" :aria-label="copy.color" :value="fieldValue('color',true)" :disabled="readOnly" @change="field($event,'color',true)"><option value="">{{ copy.noColor }}</option><option v-for="value in ['1','2','3','4','5','6']" :key="value" :value="value">{{ value }}</option><option v-if="activeEdge?.color?.startsWith('#')" :value="activeEdge.color">{{ activeEdge.color }}</option></select></label></template>
         </CanvasProperties>

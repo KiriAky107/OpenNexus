@@ -184,6 +184,122 @@ it('consumes native Back to collapse formatting before leaving or persisting the
   } finally { wrapper.unmount() }
 })
 
+function canvasFiles() {
+  const entries = ['a', 'b'].map(id => ({ file_id: id, path: id + '.canvas', hash: id, revision: 1, deleted: false, is_folder: false }))
+  function view(entry: typeof entries[number]) {
+    const content = JSON.stringify({ nodes: [{ id: 'shared', type: 'link', x: 0, y: 0, width: 180, height: 90, url: 'https://example.org/' + entry.file_id }], edges: [] })
+    return {
+      draft: { ...draft(), id: 'draft-' + entry.file_id, edit_session: 'session-' + entry.file_id, file_id: entry.file_id, path: entry.path, content, saved_generation: 1 },
+      current: { ...entry, content }, current_error: null, pending_save: null, pending_mutation: null,
+    }
+  }
+  let resolve!: () => void, reject!: (reason: Error) => void
+  host.mobileRequest.mockImplementation(async request => {
+    if (request.kind === 'list_notes') return { items: entries, total: 2, directories: [], unsearched_large_notes: 0 }
+    if (request.kind === 'open_note') {
+      const entry = entries.find(item => item.file_id === request.file_id)!
+      if (entry.file_id === 'a') return view(entry)
+      return new Promise((ok, fail) => { resolve = () => ok(view(entry)); reject = fail })
+    }
+    if (request.kind === 'persist_draft') return { ...view(entries[0]!).draft, generation: request.generation, content: request.content }
+    return { items: [], total: 0 }
+  })
+  return { complete: () => resolve(), fail: () => reject(Error('FILE_NOT_FOUND')) }
+}
+
+async function openCanvasField(wrapper: ReturnType<typeof mount>) {
+  await flushPromises()
+  await wrapper.get('.tree-node[aria-label="a.canvas"]').trigger('click')
+  await flushPromises()
+  await wrapper.get('[data-node="shared"]').trigger('keydown', { key: 'Enter' })
+  return wrapper.get<HTMLTextAreaElement>('.canvas-properties textarea')
+}
+
+it('keeps unfinished Canvas properties when switching files from the sidebar', async () => {
+  const navigation = canvasFiles()
+  const wrapper = mount(App)
+  try {
+    const field = await openCanvasField(wrapper)
+    await field.setValue('https:')
+    await wrapper.get('.tree-node[aria-label="b.canvas"]').trigger('click')
+    await flushPromises()
+    expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'open_note')).toHaveLength(1)
+    expect(field.element.value).toBe('https:')
+    expect(wrapper.get('.mobile-files button[aria-label="New note"]').element).toHaveProperty('disabled', true)
+    expect(button(wrapper, 'Review file or link').element).toHaveProperty('disabled', true)
+    await field.setValue('https://example.org/fixed')
+    await wrapper.get('.tree-node[aria-label="b.canvas"]').trigger('click')
+    await flushPromises()
+    expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'open_note')).toHaveLength(2)
+    const writes = host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'persist_draft')
+    expect(writes).toHaveLength(1)
+    expect(writes[0]![0]).toMatchObject({ draft_id: 'draft-a', edit_session: 'session-a', content: expect.stringContaining('https://example.org/fixed') })
+    navigation.complete()
+    await flushPromises()
+    expect(wrapper.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toContain('https://example.org/b')
+  } finally { wrapper.unmount() }
+})
+
+it('keeps the same Canvas during composition when switching files from the sidebar', async () => {
+  const navigation = canvasFiles()
+  const wrapper = mount(App)
+  try {
+    const field = await openCanvasField(wrapper)
+    await field.trigger('compositionstart')
+    field.element.value = 'https://example.org/中文'
+    await field.trigger('input')
+    const other = wrapper.get('.tree-node[aria-label="b.canvas"]')
+    await other.trigger('click')
+    await flushPromises()
+    expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'open_note')).toHaveLength(1)
+    expect(wrapper.find('.feedback[role="alert"]').exists()).toBe(false)
+    expect(field.element.value).toBe('https://example.org/中文')
+    await field.trigger('compositionend')
+    await other.trigger('click')
+    await flushPromises()
+    navigation.complete()
+    await flushPromises()
+    const writes = host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'persist_draft')
+    expect(writes).toHaveLength(1)
+    expect(writes[0]![0]).toMatchObject({ draft_id: 'draft-a', content: expect.stringContaining('https://example.org/中文') })
+    expect(wrapper.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toContain('https://example.org/b')
+  } finally { wrapper.unmount() }
+})
+
+it.each(['success', 'failure'])('locks Canvas properties while switching files and ignores late input (%s)', async outcome => {
+  const navigation = canvasFiles()
+  const wrapper = mount(App)
+  try {
+    const field = await openCanvasField(wrapper)
+    await wrapper.get('.tree-node[aria-label="b.canvas"]').trigger('click')
+    await flushPromises()
+    const canvas = wrapper.getComponent({ name: 'MobileCanvas' })
+    const before = canvas.props('modelValue')
+    field.element.value = 'https://example.org/late'
+    await field.trigger('input')
+    expect(canvas.props('modelValue')).toBe(before)
+    expect(field.element.readOnly).toBe(true)
+    await field.trigger('compositionstart')
+    expect(canvas.emitted('compositionStart')).toBeUndefined()
+    if (outcome === 'success') navigation.complete()
+    else navigation.fail()
+    await flushPromises()
+    if (outcome === 'success') {
+      await field.trigger('compositionend')
+      await wrapper.get('[data-node="shared"]').trigger('keydown', { key: 'Enter' })
+      expect(wrapper.get<HTMLTextAreaElement>('.canvas-properties textarea').element.value).toBe('https://example.org/b')
+    } else {
+      expect(field.element.readOnly).toBe(false)
+      field.element.value = 'https://example.org/stale'
+      await field.trigger('compositionend')
+      expect(canvas.props('modelValue')).toBe(before)
+      expect(field.element.value).toBe('https://example.org/a')
+      expect(wrapper.find('.canvas-editor [role="alert"]').exists()).toBe(false)
+    }
+    expect(host.mobileRequest.mock.calls.some(([r]) => r.kind === 'persist_draft')).toBe(false)
+  } finally { wrapper.unmount() }
+})
+
 it('retains an unfinished Canvas property on Back and closes a valid property panel before leaving', async () => {
   format = 'canvas'
   const wrapper = mount(App); await flushPromises(); await create(wrapper)
