@@ -121,6 +121,57 @@ it('a second finger on another node owns zoom and cancels the pending node mutat
   expect(wrapper.emitted('update:modelValue')).toBeUndefined(); expect(wrapper.vm.source()).toBe(original)
   wrapper.unmount()
 })
+it.each(['completed', 'pointercancel', 'lostpointercapture', 'pinch', 'background', 'moved'] as const)(
+  'only connects after an uninterrupted endpoint tap (%s)', async (outcome) => {
+    const contents = JSON.parse(original)
+    contents.nodes.push({ id: 'b', type: 'text', x: 290, y: 170, width: 100, height: 80, text: 'Destination' })
+    const source = JSON.stringify(contents)
+    const wrapper = mount(MobileCanvas, { props: { modelValue: source, language: 'en' } })
+    const viewport = '.canvas-viewport'
+    const press = (id: string, x: number, y: number, pointerId = 1) =>
+      pointer(wrapper, `[data-node="${id}"]`, 'pointerdown', { pointerId, button: 0, clientX: x, clientY: y })
+    const release = (clientX: number, clientY: number, pointerId = 1) =>
+      pointer(wrapper, viewport, 'pointerup', { pointerId, clientX, clientY })
+    try {
+      await button(wrapper, 'Connect nodes').trigger('click')
+      await press('a', 25, 35)
+      await release(25, 35)
+      await press('b', 300, 180)
+      expect(wrapper.vm.source()).toBe(source)
+      expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+
+      if (outcome === 'pointercancel' || outcome === 'lostpointercapture') {
+        await pointer(wrapper, viewport, outcome, { pointerId: 1 })
+      } else if (outcome === 'pinch') {
+        const view = wrapper.get('.canvas-world').attributes('style')
+        await press('a', 240, 180, 2)
+        await pointer(wrapper, viewport, 'pointermove', { pointerId: 2, clientX: 210, clientY: 180 })
+        expect(wrapper.get('.canvas-world').attributes('style')).not.toBe(view)
+        await release(210, 180, 2)
+      } else if (outcome === 'background') {
+        const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+        try { document.dispatchEvent(new Event('visibilitychange')) }
+        finally { visibility.mockRestore() }
+      } else if (outcome === 'moved') {
+        await pointer(wrapper, viewport, 'pointermove', { pointerId: 1, clientX: 330, clientY: 180 })
+        await pointer(wrapper, viewport, 'pointermove', { pointerId: 1, clientX: 300, clientY: 180 })
+      }
+      await release(300, 180)
+      if (outcome !== 'completed') {
+        expect(wrapper.vm.source()).toBe(source)
+        expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+        await press('b', 300, 180)
+        await release(300, 180)
+      }
+
+      const updates = wrapper.emitted('update:modelValue')!
+      expect(updates).toHaveLength(1)
+      const changed = JSON.parse(updates[0]![0] as string)
+      expect(changed.nodes).toEqual(contents.nodes)
+      expect(changed.edges).toMatchObject([{ fromNode: 'a', toNode: 'b' }])
+    } finally { wrapper.unmount() }
+  },
+)
 it('keeps composition input local until completion and coalesces later field input into one undo', async () => {
   const wrapper = setup(); await select(wrapper); await button(wrapper, 'Properties').trigger('click')
   const textarea = wrapper.get<HTMLTextAreaElement>('.canvas-properties textarea')

@@ -25,6 +25,8 @@ const feedback = computed(() => localError.value || invalidFields.value.size ? c
 let model: CanvasModel | undefined, gestures: CanvasGestures | undefined, geometry: CanvasGeometry | undefined
 const composing = ref(false), toolsMenu = ref<InstanceType<typeof CanvasToolbar>>()
 let batch = '', disposed = false, resizeObserver: ResizeObserver | undefined
+const connectionTapSlop = 8
+let connectionTap: { pointerId: number; nodeId: string; clientX: number; clientY: number } | undefined
 const dimensions = ref({ width: 390, height: 500 })
 const compactTools = computed(() => dimensions.value.width <= 640), toolbarOpen = ref(false)
 const toolbarId = `canvas-tools-${crypto.randomUUID()}`
@@ -98,7 +100,12 @@ function point(event: PointerEvent) { const box = host.value!.getBoundingClientR
 function down(event: PointerEvent) {
   if (!gestures || !host.value || event.button > 0 || composing.value || addType.value) return
   if (gestures.pointers.size) {
-    if (gestures.down(event.pointerId, point(event), { kind: 'pan' })) { event.preventDefault(); host.value.setPointerCapture?.(event.pointerId); revision.value++ }
+    if (gestures.down(event.pointerId, point(event), { kind: 'pan' })) {
+      connectionTap = undefined
+      event.preventDefault()
+      host.value.setPointerCapture?.(event.pointerId)
+      revision.value++
+    }
     return
   }
   const target = event.target as Element, nodeId = target.closest<HTMLElement>('[data-node]')?.dataset.node
@@ -106,26 +113,58 @@ function down(event: PointerEvent) {
   if (invalidFields.value.size && (edge !== edgeId.value || nodeId !== activeNode.value?.id)) return
   let action: CanvasGestureTarget = { kind: 'pan' }
   if (!props.readOnly && edge) { selected.value = []; edgeId.value = edge; panel.value = false; return }
-  if (!props.readOnly && nodeId && nodes.value.some(node => node.id === nodeId)) {
-    if (connecting.value) {
-      if (!connectFrom.value) { connectFrom.value = nodeId; selected.value = [nodeId] }
-      else { guarded(() => model!.connect(connectFrom.value, nodeId)); connectFrom.value = ''; connecting.value = false }
-      return
-    }
+  const editableNode = !props.readOnly && nodeId && nodes.value.some(node => node.id === nodeId)
+  if (editableNode && !connecting.value) {
     if (multi.value) { selected.value = selected.value.includes(nodeId) ? selected.value.filter(id => id !== nodeId) : [...selected.value, nodeId]; edgeId.value = ''; return }
     if (!selected.value.includes(nodeId)) { selected.value = [nodeId]; batch = crypto.randomUUID() }
     edgeId.value = ''
     action = target.closest('[data-resize]') ? { kind: 'resize', id: nodeId } : { kind: 'move', ids: [...selected.value] }
   } else if (!nodeId) { selected.value = []; edgeId.value = ''; panel.value = false }
-  if (gestures.down(event.pointerId, point(event), action)) { event.preventDefault(); host.value.setPointerCapture?.(event.pointerId); revision.value++ }
+  if (gestures.down(event.pointerId, point(event), action)) {
+    if (editableNode && connecting.value) {
+      connectionTap = { pointerId: event.pointerId, nodeId, clientX: event.clientX, clientY: event.clientY }
+    }
+    event.preventDefault()
+    host.value.setPointerCapture?.(event.pointerId)
+    revision.value++
+  }
 }
-function move(event: PointerEvent) { if (!gestures?.pointers.has(event.pointerId)) return; event.preventDefault(); gestures.move(event.pointerId, point(event)); revision.value++ }
+function withinConnectionTap(event: PointerEvent) {
+  const tap = connectionTap
+  return tap?.pointerId === event.pointerId
+    && Math.hypot(event.clientX - tap.clientX, event.clientY - tap.clientY) <= connectionTapSlop
+}
+function move(event: PointerEvent) {
+  if (!gestures?.pointers.has(event.pointerId)) return
+  event.preventDefault()
+  if (withinConnectionTap(event)) return
+  connectionTap = undefined
+  gestures.move(event.pointerId, point(event))
+  revision.value++
+}
 function up(event: PointerEvent) {
   if (!gestures?.pointers.has(event.pointerId)) return
+  const endpoint = withinConnectionTap(event) ? connectionTap?.nodeId : undefined
+  connectionTap = undefined
   try { if (gestures.up(event.pointerId)) rawFields.value = Object.create(null) } catch { localError.value = copy.value.invalidValue }
-  host.value?.releasePointerCapture?.(event.pointerId); revision.value++
+  host.value?.releasePointerCapture?.(event.pointerId)
+  revision.value++
+  if (endpoint && connecting.value && !props.readOnly && !composing.value && !invalidFields.value.size) {
+    if (!connectFrom.value) {
+      connectFrom.value = endpoint
+      selected.value = [endpoint]
+    } else {
+      guarded(() => model!.connect(connectFrom.value, endpoint))
+      connectFrom.value = ''
+      connecting.value = false
+    }
+  }
 }
-function cancel() { gestures?.cancel(); revision.value++ }
+function cancel() {
+  connectionTap = undefined
+  gestures?.cancel()
+  revision.value++
+}
 function lost(event: PointerEvent) { if (gestures?.pointers.has(event.pointerId)) cancel() }
 function fit() {
   if (!gestures) return
@@ -157,7 +196,7 @@ function field(event: Event, key: string, edge = false, numeric = false) {
   const accepted = edge ? edgeField(key, value) : nodeField(key, key === 'text' || key === 'label' ? raw : value)
   if (accepted) invalidFields.value.delete(owner); else invalidFields.value.add(owner)
 }
-function startComposition() { composing.value = true; emit('compositionStart') }
+function startComposition() { connectionTap = undefined; composing.value = true; emit('compositionStart') }
 function finishComposition() { composing.value = false; emit('compositionEnd') }
 function repairInput() { if (!composing.value && !props.readOnly) emit('update:modelValue', repairValue.value) }
 function endComposition(event: CompositionEvent, key: string, edge = false) { composing.value = false; field(event, key, edge); emit('compositionEnd') }
