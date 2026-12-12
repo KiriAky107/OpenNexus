@@ -24,6 +24,7 @@ const rawFields = ref<Record<string, string>>(Object.create(null)), invalidField
 const feedback = computed(() => localError.value || invalidFields.value.size ? copy.value.invalidValue : '')
 let model: CanvasModel | undefined, gestures: CanvasGestures | undefined, geometry: CanvasGeometry | undefined
 const composing = ref(false), toolsMenu = ref<InstanceType<typeof CanvasToolbar>>()
+const propertyEditPending = computed(() => composing.value || invalidFields.value.size > 0)
 let batch = '', disposed = false, resizeObserver: ResizeObserver | undefined
 const connectionTapSlop = 8
 let connectionTap: { pointerId: number; nodeId: string; clientX: number; clientY: number } | undefined
@@ -109,7 +110,7 @@ function guarded(action: () => boolean | unknown, fieldInput = false) {
 }
 function point(event: PointerEvent) { const box = host.value!.getBoundingClientRect(); return { x: event.clientX - box.left, y: event.clientY - box.top } }
 function down(event: PointerEvent) {
-  if (!gestures || !host.value || event.button > 0 || composing.value || addType.value) return
+  if (!gestures || !host.value || event.button > 0 || propertyEditPending.value || addType.value) return
   if (gestures.pointers.size) {
     if (gestures.down(event.pointerId, point(event), { kind: 'pan' })) {
       connectionTap = undefined
@@ -121,7 +122,6 @@ function down(event: PointerEvent) {
   }
   const target = event.target as Element, nodeId = target.closest<HTMLElement>('[data-node]')?.dataset.node
   const edge = target.closest<SVGElement>('[data-edge]')?.dataset.edge
-  if (invalidFields.value.size && (edge !== edgeId.value || nodeId !== activeNode.value?.id)) return
   let action: CanvasGestureTarget = { kind: 'pan' }
   if (!props.readOnly && edge) { selected.value = []; edgeId.value = edge; panel.value = false; return }
   const editableNode = !props.readOnly && nodeId && nodes.value.some(node => node.id === nodeId)
@@ -205,6 +205,8 @@ function field(event: Event, key: string, edge = false, numeric = false) {
     control.value = String(fieldValue(key, edge))
     return
   }
+  // A preview started before this edit must not overwrite it on pointer-up.
+  if (gestures?.pointers.size) cancel()
   const raw = control.value, owner = fieldKey(key, edge)
   rawFields.value[owner] = raw
   if (composing.value) return
@@ -215,7 +217,7 @@ function field(event: Event, key: string, edge = false, numeric = false) {
 }
 function startComposition() {
   if (disposed || props.readOnly) return
-  connectionTap = undefined
+  cancel()
   composing.value = true
   emit('compositionStart')
 }
@@ -306,7 +308,7 @@ defineExpose({ undo, redo, cancel, source: () => model?.source ?? props.modelVal
       <div v-show="!compactTools || toolbarOpen" :id="toolbarId" ref="toolbarArea" class="canvas-tools-area" :class="{ 'floating-canvas-tools': compactTools }" role="region" :aria-label="copy.tools" @keydown="toolbarKeys">
       <CanvasToolbar ref="toolsMenu" :language="language" touch :read-only="Boolean(readOnly || composing)" :selection-count="selected.length" :edge-selected="Boolean(edgeId)" :can-undo="Boolean(model?.canUndo)" :can-redo="Boolean(model?.canRedo)" :node-count="nodes.length" :sidebar="panel" :show-inspector="false" :arrange-enabled="false"
         @add-text="add('text',copy.textName)" @add-file="addReference('file')" @add-link="addReference('link')" @group="add('group',copy.groupName)" @connect="guarded(()=>model!.connect(selected[0]!,selected[1]!))" @undo="undo" @redo="redo" @copy="copySelection" @paste="paste" @remove="remove">
-        <template #selection><button class="button-secondary" :disabled="readOnly || composing" :aria-pressed="multi" @click="cancel();multi=!multi;connecting=false;closeToolbar()">{{ copy.select }}</button><button class="button-secondary" :disabled="readOnly || composing" :aria-pressed="connecting" @click="cancel();connecting=!connecting;connectFrom='';multi=false;closeToolbar()">{{ copy.connect }}</button><button class="button-secondary" :disabled="!hasSelection || composing" @click="property">{{ copy.properties }}</button><button class="button-secondary" @click="fit">{{ copy.fit }}</button></template>
+        <template #selection><button class="button-secondary" :disabled="readOnly || propertyEditPending" :aria-pressed="multi" @click="cancel();multi=!multi;connecting=false;closeToolbar()">{{ copy.select }}</button><button class="button-secondary" :disabled="readOnly || propertyEditPending" :aria-pressed="connecting" @click="cancel();connecting=!connecting;connectFrom='';multi=false;closeToolbar()">{{ copy.connect }}</button><button class="button-secondary" :disabled="!hasSelection || composing" @click="property">{{ copy.properties }}</button><button class="button-secondary" @click="fit">{{ copy.fit }}</button></template>
         <template #tools><button role="menuitem" :disabled="readOnly || composing" @click="cancel();closeToolbar();emit('image')">{{ copy.importImage }}</button><button role="menuitem" :disabled="readOnly || composing || !selected.length" @click="duplicate">{{ copy.duplicate }}</button></template>
       </CanvasToolbar>
       </div>
@@ -314,7 +316,7 @@ defineExpose({ undo, redo, cancel, source: () => model?.source ?? props.modelVal
       <p v-if="feedback" role="alert">{{ feedback }} <button v-if="invalidFields.size" class="quiet" @click="discardFields">{{ copy.discardFields }}</button></p>
       <CanvasScene ref="scene" :nodes="visibleNodes" :node-lookup="sceneNodeLookup" :node-count="nodes.length" :edges="edges" :order="sceneOrder" :pan="{x:view.x,y:view.y}" :zoom="view.zoom" :selected="selected" :selected-edge="edgeId" :previews="scenePreviews" :read-only="Boolean(readOnly)" :label="copy.canvas" :empty-label="copy.empty" touch
         @pointerdown="down" @pointermove="move" @pointerup="up" @pointercancel="cancel" @lostpointercapture="lost" @node-pointer="down" @resize-pointer="down" @edge-pointer="down" @locate="keyboardSelect" @open="requestOpen" @select-edge="selectEdge" @image-error="imageError" />
-      <CanvasInspector v-if="panel" class="canvas-properties" :nodes="nodes" :edges="model?.document.edges ?? []" :selected="selected" :blocked="composing || Boolean(invalidFields.size)" :language="language" touch @close="panel=false" @locate="locateNode" @select-edge="selectEdge">
+      <CanvasInspector v-if="panel" class="canvas-properties" :nodes="nodes" :edges="model?.document.edges ?? []" :selected="selected" :blocked="propertyEditPending" :language="language" touch @close="panel=false" @locate="locateNode" @select-edge="selectEdge">
         <template #hint>{{ copy.hint }}</template>
         <CanvasProperties ref="propertyForm" :key="propertyOwner" :data-property-owner="propertyOwner"
           @input.capture="guardPropertyEvent" @change.capture="guardPropertyEvent"

@@ -329,6 +329,93 @@ it('keeps an unapplied URL when keyboard selection targets another node', async 
   wrapper.unmount()
 })
 
+async function previewGesture(wrapper: ReturnType<typeof mount>, target: string) {
+  await pointer(wrapper, target, 'pointerdown', { pointerId: 1, button: 0, clientX: 25, clientY: 35 })
+  await pointer(wrapper, '.canvas-viewport', 'pointermove', { pointerId: 1, clientX: 75, clientY: 95 })
+}
+
+it.each(['drag', 'resize'])('drops a pending %s when an incomplete width takes over', async action => {
+  const wrapper = setup()
+  try {
+    await select(wrapper)
+    await button(wrapper, 'Properties').trigger('click')
+    const width = wrapper.get<HTMLInputElement>('input[aria-label="width"]')
+    await previewGesture(wrapper, action === 'drag' ? '[data-node="a"]' : '[data-resize]')
+    await width.setValue('')
+    await pointer(wrapper, '.canvas-viewport', 'pointerup', { pointerId: 1 })
+    expect(wrapper.vm.source()).toBe(original)
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    expect(wrapper.emitted('validation')!.at(-1)).toEqual([true])
+    expect(width.element.value).toBe('')
+    await width.setValue('360')
+    expect(JSON.parse(wrapper.vm.source()).nodes[0]).toMatchObject({ x: 20, y: 30, width: 360, height: 180 })
+    expect(wrapper.emitted('update:modelValue')).toHaveLength(1)
+    wrapper.vm.undo()
+    expect(wrapper.vm.source()).toBe(original)
+  } finally { wrapper.unmount() }
+})
+
+it('drops a pending resize even when a valid width commits before release', async () => {
+  const wrapper = setup()
+  try {
+    await select(wrapper)
+    await button(wrapper, 'Properties').trigger('click')
+    await previewGesture(wrapper, '[data-resize]')
+    await wrapper.get('input[aria-label="width"]').setValue('400')
+    await pointer(wrapper, '.canvas-viewport', 'pointerup', { pointerId: 1 })
+    expect(JSON.parse(wrapper.vm.source()).nodes[0]).toMatchObject({ width: 400, height: 180 })
+    expect(wrapper.emitted('update:modelValue')).toHaveLength(1)
+  } finally { wrapper.unmount() }
+})
+
+it('drops a pending drag as soon as Chinese composition starts', async () => {
+  const wrapper = setup()
+  try {
+    await select(wrapper)
+    await button(wrapper, 'Properties').trigger('click')
+    const text = wrapper.get<HTMLTextAreaElement>('.canvas-properties textarea')
+    await previewGesture(wrapper, '[data-node="a"]')
+    await text.trigger('compositionstart')
+    await pointer(wrapper, '.canvas-viewport', 'pointerup', { pointerId: 1 })
+    expect(wrapper.vm.source()).toBe(original)
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    text.element.value = '输入中'
+    await text.trigger('input')
+    await text.trigger('compositionend')
+    expect(JSON.parse(wrapper.vm.source()).nodes[0]).toMatchObject({ text: '输入中', x: 20, y: 30 })
+    expect(wrapper.emitted('update:modelValue')).toHaveLength(1)
+  } finally { wrapper.unmount() }
+})
+
+it.each(['width', 'composition'])('protects pending %s input from blank taps, node drags and multi-select', async kind => {
+  const wrapper = linkedCanvas()
+  try {
+    await select(wrapper)
+    await button(wrapper, 'Properties').trigger('click')
+    const field = wrapper.get<HTMLInputElement | HTMLTextAreaElement>(kind === 'width' ? 'input[aria-label="width"]' : '.canvas-properties textarea')
+    if (kind === 'composition') await field.trigger('compositionstart')
+    const pending = kind === 'width' ? '' : '中文'
+    await field.setValue(pending)
+    for (const target of ['.canvas-viewport', '[data-node="a"]', '[data-node="b"]']) {
+      await previewGesture(wrapper, target)
+      await pointer(wrapper, '.canvas-viewport', 'pointerup', { pointerId: 1 })
+    }
+    const multi = button(wrapper, 'Select several')
+    await multi.trigger('click')
+    expect(multi.attributes('aria-pressed')).toBe('false')
+    expect(button(wrapper, 'Connect nodes').element).toHaveProperty('disabled', true)
+    expect(wrapper.get('[data-list-node-id="a"]').attributes('aria-pressed')).toBe('true')
+    expect(field.element.value).toBe(pending)
+    expect(wrapper.vm.source()).toBe(linked)
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    if (kind === 'composition') await field.trigger('compositionend')
+    else await field.setValue('180')
+    await multi.trigger('click')
+    expect(multi.attributes('aria-pressed')).toBe('true')
+    expect(wrapper.emitted('update:modelValue')).toHaveLength(1)
+  } finally { wrapper.unmount() }
+})
+
 it('shows the committed drag position after a numeric property was edited', async () => {
   const wrapper = setup(); await select(wrapper); await button(wrapper, 'Properties').trigger('click')
   await wrapper.get<HTMLInputElement>('.numeric-fields input').setValue('80')
