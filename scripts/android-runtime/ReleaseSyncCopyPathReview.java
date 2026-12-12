@@ -277,11 +277,22 @@ final class ReleaseSyncCopyPathReview {
         if (value != null && value.length() > 0) {
             // Keep positions without keeping account, endpoint, or document text.
             String label = value.length() <= 128 ? value.toString() : "";
-            labels.add(switch (label) {
-                case TITLE, CONFIRM, COPY_EFFECT, COPY_PATH, "Choice", COPY_CHOICE,
-                    "Copy path", "Remote sequence", "Review digest", "3" -> label;
-                default -> label.matches("[0-9a-f]{64}") ? label : "<other>";
-            });
+            switch (label) {
+                case TITLE:
+                case CONFIRM:
+                case COPY_EFFECT:
+                case COPY_PATH:
+                case "Choice":
+                case COPY_CHOICE:
+                case "Copy path":
+                case "Remote sequence":
+                case "Review digest":
+                case "3":
+                    labels.add(label);
+                    break;
+                default:
+                    labels.add(label.matches("[0-9a-f]{64}") ? label : "<other>");
+            }
         }
         for (int index = 0; index < node.getChildCount(); index++) {
             if (depth == MAX_PARENT_DEPTH || children.size() >= MAX_DIALOG_NODES - 1) throw refused();
