@@ -61,7 +61,18 @@ initialize(props.modelValue)
 const nodes = computed(() => { revision.value; return model?.document.nodes ?? [] })
 const activeNode = computed(() => selected.value.length === 1 ? nodes.value.find(node => node.id === selected.value[0]) : undefined)
 const activeEdge = computed(() => { revision.value; return model?.document.edges.find(edge => edge.id === edgeId.value) })
-watch(() => `${selected.value.length === 1 ? selected.value[0] : ''}:${edgeId.value}`, () => { rawFields.value = Object.create(null); invalidFields.value.clear(); batch = crypto.randomUUID() })
+const propertyForm = ref<InstanceType<typeof CanvasProperties>>()
+const propertyOwner = computed(() => JSON.stringify([activeNode.value?.id, activeEdge.value?.id]))
+watch(propertyOwner, () => { rawFields.value = Object.create(null); invalidFields.value.clear(); batch = crypto.randomUUID() })
+
+function guardPropertyEvent(event: Event) {
+  // The old form can still be mounted before Vue patches the selection. Detached
+  // slot controls can also deliver events after the same item has been reopened.
+  const form = event.currentTarget as HTMLElement
+  if (!panel.value || form !== propertyForm.value?.$el || form.dataset.propertyOwner !== propertyOwner.value) {
+    event.stopPropagation()
+  }
+}
 watch(() => invalidFields.value.size > 0, pending => emit('validation', pending), { immediate: true })
 function fieldKey(key: string, edge = false) { return JSON.stringify([edge ? 'edge' : 'node', edge ? activeEdge.value?.id : activeNode.value?.id, key]) }
 function fieldValue(key: string, edge = false) { return rawFields.value[fieldKey(key, edge)] ?? (edge ? activeEdge.value?.[key] : activeNode.value?.[key]) ?? '' }
@@ -305,7 +316,10 @@ defineExpose({ undo, redo, cancel, source: () => model?.source ?? props.modelVal
         @pointerdown="down" @pointermove="move" @pointerup="up" @pointercancel="cancel" @lostpointercapture="lost" @node-pointer="down" @resize-pointer="down" @edge-pointer="down" @locate="keyboardSelect" @open="requestOpen" @select-edge="selectEdge" @image-error="imageError" />
       <CanvasInspector v-if="panel" class="canvas-properties" :nodes="nodes" :edges="model?.document.edges ?? []" :selected="selected" :blocked="composing || Boolean(invalidFields.size)" :language="language" touch @close="panel=false" @locate="locateNode" @select-edge="selectEdge">
         <template #hint>{{ copy.hint }}</template>
-        <CanvasProperties :node="activeNode" :edge="activeEdge" :node-values="nodePropertyValues" :edge-values="edgePropertyValues" :selection-count="selected.length" :read-only="Boolean(readOnly)" :language="language" touch immediate @node-input="propertyInput" @edge-input="(key,event)=>propertyInput(key,event,true)" @composition-start="startComposition" @node-composition-end="propertyEnd" @edge-composition-end="(key,event)=>propertyEnd(key,event,true)">
+        <CanvasProperties ref="propertyForm" :key="propertyOwner" :data-property-owner="propertyOwner"
+          @input.capture="guardPropertyEvent" @change.capture="guardPropertyEvent"
+          @compositionstart.capture="guardPropertyEvent" @compositionend.capture="guardPropertyEvent"
+          :node="activeNode" :edge="activeEdge" :node-values="nodePropertyValues" :edge-values="edgePropertyValues" :selection-count="selected.length" :read-only="Boolean(readOnly)" :language="language" touch immediate @node-input="propertyInput" @edge-input="(key,event)=>propertyInput(key,event,true)" @composition-start="startComposition" @node-composition-end="propertyEnd" @edge-composition-end="(key,event)=>propertyEnd(key,event,true)">
           <template #nodeExtra><label v-if="activeNode?.type!=='group'">{{ copy.label }}<input class="input" :aria-label="copy.label" :value="fieldValue('label')" :readonly="readOnly" @input="field($event,'label')" @compositionstart="startComposition" @compositionend="endComposition($event,'label')" /></label><label v-if="activeNode?.type==='group'">{{ copy.background }}<input class="input" :aria-label="copy.background" :value="fieldValue('background')" :readonly="readOnly" @input="field($event,'background')" @compositionstart="startComposition" @compositionend="endComposition($event,'background')" /></label></template>
           <template #nodeActions><button v-if="activeNode?.type==='file'||activeNode?.type==='link'" type="button" class="button-secondary" :disabled="readOnly || composing || Boolean(invalidFields.size)" @click="openReference">{{ copy.openReference }}</button></template>
           <template #edgeExtra><label v-for="key in (['fromNode','toNode'] as const)" :key="key">{{ key==='fromNode'?copy.from:copy.to }}<select class="select" :aria-label="key==='fromNode'?copy.from:copy.to" :value="fieldValue(key,true)" :disabled="readOnly" @change="field($event,key,true)"><option v-for="node in nodes" :key="node.id" :value="node.id">{{ title(node).slice(0,80)||node.id }}</option></select></label></template>

@@ -42,6 +42,97 @@ const cases: { target: string; edge?: boolean; fields: Field[] }[] = [
   ] },
 ]
 
+it.each([
+  { name: 'node content', label: 'Node content', stale: 'stale.md', fresh: 'current.md', key: 'file', edge: false },
+  { name: 'node label', label: 'Label', stale: 'stale label', fresh: 'current label', key: 'label', edge: false },
+  { name: 'connection label', label: 'Connection label', stale: 'stale label', fresh: 'current label', key: 'label', edge: true },
+  { name: 'connection endpoint', label: 'Source node', stale: 'group', fresh: 'file', key: 'fromNode', edge: true },
+])('ignores late $name events after selecting another item', async ({ label, stale, fresh, key, edge }) => {
+  const data = JSON.parse(original)
+  data.edges.push({ id: 'other', fromNode: 'text', toNode: 'link', label: 'Second connection' })
+  const source = JSON.stringify(data)
+  const wrapper = mount(MobileCanvas, { props: { modelValue: source, language: 'en' } })
+  const field = () => wrapper.get<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(`.canvas-property-fields [aria-label="${label}"]`)
+  const chooseEdge = (name: string) => wrapper.findAll('.canvas-node-list button').find(item => item.text() === name)!.trigger('click')
+  try {
+    await wrapper.get('[data-node="text"]').trigger('keydown.enter')
+    if (edge) await chooseEdge('Properties edge original')
+    const old = field()
+    if (edge) await chooseEdge('Second connection')
+    else await wrapper.get('[data-list-node-id="file"]').trigger('click')
+    await old.setValue(stale)
+    expect(wrapper.vm.source()).toBe(source)
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    await field().setValue(fresh)
+    const target = edge ? data.edges[1] : data.nodes[2]
+    target[key] = fresh
+    expect(JSON.parse(wrapper.vm.source())).toEqual(data)
+    expect(wrapper.emitted('update:modelValue')).toHaveLength(1)
+    wrapper.vm.undo()
+    expect(wrapper.vm.source()).toBe(source)
+  } finally { wrapper.unmount() }
+})
+
+it('ignores late node input before the selection has rendered', async () => {
+  const wrapper = mount(MobileCanvas, { props: { modelValue: original, language: 'en' } })
+  try {
+    await wrapper.get('[data-node="text"]').trigger('keydown.enter')
+    const old = wrapper.get<HTMLInputElement>('input[aria-label="Label"]')
+    const render = wrapper.get('[data-list-node-id="file"]').trigger('click')
+    old.element.value = 'stale'
+    old.element.dispatchEvent(new Event('input', { bubbles: true }))
+    await render
+    expect(wrapper.vm.source()).toBe(original)
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+  } finally { wrapper.unmount() }
+})
+
+it('ignores late composition events from a previous selection during Chinese input', async () => {
+  const wrapper = mount(MobileCanvas, { props: { modelValue: original, language: 'en' } })
+  try {
+    await wrapper.get('[data-node="text"]').trigger('keydown.enter')
+    const old = wrapper.get<HTMLInputElement>('input[aria-label="Label"]')
+    await wrapper.get('[data-list-node-id="file"]').trigger('click')
+    const current = wrapper.get<HTMLInputElement>('input[aria-label="Label"]')
+    await current.trigger('compositionstart')
+    current.element.value = '中文'
+    await current.trigger('input')
+    old.element.value = 'old'
+    await old.trigger('compositionend')
+    expect(wrapper.emitted('compositionEnd')).toBeUndefined()
+    expect(wrapper.vm.source()).toBe(original)
+    await current.trigger('compositionend')
+    expect(JSON.parse(wrapper.vm.source()).nodes[2].label).toBe('中文')
+    expect(wrapper.emitted('compositionEnd')).toHaveLength(1)
+    expect(wrapper.emitted('update:modelValue')).toHaveLength(1)
+  } finally { wrapper.unmount() }
+})
+
+it('ignores an old label after reopening the same node and keeps the live field across languages', async () => {
+  const wrapper = mount(MobileCanvas, { props: { modelValue: original, language: 'en' } })
+  try {
+    const open = () => wrapper.get('[data-node="text"]').trigger('keydown.enter')
+    await open()
+    const old = wrapper.get<HTMLInputElement>('input[aria-label="Label"]')
+    await wrapper.get('button[aria-label="Collapse right sidebar"]').trigger('click')
+    await open()
+    const current = wrapper.get<HTMLInputElement>('input[aria-label="Label"]')
+    await old.trigger('compositionstart')
+    await old.setValue('stale')
+    expect(wrapper.emitted('compositionStart')).toBeUndefined()
+    expect(wrapper.vm.source()).toBe(original)
+    await current.trigger('compositionstart')
+    current.element.value = '当前标签'
+    await current.trigger('input')
+    await wrapper.setProps({ language: 'zh-CN' })
+    expect(wrapper.get('input[aria-label="标签"]').element).toBe(current.element)
+    await current.trigger('compositionend')
+    expect(JSON.parse(wrapper.vm.source()).nodes[1].label).toBe('当前标签')
+    expect(wrapper.emitted('update:modelValue')).toHaveLength(1)
+  } finally { wrapper.unmount() }
+})
+
 it.each(cases)('edits only the reviewed $target properties through the shared form and undoes the whole form', async ({ target, edge, fields }) => {
   const wrapper = mount(MobileCanvas, { props: { modelValue: original, language: 'en' } })
   const button = (label: string) => {
