@@ -38,6 +38,8 @@ Current release: [v0.6.0-beta11](https://github.com/KiriAky107/OpenNexus/release
 
 Local transcription distinguishes system memory or commit limits, worker memory budgets, Windows access violations and other process exits. For insufficient system memory, it asks you to save your work and close unused applications without reloading the model on the CPU. Diagnostics retain the exit code without exposing model paths.
 
+**Android preview** · [Download OpenNexus 0.1.0-alpha2 for ARM64](https://github.com/KiriAky107/OpenNexus/releases/tag/android-v0.1.0-alpha2) to edit Markdown notes and connect canvas nodes on Android 7.0 or later. Export important content before upgrading. Uninstalling removes app-private data.
+
 [Sync 0.8.0](https://github.com/KiriAky107/Sync-for-OpenNexus/releases/tag/v0.8.0) adds read-only reclamation plans, device progress, operations diagnostics and a bilingual console; [Community 0.8.0](https://github.com/KiriAky107/Community-for-OpenNexus/releases/tag/v0.8.0) adds grouped catalog browsing, text review, audit and key views, queue filters and a bilingual workbench.
 
 <div align="center">

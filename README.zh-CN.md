@@ -37,6 +37,8 @@
 
 本地转写分别提示系统可用或提交内存不足、工作进程预算超限、Windows 访问冲突和其他异常退出。系统内存不足时，提示先保存工作并关闭暂不用的程序，不重新加载 CPU 模型；诊断保留退出码，错误提示不包含模型路径。
 
+**Android 预览版** · 在运行 Android 7.0 或更高版本的 ARM64 手机上，[下载 OpenNexus 0.1.0-alpha2](https://github.com/KiriAky107/OpenNexus/releases/tag/android-v0.1.0-alpha2)，即可编辑 Markdown 笔记和连接画布节点。升级前请先导出重要内容，卸载会删除应用私有数据。
+
 [Sync 0.8.0](https://github.com/KiriAky107/Sync-for-OpenNexus/releases/tag/v0.8.0) 增加只读回收计划、设备进度、运维诊断与双语控制台；[Community 0.8.0](https://github.com/KiriAky107/Community-for-OpenNexus/releases/tag/v0.8.0) 增加聚合目录、文本审核、审计与公钥视图、队列筛选及双语工作台。
 
 <div align="center">
