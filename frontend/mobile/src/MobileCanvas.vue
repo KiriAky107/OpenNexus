@@ -200,12 +200,38 @@ function startComposition() { connectionTap = undefined; composing.value = true;
 function finishComposition() { composing.value = false; emit('compositionEnd') }
 function repairInput() { if (!composing.value && !props.readOnly) emit('update:modelValue', repairValue.value) }
 function endComposition(event: CompositionEvent, key: string, edge = false) { composing.value = false; field(event, key, edge); emit('compositionEnd') }
-function remove() { guarded(() => { model!.remove(selected.value, edgeId.value || undefined); selected.value = []; edgeId.value = ''; panel.value = false }) }
+function reconcileSelection(canvas: CanvasModel) {
+  // A pending pointer-up belongs to the previous document, even if its node survives.
+  cancel()
+  const ids = new Set(canvas.document.nodes.map(node => node.id))
+  selected.value = selected.value.filter(id => ids.has(id))
+  if (!ids.has(connectFrom.value)) connectFrom.value = ''
+  if (!canvas.document.edges.some(edge => edge.id === edgeId.value)) edgeId.value = ''
+  if (!selected.value.length && !edgeId.value) panel.value = false
+}
+function remove() {
+  guarded(() => {
+    model!.remove(selected.value, edgeId.value || undefined)
+    reconcileSelection(model!)
+  })
+}
 function duplicate() { guarded(() => { selected.value = model!.paste(model!.copy(selected.value)); edgeId.value = '' }) }
 function copySelection() { if (model && selected.value.length) clipboard.value = model.copy(selected.value); toolsMenu.value?.closeMenu(); closeToolbar() }
 function paste() { if (clipboard.value) guarded(() => { selected.value = model!.paste(clipboard.value); edgeId.value = '' }) }
-function undo() { if (invalidFields.value.size) { discardFields(); return }; guarded(() => { model!.undo(); discardFields(); selected.value = selected.value.filter(id => model!.document.nodes.some(node => node.id === id)); if (!model!.document.edges.some(edge => edge.id === edgeId.value)) edgeId.value = ''; panel.value = false }) }
-function redo() { guarded(() => model!.redo()) }
+function undo() {
+  if (invalidFields.value.size) { discardFields(); return }
+  guarded(() => {
+    model!.undo()
+    discardFields()
+    reconcileSelection(model!)
+    panel.value = false
+  })
+}
+function redo() {
+  guarded(() => {
+    if (model!.redo()) reconcileSelection(model!)
+  })
+}
 function openReference() {
   const node = activeNode.value
   if (node?.type === 'link') emit('link', node.url!)

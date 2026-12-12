@@ -16,6 +16,91 @@ async function select(wrapper: ReturnType<typeof mount>) {
   await pointer(wrapper, '[data-node="a"]', 'pointerdown', { pointerId: 1, button: 0, clientX: 25, clientY: 35 })
   await pointer(wrapper, '.canvas-viewport', 'pointerup', { pointerId: 1 })
 }
+const linked = JSON.stringify({
+  nodes: [
+    { id: 'a', type: 'text', x: 20, y: 30, width: 100, height: 80, text: 'First' },
+    { id: 'b', type: 'text', x: 220, y: 30, width: 100, height: 80, text: 'Second' },
+  ],
+  edges: [{ id: 'ab', fromNode: 'a', toNode: 'b' }],
+})
+const linkedCanvas = () => mount(MobileCanvas, { props: { modelValue: linked, language: 'en' } })
+const more = (wrapper: ReturnType<typeof mount>) => wrapper.get('button[aria-label="More canvas actions"]').trigger('click')
+async function deleteSelected(wrapper: ReturnType<typeof mount>) {
+  await more(wrapper)
+  await button(wrapper, 'Delete selected').trigger('click')
+}
+
+it.each(['node', 'edge'])('history deletion clears a reselected %s on redo', async (kind) => {
+  const wrapper = linkedCanvas()
+  const choose = () => kind === 'node' ? select(wrapper) : wrapper.get('[data-edge="ab"]').trigger('click')
+  try {
+    await choose()
+    await deleteSelected(wrapper)
+    const deleted = wrapper.vm.source()
+    expect(deleted).not.toBe(linked)
+    await button(wrapper, 'Undo').trigger('click')
+    expect(wrapper.vm.source()).toBe(linked)
+    await choose()
+    await button(wrapper, 'Properties').trigger('click')
+    expect(wrapper.find('.canvas-properties').exists()).toBe(true)
+    await button(wrapper, 'Redo').trigger('click')
+    expect(wrapper.vm.source()).toBe(deleted)
+    await more(wrapper)
+    for (const label of ['Delete selected', 'Properties', 'Copy', 'Duplicate']) {
+      expect(button(wrapper, label).element).toHaveProperty('disabled', true)
+    }
+    expect(wrapper.find('.canvas-properties').exists()).toBe(false)
+    await button(wrapper, 'Undo').trigger('click')
+    expect(button(wrapper, 'Properties').element).toHaveProperty('disabled', true)
+    expect(wrapper.emitted('update:modelValue')).toHaveLength(4)
+  } finally { wrapper.unmount() }
+})
+
+it('history deletion keeps only surviving nodes in a multi-selection', async () => {
+  const wrapper = linkedCanvas()
+  try {
+    await select(wrapper)
+    await deleteSelected(wrapper)
+    await button(wrapper, 'Undo').trigger('click')
+    await button(wrapper, 'Select several').trigger('click')
+    await select(wrapper)
+    await pointer(wrapper, '[data-node="b"]', 'pointerdown', { pointerId: 2, button: 0, clientX: 230, clientY: 40 })
+    const connect = wrapper.get('button[aria-label="Connect selected nodes"]')
+    expect(connect.element).toHaveProperty('disabled', false)
+    await button(wrapper, 'Redo').trigger('click')
+    expect(connect.element).toHaveProperty('disabled', true)
+    await button(wrapper, 'Properties').trigger('click')
+    expect(wrapper.get('.canvas-properties textarea').element).toHaveProperty('value', 'Second')
+  } finally { wrapper.unmount() }
+})
+
+it.each(['direct', 'redo', 'late release'])('history deletion drops a removed connection source (%s)', async (mode) => {
+  const wrapper = linkedCanvas()
+  const release = (clientX: number) => pointer(wrapper, '.canvas-viewport', 'pointerup', { pointerId: 1, clientX, clientY: 35 })
+  try {
+    if (mode !== 'direct') {
+      await select(wrapper)
+      await deleteSelected(wrapper)
+      await button(wrapper, 'Undo').trigger('click')
+    }
+    await button(wrapper, 'Connect nodes').trigger('click')
+    await pointer(wrapper, '[data-node="a"]', 'pointerdown', { pointerId: 1, button: 0, clientX: 25, clientY: 35 })
+    if (mode !== 'late release') await release(25)
+    if (mode === 'direct') await deleteSelected(wrapper)
+    else await button(wrapper, 'Redo').trigger('click')
+    if (mode === 'late release') await release(25)
+    const deleted = wrapper.vm.source()
+    expect(JSON.parse(deleted).nodes).toHaveLength(1)
+    await pointer(wrapper, '[data-node="b"]', 'pointerdown', { pointerId: 1, button: 0, clientX: 225, clientY: 35 })
+    await release(225)
+    expect(wrapper.vm.source()).toBe(deleted)
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(button(wrapper, 'Connect nodes').attributes('aria-pressed')).toBe('true')
+    await button(wrapper, 'Properties').trigger('click')
+    expect(wrapper.get('.canvas-properties textarea').element).toHaveProperty('value', 'Second')
+  } finally { wrapper.unmount() }
+})
+
 it('keeps exact source and plain node text while language changes without document edits', async () => {
   const wrapper = setup()
   expect(wrapper.text()).toContain('<script>bad()</script>'); expect(wrapper.find('script').exists()).toBe(false)
