@@ -33,6 +33,14 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     const view = state.view
     return !disposed && Boolean(view && c.epoch === epoch && c.id === view.draft.id && c.session === view.draft.edit_session)
   }
+  // A draft receipt confirms the captured edit only. Navigation can outlive that edit.
+  function requireUnchanged(c: Capture | null) {
+    if (state.composing) throw new Error('INPUT_COMPOSITION_ACTIVE')
+    if (!c && !state.view) return
+    if (!c || !current(c) || state.generation !== c.generation || state.content !== c.content) {
+      throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
+    }
+  }
   function clearError() { state.error = ''; feedback++ }
   function reportError(code: string) { state.error = code; feedback++ }
   function fail(c: Capture, error: unknown) { if (current(c)) reportError(errorCode(error)) }
@@ -45,18 +53,23 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     state.saveRefreshError = ''
     clearError(); state.composing = false
   }
-  async function persist(c: Capture): Promise<Draft> {
-    const owner = feedback
-    if (current(c)) state.persisting = true
+  async function persist(c: Capture, owner: number) {
+    if (!current(c)) throw new Error('DRAFT_SESSION_CHANGED')
+    state.persisting = true
     try {
       const result = await rpc<Draft>({ kind: 'persist_draft', draft_id: c.id, edit_session: c.session, generation: c.generation, content: c.content })
+      if (!result || result.id !== c.id || result.edit_session !== c.session || result.path !== c.path
+        || result.generation !== c.generation || result.content !== c.content) {
+        throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
+      }
       if (current(c)) {
-        state.persistedGeneration = Math.max(state.persistedGeneration, result.generation)
+        state.persistedGeneration = Math.max(state.persistedGeneration, c.generation)
         if (state.error && feedback === owner) clearError()
       }
-      return result
-    } catch (error) { fail(c, error); throw error }
-    finally { if (current(c)) state.persisting = false }
+    } catch (error) {
+      if (feedback === owner || !state.error) fail(c, error)
+      throw error
+    } finally { if (current(c)) state.persisting = false }
   }
   function schedule() {
     stopTimer()
@@ -72,20 +85,27 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     if (state.composing) throw new Error('INPUT_COMPOSITION_ACTIVE')
     const c = capture()
     if (!c) return
+    const owner = feedback
     await enqueue(async () => {
       if (current(c) && c.generation <= state.persistedGeneration) return
-      await persist(c)
+      await persist(c, owner)
     })
   }
   async function open(action: () => Promise<DraftView>) {
-    const request = ++navigation
+    const request = ++navigation, previous = capture(), owner = feedback
     state.loading = true
     try {
       await flush()
-      const view = await enqueue(action)
-      if (!disposed && request === navigation) applyView(view)
+      const view = await enqueue(() => {
+        requireUnchanged(previous)
+        return action()
+      })
+      if (!disposed && request === navigation) {
+        requireUnchanged(previous)
+        applyView(view)
+      }
     } catch (error) {
-      if (!disposed && request === navigation) reportError(errorCode(error))
+      if (!disposed && request === navigation && (feedback === owner || !state.error)) reportError(errorCode(error))
       throw error
     } finally { if (!disposed && request === navigation) state.loading = false }
   }
@@ -114,10 +134,11 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     if (state.pendingSave) throw new Error('PENDING_SAVE_REQUIRES_REVIEW')
     if (state.generation === state.savedGeneration && state.view?.draft.file_id) return
     stopTimer(); state.saving = true; clearError()
+    const owner = feedback
     return enqueue(async () => {
       let phase: 'persist' | 'prepare' | 'apply' = 'persist'
       try {
-        await persist(c)
+        await persist(c, owner)
         phase = 'prepare'
         let intent = await rpc<SaveIntent>({ kind: 'prepare_save', draft_id: c.id, edit_session: c.session, generation: c.generation })
         if (current(c)) state.pendingSave = intent
@@ -127,9 +148,9 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         if (current(c)) { state.savedGeneration = intent.generation; state.pendingSave = null; state.unknownSave = false }
         await refreshAfterSave(c)
       } catch (error) {
-        if (current(c)) {
+        if (current(c) && phase !== 'persist') {
           reportError(errorCode(error))
-          if (phase === 'apply' || phase === 'prepare') state.unknownSave = !knownRejection.has(state.error)
+          state.unknownSave = !knownRejection.has(state.error)
         }
         if (phase === 'apply' && knownRejection.has(errorCode(error))) await refresh(c).catch(() => undefined)
         throw error
@@ -192,8 +213,10 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     })
   }
   async function close() {
+    const previous = capture()
     await flush()
-    navigation++; epoch++; state.view = null; state.content = ''; clearError()
+    requireUnchanged(previous)
+    navigation++; epoch++; state.loading = false; state.view = null; state.content = ''; clearError()
   }
   async function closeAfterDiscard(id: string) {
     stopTimer(); await tail
@@ -211,11 +234,15 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       await flush().catch(error => {
         if (!['DRAFT_SESSION_CHANGED', 'DRAFT_NOT_FOUND'].includes(errorCode(error))) throw error
       })
+      requireUnchanged(c)
       const content = /\.canvas$/i.test(c.path)
         ? c.content
         : rebaseImportedImages(c.content, c.path, path) ?? c.content
       const view = await enqueue(() => rpc<DraftView>({ kind: 'create_draft', path, content }))
-      if (current(c) && request === navigation) applyView(view)
+      if (current(c) && request === navigation) {
+        requireUnchanged(c)
+        applyView(view)
+      }
     } catch (error) { fail(c, error); throw error }
     finally { if (!disposed && request === navigation) state.loading = false }
   }
