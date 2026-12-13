@@ -38,9 +38,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          result=$(cargo test --lib --no-default-features --locked \
+          for test_name in \
             mobile_workspace::tests::discard_requires_the_reviewed_canvas_revision_and_session \
-            mobile_workspace::tests::discarded_pending_draft_cannot_be_saved_by_a_late_apply_and_copy_keeps_both_texts \
-            -- --exact --nocapture)
-          printf '%s\n' "$result"
-          grep -Fq '2 passed; 0 failed; 0 ignored' <<< "$result"
+            mobile_workspace::tests::discarded_pending_draft_cannot_be_saved_by_a_late_apply_and_copy_keeps_both_texts
+          do
+            result=$(cargo test --lib --no-default-features --locked "$test_name" -- --exact --nocapture) || {
+              printf '%s\n' "$result"
+              exit 1
+            }
+            printf '%s\n' "$result"
+            grep -Fq '1 passed; 0 failed; 0 ignored' <<< "$result"
+          done
