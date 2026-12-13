@@ -276,3 +276,142 @@ it.each(['success', 'failure'])('keeps newer feedback on delayed Canvas status %
     expect(session.state.error).toBe('CANVAS_EDITOR_CONTENT_CHANGED')
   } finally { session.dispose() }
 })
+
+const committed = { ...original, state: 'committed' as const }
+const savedView = {
+  ...pendingView, pending_save: null,
+  draft: { ...pendingView.draft, saved_generation: 2, base_hash: 'updated' },
+}
+
+async function saveCanvasWith(replies: Partial<Record<MobileRequest['kind'], unknown>>, recovering = false) {
+  const calls: MobileRequest[] = []
+  const session = createNoteSession((async (request: MobileRequest) => {
+    calls.push(request)
+    if (request.kind === 'open_draft') return recovering ? pendingView : initial
+    if (request.kind === 'persist_draft') return { ...initial.draft, generation: request.generation, content: request.content }
+    if (request.kind in replies) return replies[request.kind]
+    throw Error('Unexpected ' + request.kind)
+  }) as NativeRequest)
+  await session.openDraft('board')
+  session.edit(recovering ? latest : first)
+  return { session, calls }
+}
+
+it.each([
+  { operation_id: '' }, { operation_id: '   ' }, { draft_id: 'other' }, { generation: 3 },
+  { expected: 'wrong' }, { content: first + '\r\n' }, { path: 'b.canvas' }, { file_id: null },
+  { state: 'cancelled' }, { state: 'rejected' }, { state: 'committed', content: latest },
+])('blocks Canvas save before applying an invalid prepare receipt %o', async change => {
+  const { session, calls } = await saveCanvasWith({
+    prepare_save: { ...original, ...change }, apply_save: committed, draft_status: savedView,
+  })
+  try {
+    await expect(session.save()).rejects.toThrow('MOBILE_SAVE_NOT_CONFIRMED')
+    expect(session.state).toMatchObject({ content: first, pendingSave: null, unknownSave: true, savedGeneration: 1 })
+    await expect(session.save()).rejects.toThrow('PENDING_SAVE_REQUIRES_REVIEW')
+    expect(calls.map(r => r.kind)).toEqual(['open_draft', 'persist_draft', 'prepare_save'])
+  } finally { session.dispose() }
+})
+
+it.each([
+  { operation_id: 'save-b' }, { content: latest }, { draft_id: 'other' }, { generation: 3 },
+  { file_id: 'file-b' }, { path: 'b.canvas' }, { expected: 'changed' }, { error: 'FILESYSTEM_ERROR' },
+])('retains the original Canvas save on a mismatched apply receipt %o', async change => {
+  const { session, calls } = await saveCanvasWith({
+    prepare_save: original, apply_save: { ...committed, ...change }, draft_status: savedView,
+  })
+  try {
+    await expect(session.save()).rejects.toThrow('MOBILE_SAVE_NOT_CONFIRMED')
+    expect(session.state).toMatchObject({ pendingSave: original, unknownSave: true, savedGeneration: 1, content: first })
+    expect(calls.at(-1)).toEqual({ kind: 'apply_save', operation_id: 'save-a' })
+  } finally { session.dispose() }
+})
+
+it.each(['retryOriginal', 'cancelOriginal'] as const)('checks the original Canvas save before %s', async action => {
+  const { session, calls } = await saveCanvasWith({
+    observe_save: { ...original, operation_id: 'save-b' }, apply_save: committed,
+    cancel_save: { ...original, state: 'cancelled' }, draft_status: savedView,
+  }, true)
+  try {
+    await expect(session[action]()).rejects.toThrow('MOBILE_SAVE_NOT_CONFIRMED')
+    expect(calls.slice(1)).toEqual([{ kind: 'observe_save', operation_id: 'save-a' }])
+    expect(session.state).toMatchObject({ pendingSave: original, unknownSave: true, content: latest, savedGeneration: 1 })
+  } finally { session.dispose() }
+})
+
+it.each([
+  { observe_save: { ...committed, generation: 3 } },
+  { observe_save: { ...original, state: 'cancelled', expected: 'other' } },
+  { observe_save: { ...original, state: 'unknown' } },
+  { observe_save: original, apply_save: { ...committed, path: 'other.canvas' } },
+  { observe_save: original, cancel_save: { ...original, state: 'cancelled', operation_id: 'other' } },
+])('rejects an unrelated recovery receipt for a Canvas save %o', async replies => {
+  const { session, calls } = await saveCanvasWith({ ...replies, draft_status: savedView }, true)
+  try {
+    const recovery = 'cancel_save' in replies ? session.cancelOriginal() : session.retryOriginal()
+    await expect(recovery).rejects.toThrow('MOBILE_SAVE_NOT_CONFIRMED')
+    expect(session.state).toMatchObject({ pendingSave: original, unknownSave: true, content: latest, savedGeneration: 1 })
+    expect(calls.some(r => r.kind === 'draft_status')).toBe(false)
+  } finally { session.dispose() }
+})
+
+it('accepts a committed Canvas save from prepare without another apply', async () => {
+  const { session, calls } = await saveCanvasWith({ prepare_save: committed, draft_status: savedView })
+  try {
+    await session.save()
+    expect(session.state).toMatchObject({ savedGeneration: 2, pendingSave: null, unknownSave: false })
+    expect(calls.map(r => r.kind)).toEqual(['open_draft', 'persist_draft', 'prepare_save', 'draft_status'])
+  } finally { session.dispose() }
+})
+
+it('accepts a Canvas save committed during cancellation without replacing later input', async () => {
+  const { session, calls } = await saveCanvasWith({
+    observe_save: original, cancel_save: committed, draft_status: savedView,
+  }, true)
+  try {
+    await session.cancelOriginal()
+    expect(session.state).toMatchObject({ savedGeneration: 2, pendingSave: null, unknownSave: false, content: latest })
+    expect(calls.map(r => r.kind)).toEqual(['open_draft', 'observe_save', 'cancel_save', 'draft_status'])
+  } finally { session.dispose() }
+})
+
+it('requires explicit review of a previously failed Canvas save returned by prepare', async () => {
+  const failed = { ...original, error: 'FILESYSTEM_ERROR' }
+  const { session, calls } = await saveCanvasWith({ prepare_save: failed, apply_save: committed, draft_status: savedView })
+  try {
+    await expect(session.save()).rejects.toThrow('PENDING_SAVE_REQUIRES_REVIEW')
+    expect(session.state).toMatchObject({ pendingSave: failed, savedGeneration: 1, content: first })
+    expect(calls.at(-1)?.kind).toBe('prepare_save')
+  } finally { session.dispose() }
+})
+
+it.each([true, false])('checks the clicked Canvas save after lost prepare and later draft persistence (matches=%s)', async matches => {
+  const status = {
+    ...pendingView, draft: { ...pendingView.draft, content: latest, generation: 3 },
+    pending_save: { ...original, content: matches ? first : 'unrelated' },
+  }
+  const { session, calls } = await saveCanvasWith({ prepare_save: null, draft_status: status })
+  try {
+    await expect(session.save()).rejects.toThrow('MOBILE_SAVE_NOT_CONFIRMED')
+    session.edit(latest)
+    await session.flush()
+    if (matches) await session.checkResult()
+    else await expect(session.checkResult()).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+    expect(session.state.pendingSave).toEqual(matches ? original : null)
+    expect(session.state).toMatchObject({ unknownSave: true, savedGeneration: 1, persistedGeneration: 3, content: latest })
+    expect(calls.map(r => r.kind)).toEqual(['open_draft', 'persist_draft', 'prepare_save', 'persist_draft', 'draft_status'])
+  } finally { session.dispose() }
+})
+
+it('never sends a Canvas save after disposal while prepare is pending', async () => {
+  let resolve!: (value: typeof original) => void, start!: () => void
+  const started = new Promise<void>(ok => { start = ok })
+  const prepare = new Promise<typeof original>(ok => { resolve = ok })
+  const { session, calls } = await saveCanvasWith({ get prepare_save() { start(); return prepare } })
+  const saving = session.save()
+  await started
+  session.dispose()
+  resolve(original)
+  await saving
+  expect(calls.at(-1)?.kind).toBe('prepare_save')
+})

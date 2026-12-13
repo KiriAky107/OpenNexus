@@ -10,6 +10,23 @@ export function errorCode(error: unknown): string {
 interface Capture { epoch: number; id: string; session: string; path: string; generation: number; content: string }
 const knownRejection = new Set(['REVISION_CONFLICT', 'INVALID_OPERATION', 'UNSAFE_PATH', 'FILE_IDENTITY_CHANGED', 'SAVE_REQUIRES_REVIEW', 'DRAFT_SESSION_CHANGED', 'DRAFT_GENERATION_CONFLICT', 'PENDING_SAVE_REQUIRES_REVIEW', 'CANVAS_INVALID', 'CANVAS_TOO_LARGE', 'CANVAS_TOO_COMPLEX'])
 
+type SavePayload = Pick<SaveIntent, 'draft_id' | 'file_id' | 'path' | 'expected' | 'generation' | 'content'>
+
+function matchesSave(result: SaveIntent, frozen: SavePayload) {
+  return result.draft_id === frozen.draft_id && result.file_id === frozen.file_id
+    && result.path === frozen.path && result.expected === frozen.expected
+    && result.generation === frozen.generation && result.content === frozen.content
+}
+
+function requireSaveReceipt(result: SaveIntent, frozen: SavePayload, states: SaveIntent['state'][], id?: string) {
+  if (!result || typeof result.operation_id !== 'string' || !result.operation_id.trim()
+    || (id !== undefined && result.operation_id !== id) || !matchesSave(result, frozen)
+    || !states.includes(result.state)
+    || (result.error !== null && (result.state === 'committed' || typeof result.error !== 'string'))) {
+    throw new Error('MOBILE_SAVE_NOT_CONFIRMED')
+  }
+}
+
 export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   const state = reactive({
     view: null as DraftView | null, content: '', generation: 0, persistedGeneration: 0, savedGeneration: 0,
@@ -18,6 +35,8 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   })
   let epoch = 0, navigation = 0, disposed = false
   let feedback = 0
+  // Keep the clicked version until a lost prepare response is reconciled, even after later edits.
+  let unconfirmedPrepare: SavePayload | null = null
   // The last acknowledged draft can differ from both the open view and live input.
   let persistedContent = ''
   function rememberDraft(generation: number, content: string) {
@@ -53,6 +72,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   function stopTimer() { if (timer) { clearTimeout(timer); timer = undefined } }
   function applyView(view: DraftView) {
     epoch++
+    unconfirmedPrepare = null
     state.view = view; state.content = view.draft.content; state.generation = view.draft.generation
     rememberDraft(view.draft.generation, view.draft.content)
     state.savedGeneration = view.draft.saved_generation
@@ -122,17 +142,15 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       // A definite rejection may remove the intent without advancing the saved version.
       return !original || !state.unknownSave || draft.saved_generation === original.generation
     }
-    if (!pending || pending.state !== 'prepared' || typeof pending.operation_id !== 'string' || !pending.operation_id
+    if (!pending || pending.state !== 'prepared' || typeof pending.operation_id !== 'string' || !pending.operation_id.trim()
       || pending.draft_id !== draft.id || pending.file_id !== draft.file_id || pending.path !== draft.path
       || pending.expected !== draft.base_hash || !Number.isSafeInteger(pending.generation)
       || pending.generation <= draft.saved_generation || pending.generation > draft.generation
       || typeof pending.content !== 'string'
       || (pending.generation === draft.generation && pending.content !== draft.content)) return false
     // A lost prepare response can leave the editor without an operation ID.
-    if (!original) return state.unknownSave
-    return pending.operation_id === original.operation_id && pending.generation === original.generation
-      && pending.content === original.content && pending.expected === original.expected
-      && pending.file_id === original.file_id && pending.path === original.path
+    if (!original) return state.unknownSave && !!unconfirmedPrepare && matchesSave(pending, unconfirmedPrepare)
+    return pending.operation_id === original.operation_id && matchesSave(pending, original)
   }
   async function refresh(c: Capture, source: 'status' | 'image' = 'status') {
     const result = await rpc<DraftView>({ kind: 'draft_status', draft_id: c.id })
@@ -149,6 +167,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       || (draft.saved_generation !== state.savedGeneration && draft.saved_generation !== state.pendingSave?.generation)
       || draft.saved_generation < state.savedGeneration || draft.saved_generation > draft.generation
       || !matchesPending(draft, result.pending_save)) throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
+    unconfirmedPrepare = null
     state.view = result
     rememberDraft(draft.generation, draft.content)
     state.savedGeneration = result.draft.saved_generation
@@ -166,7 +185,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     if (state.composing) throw new Error('INPUT_COMPOSITION_ACTIVE')
     const c = capture()
     if (!c || state.saving || state.saveRefreshError) return
-    if (state.pendingSave) throw new Error('PENDING_SAVE_REQUIRES_REVIEW')
+    if (state.pendingSave || state.unknownSave) throw new Error('PENDING_SAVE_REQUIRES_REVIEW')
     if (state.generation === state.savedGeneration && state.view?.draft.file_id) return
     stopTimer(); state.saving = true; clearError()
     const owner = feedback
@@ -174,20 +193,35 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       let phase: 'persist' | 'prepare' | 'apply' = 'persist'
       try {
         await persist(c, owner)
+        const draft = state.view?.draft
+        if (!draft || !current(c)) throw new Error('DRAFT_SESSION_CHANGED')
+        const frozen = { draft_id: c.id, file_id: draft.file_id, path: c.path, expected: draft.base_hash,
+          generation: c.generation, content: c.content }
         phase = 'prepare'
-        let intent = await rpc<SaveIntent>({ kind: 'prepare_save', draft_id: c.id, edit_session: c.session, generation: c.generation })
-        if (current(c)) state.pendingSave = intent
-        phase = 'apply'
-        if (intent.state !== 'committed') intent = await rpc<SaveIntent>({ kind: 'apply_save', operation_id: intent.operation_id })
-        if (intent.state !== 'committed') throw new Error('MOBILE_SAVE_NOT_CONFIRMED')
-        if (current(c)) { state.savedGeneration = intent.generation; state.pendingSave = null; state.unknownSave = false }
+        unconfirmedPrepare = frozen
+        const intent = await rpc<SaveIntent>({ kind: 'prepare_save', draft_id: c.id, edit_session: c.session, generation: c.generation })
+        requireSaveReceipt(intent, frozen, ['prepared', 'committed'])
+        if (!current(c)) return
+        unconfirmedPrepare = null
+        if (intent.state === 'prepared') {
+          const id = intent.operation_id
+          state.pendingSave = { ...intent }
+          if (intent.error !== null) throw new Error('PENDING_SAVE_REQUIRES_REVIEW')
+          phase = 'apply'
+          const result = await rpc<SaveIntent>({ kind: 'apply_save', operation_id: id })
+          requireSaveReceipt(result, frozen, ['committed'], id)
+          if (!current(c)) return
+        }
+        state.savedGeneration = c.generation; state.pendingSave = null; state.unknownSave = false
         await refreshAfterSave(c)
       } catch (error) {
         if (current(c) && phase !== 'persist') {
-          reportError(errorCode(error))
-          state.unknownSave = !knownRejection.has(state.error)
+          const code = errorCode(error)
+          if (feedback === owner || !state.error) reportError(code)
+          state.unknownSave = !knownRejection.has(code)
+          if (!state.unknownSave) unconfirmedPrepare = null
         }
-        if (phase === 'apply' && knownRejection.has(errorCode(error))) await refresh(c).catch(() => undefined)
+        if (current(c) && phase === 'apply' && knownRejection.has(errorCode(error))) await refresh(c).catch(() => undefined)
         throw error
       } finally { if (current(c)) state.saving = false }
     })
@@ -221,30 +255,44 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     await enqueue(() => refresh(inserted, 'image'))
   }
   async function original(action: 'apply_save' | 'cancel_save') {
-    const c = capture(), id = state.pendingSave?.operation_id
-    if (!c || !id || state.saving) return
+    const c = capture(), pending = state.pendingSave
+    if (!c || !pending || state.saving) return
+    const frozen = { ...pending }, id = frozen.operation_id
     state.saving = true; clearError()
+    const owner = feedback
     return enqueue(async () => {
       let receivedResult = false
       try {
-        // Only a still-prepared original accepts an explicit retry or cancellation.
+        if (!current(c) || state.pendingSave?.operation_id !== id) return
+        const draft = state.view!.draft
+        if (frozen.draft_id !== c.id || frozen.path !== c.path || frozen.file_id !== draft.file_id
+          || frozen.expected !== draft.base_hash || typeof id !== 'string' || !id.trim()
+          || frozen.state !== 'prepared') throw new Error('MOBILE_SAVE_NOT_CONFIRMED')
         let result = await rpc<SaveIntent>({ kind: 'observe_save', operation_id: id })
-        if (result.state === 'prepared') result = await rpc<SaveIntent>({ kind: action, operation_id: id })
-        receivedResult = true
-        if (current(c)) {
-          state.pendingSave = result.state === 'prepared' ? result : null
-          state.unknownSave = result.state === 'prepared'
-          if (result.state === 'committed') state.savedGeneration = result.generation
-          if (result.state === 'rejected') reportError(result.error ?? 'SAVE_REQUIRES_REVIEW')
+        requireSaveReceipt(result, frozen, ['prepared', 'committed', 'cancelled', 'rejected'], id)
+        if (!current(c)) return
+        if (result.state === 'prepared' || result.state === 'committed') {
+          const persisted = { ...draft, generation: state.persistedGeneration, content: persistedContent }
+          if (!matchesPending(persisted, frozen)) throw new Error('MOBILE_SAVE_NOT_CONFIRMED')
         }
+        if (result.state === 'prepared') {
+          result = await rpc<SaveIntent>({ kind: action, operation_id: id })
+          requireSaveReceipt(result, frozen, action === 'apply_save' ? ['committed'] : ['cancelled', 'committed', 'rejected'], id)
+          if (!current(c)) return
+        }
+        receivedResult = true
+        state.pendingSave = null
+        state.unknownSave = false
+        if (result.state === 'committed') state.savedGeneration = frozen.generation
+        if (result.state === 'rejected' && (feedback === owner || !state.error)) reportError(result.error ?? 'SAVE_REQUIRES_REVIEW')
         if (result.state === 'committed') await refreshAfterSave(c)
         else await refresh(c)
       } catch (error) {
-        fail(c, error)
+        if (feedback === owner || !state.error) fail(c, error)
         if (!receivedResult) {
           const rejected = knownRejection.has(errorCode(error))
           if (current(c)) state.unknownSave = !rejected
-          if (rejected) await refresh(c).catch(() => undefined)
+          if (current(c) && rejected) await refresh(c).catch(() => undefined)
         }
         throw error
       }
@@ -255,11 +303,13 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     const previous = capture()
     await flush()
     requireUnchanged(previous)
+    unconfirmedPrepare = null
     navigation++; epoch++; state.loading = false; state.view = null; state.content = ''; persistedContent = ''; clearError()
   }
   async function closeAfterDiscard(id: string) {
     stopTimer(); await tail
     if (state.view?.draft.id !== id) return
+    unconfirmedPrepare = null
     navigation++; epoch++; state.view = null; state.content = ''; persistedContent = ''; clearError()
   }
   async function copy(path: string) {
