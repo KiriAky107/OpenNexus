@@ -214,18 +214,32 @@ impl DraftStore {
         self.get(&id)
     }
 
-    pub fn discard(&mut self, ws: &Workspace, id: &str, session: &str) -> Result<()> {
-        let original = self.get(id)?;
-        if original.edit_session != session || Uuid::parse_str(session).is_err() {
+    pub fn discard(&self, reviewed: &Draft) -> Result<()> {
+        if Uuid::parse_str(&reviewed.edit_session).is_err() {
             return Err(HostError::new("DRAFT_SESSION_CHANGED"));
         }
-        if let Some(pending) = self.pending(id)? {
-            self.cancel_save(ws, &pending.operation_id)?;
+        // Compare and delete in a single statement. A discard never cancels another operation.
+        let removed = self.db.execute(
+            "DELETE FROM drafts
+             WHERE id=?1 AND edit_session=?2 AND generation=?3 AND saved_generation=?4
+               AND file_id IS ?5 AND path=?6 AND base_hash=?7 AND content=?8
+               AND NOT EXISTS (SELECT 1 FROM save_intents WHERE draft_id=?1 AND state='prepared')
+               AND NOT EXISTS (SELECT 1 FROM image_intents WHERE draft_id=?1 AND state='prepared')
+               AND NOT EXISTS (SELECT 1 FROM mutation_intents WHERE file_id=?5 AND state='prepared')",
+            params![
+                reviewed.id,
+                reviewed.edit_session,
+                reviewed.generation,
+                reviewed.saved_generation,
+                reviewed.file_id,
+                reviewed.path,
+                reviewed.base_hash,
+                reviewed.content,
+            ],
+        )?;
+        if removed != 1 {
+            return Err(HostError::new("MOBILE_EDITOR_CONTENT_CHANGED"));
         }
-        if let Some(pending) = self.pending_image(id)? {
-            self.cancel_image(&pending.operation_id)?;
-        }
-        self.db.execute("DELETE FROM drafts WHERE id=?1", [id])?;
         Ok(())
     }
 

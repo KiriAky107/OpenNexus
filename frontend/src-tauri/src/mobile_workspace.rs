@@ -83,6 +83,11 @@ pub enum MobileRequest {
     DiscardDraft {
         draft_id: String,
         edit_session: String,
+        generation: i64,
+        saved_generation: i64,
+        file_id: Option<String>,
+        path: String,
+        base_hash: String,
     },
     PrepareMutation {
         action: String,
@@ -397,10 +402,29 @@ impl MobileWorkspace {
             DiscardDraft {
                 draft_id,
                 edit_session,
+                generation,
+                saved_generation,
+                file_id,
+                path,
+                base_hash,
             } => {
-                self.drafts
-                    .discard(&self.workspace, &draft_id, &edit_session)?;
-                Ok(json!({"discarded":true}))
+                let draft = self.drafts.get(&draft_id)?;
+                if draft.edit_session != edit_session {
+                    return Err(HostError::new("DRAFT_SESSION_CHANGED"));
+                }
+                if draft.generation != generation
+                    || draft.saved_generation != saved_generation
+                    || draft.file_id != file_id
+                    || draft.path != path
+                    || draft.base_hash != base_hash
+                {
+                    return Err(HostError::new("MOBILE_EDITOR_CONTENT_CHANGED"));
+                }
+                self.drafts.discard(&draft)?;
+                Ok(json!({
+                    "discarded": true, "draft_id": draft_id,
+                    "edit_session": edit_session, "generation": generation
+                }))
             }
             PrepareMutation {
                 action,
@@ -894,6 +918,41 @@ mod tests {
     }
 
     #[test]
+    fn discard_requires_the_reviewed_canvas_revision_and_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut engine = MobileWorkspace::open(temp.path()).unwrap();
+        let draft = engine.drafts.create(&engine.workspace, "a.canvas").unwrap();
+        let request = |d: &Draft| {
+            serde_json::from_value::<MobileRequest>(json!({
+                "kind": "discard_draft", "draft_id": d.id, "edit_session": d.edit_session,
+                "generation": d.generation, "saved_generation": d.saved_generation,
+                "path": d.path, "file_id": d.file_id, "base_hash": d.base_hash
+            }))
+            .unwrap()
+        };
+        let newer = engine
+            .drafts
+            .persist(&draft.id, &draft.edit_session, 2, "newer invalid canvas")
+            .unwrap();
+        assert!(engine.drafts.discard(&draft).is_err());
+        assert!(engine.dispatch(request(&draft)).is_err());
+        assert_eq!(engine.drafts.get(&draft.id).unwrap(), newer);
+        let reopened = engine.drafts.checkout(&draft.id).unwrap();
+        assert!(engine.dispatch(request(&newer)).is_err());
+        assert_eq!(engine.drafts.get(&draft.id).unwrap(), reopened);
+        let receipt = engine.dispatch(request(&reopened)).unwrap();
+        assert_eq!(
+            receipt,
+            json!({
+                "discarded": true, "draft_id": reopened.id,
+                "edit_session": reopened.edit_session, "generation": 2
+            })
+        );
+        assert!(engine.dispatch(request(&reopened)).is_err());
+        assert_eq!(engine.drafts.get(&draft.id).unwrap_err().code, "DRAFT_NOT_FOUND");
+    }
+
+    #[test]
     fn discarded_pending_draft_cannot_be_saved_by_a_late_apply_and_copy_keeps_both_texts() {
         let temp = tempfile::tempdir().unwrap();
         let mut engine = MobileWorkspace::open(temp.path()).unwrap();
@@ -912,10 +971,14 @@ mod tests {
             .unwrap();
         assert_eq!(copy.content, "keep me");
         assert_eq!(engine.drafts.get(&draft.id).unwrap().content, "keep me");
+        let reviewed = engine.drafts.get(&draft.id).unwrap();
+        assert!(engine.drafts.discard(&reviewed).is_err());
+        assert_eq!(engine.drafts.pending(&draft.id).unwrap(), Some(intent.clone()));
         engine
             .drafts
-            .discard(&engine.workspace, &draft.id, &draft.edit_session)
+            .cancel_save(&engine.workspace, &intent.operation_id)
             .unwrap();
+        engine.drafts.discard(&reviewed).unwrap();
         assert_eq!(
             engine
                 .drafts

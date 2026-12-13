@@ -34,3 +34,13 @@ jobs:
             -- --exact --nocapture)
           printf '%s\n' "$result"
           grep -Fq '1 passed; 0 failed; 0 ignored' <<< "$result"
+      - name: Test draft discard ownership and pending save protection
+        shell: bash
+        run: |
+          set -euo pipefail
+          result=$(cargo test --lib --no-default-features --locked \
+            mobile_workspace::tests::discard_requires_the_reviewed_canvas_revision_and_session \
+            mobile_workspace::tests::discarded_pending_draft_cannot_be_saved_by_a_late_apply_and_copy_keeps_both_texts \
+            -- --exact --nocapture)
+          printf '%s\n' "$result"
+          grep -Fq '2 passed; 0 failed; 0 ignored' <<< "$result"

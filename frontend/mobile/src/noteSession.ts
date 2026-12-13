@@ -303,14 +303,54 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     const previous = capture()
     await flush()
     requireUnchanged(previous)
+    clearView()
+  }
+  function clearView() {
+    stopTimer()
     unconfirmedPrepare = null
     navigation++; epoch++; state.loading = false; state.view = null; state.content = ''; persistedContent = ''; clearError()
   }
-  async function closeAfterDiscard(id: string) {
-    stopTimer(); await tail
-    if (state.view?.draft.id !== id) return
-    unconfirmedPrepare = null
-    navigation++; epoch++; state.view = null; state.content = ''; persistedContent = ''; clearError()
+  function reviewDiscard() {
+    const c = capture(), draft = state.view?.draft
+    if (!c || !draft) return
+    const revision = navigation, saved = state.savedGeneration, base = draft.base_hash, file = draft.file_id
+    let consumed = false
+    return async (active: () => boolean) => {
+      if (consumed) throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
+      consumed = true
+      function checkReview() {
+        requireUnchanged(c)
+        if (!active() || navigation !== revision || state.loading || state.saving || state.saveRefreshError
+          || state.savedGeneration !== saved || state.view?.draft.base_hash !== base || state.view?.draft.file_id !== file) {
+          throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
+        }
+        if (state.pendingSave || state.unknownSave) throw new Error('PENDING_SAVE_REQUIRES_REVIEW')
+      }
+      // Serialize with writes already in flight. Do not flush text just to discard it.
+      await enqueue(async () => {
+        checkReview()
+        const status = await rpc<DraftView>({ kind: 'draft_status', draft_id: c.id })
+        checkReview()
+        const stored = status?.draft
+        if (!stored || stored.id !== c.id || stored.edit_session !== c.session || stored.path !== c.path
+          || stored.file_id !== file || stored.base_hash !== base || stored.saved_generation !== saved
+          || stored.generation !== state.persistedGeneration || stored.content !== persistedContent) {
+          throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
+        }
+        if (status.pending_save !== null) throw new Error('PENDING_SAVE_REQUIRES_REVIEW')
+        if (status.pending_image !== null) throw new Error('PENDING_IMAGE_REQUIRES_REVIEW')
+        if (status.pending_mutation !== null) throw new Error('OPERATION_RECOVERY_REQUIRED')
+        const generation = stored.generation
+        const receipt = await rpc<{ discarded: boolean; draft_id: string; edit_session: string; generation: number }>({
+          kind: 'discard_draft', draft_id: c.id, edit_session: c.session, generation,
+          saved_generation: saved, path: c.path, file_id: file, base_hash: base,
+        })
+        checkReview()
+        if (receipt?.discarded !== true || receipt.draft_id !== c.id || receipt.edit_session !== c.session
+          || receipt.generation !== generation) throw new Error('MOBILE_DISCARD_NOT_CONFIRMED')
+        clearView()
+      })
+    }
   }
   async function copy(path: string) {
     const c = capture(); if (!c) return
@@ -337,7 +377,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   }
   function dispose() { disposed = true; navigation++; epoch++; stopTimer() }
   return {
-    state, edit, flush, save, checkResult, acceptImage, close, closeAfterDiscard, copy, dispose, clearError, reportError,
+    state, edit, flush, save, checkResult, acceptImage, close, reviewDiscard, copy, dispose, clearError, reportError,
     openNote: (file_id: string) => open(() => rpc<DraftView>({ kind: 'open_note', file_id })),
     openDraft: (draft_id: string) => open(() => rpc<DraftView>({ kind: 'open_draft', draft_id })),
     create: (path: string) => open(() => rpc<DraftView>({ kind: 'create_draft', path })),

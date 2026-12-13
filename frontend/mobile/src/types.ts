@@ -42,7 +42,8 @@ export type MobileRequest =
   | { kind: 'prepare_save'; draft_id: string; edit_session: string; generation: number }
   | { kind: 'observe_save' | 'apply_save' | 'cancel_save' | 'observe_mutation' | 'apply_mutation' | 'cancel_mutation'; operation_id: string }
   | { kind: 'copy_draft'; draft_id: string; edit_session: string; path: string }
-  | { kind: 'discard_draft'; draft_id: string; edit_session: string }
+  | { kind: 'discard_draft'; draft_id: string; edit_session: string; generation: number; saved_generation: number
+      file_id: string | null; path: string; base_hash: string }
   | { kind: 'prepare_mutation'; action: 'rename' | 'delete'; file_id: string; expected: string; destination: string; replacement?: string }
   | { kind: 'prepare_image'; draft_id: string; edit_session: string; generation: number; from: number; to: number; content_base64: string }
   | { kind: 'prepare_rich_image'; draft_id: string; edit_session: string; generation: number; template: string; marker: string; content_base64: string }

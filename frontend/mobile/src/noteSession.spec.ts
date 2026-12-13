@@ -47,10 +47,52 @@ describe('mobile editor persistence and request ownership', () => {
   })
 
   it('does not reflush a draft after the native discard was already acknowledged', async () => {
-    const { s, rpc } = session(async request => { if (request.kind === 'open_draft') return view(); throw Error(`Unexpected ${request.kind}`) })
+    const { s, rpc } = session(async request => {
+      if (request.kind === 'open_draft' || request.kind === 'draft_status') return { ...view(), pending_image: null }
+      if (request.kind === 'discard_draft') return { discarded: true, draft_id: 'a', edit_session: 'lease-a', generation: 1 }
+      throw Error(`Unexpected ${request.kind}`)
+    })
     await s.openDraft('a'); s.edit('explicitly discarded input')
-    await s.closeAfterDiscard('a'); await vi.advanceTimersByTimeAsync(400)
-    expect(s.state.view).toBeNull(); expect(rpc.mock.calls).toHaveLength(1)
+    const confirm = s.reviewDiscard()!
+    await confirm(() => true); await vi.advanceTimersByTimeAsync(400)
+    await expect(confirm(() => true)).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+    expect(s.state.view).toBeNull()
+    expect(rpc.mock.calls.map(([r]) => r.kind)).toEqual(['open_draft', 'draft_status', 'discard_draft'])
+  })
+
+  it.each(['a', 'b'])('invalidates a discard review after opening draft %s', async id => {
+    const { s, rpc } = session(async r => {
+      if (r.kind === 'open_draft') return view(r.draft_id)
+      throw Error('unexpected request')
+    })
+    await s.openDraft('a')
+    const confirm = s.reviewDiscard()!
+    await s.openDraft(id)
+    await expect(confirm(() => true)).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+    expect(s.state.view?.draft.id).toBe(id)
+    expect(rpc.mock.calls.map(([r]) => r.kind)).toEqual(['open_draft', 'open_draft'])
+  })
+
+  it('checks the persisted revision after an in-flight write before discarding', async () => {
+    const write = deferred<Draft>()
+    const stored = { ...view().draft, generation: 2, content: 'reviewed' }
+    const { s, rpc } = session(async r => {
+      if (r.kind === 'open_draft') return view()
+      if (r.kind === 'persist_draft') return write.promise
+      if (r.kind === 'draft_status') return { ...view(), draft: stored, pending_image: null }
+      if (r.kind === 'discard_draft') return { discarded: true, draft_id: 'a', edit_session: 'lease-a', generation: 2 }
+      throw Error('unexpected request')
+    })
+    await s.openDraft('a'); s.edit(stored.content)
+    const flushing = s.flush()
+    await tick()
+    const confirming = s.reviewDiscard()!(() => true)
+    await tick()
+    expect(rpc.mock.calls.map(([r]) => r.kind)).toEqual(['open_draft', 'persist_draft'])
+    write.resolve(stored)
+    await Promise.all([flushing, confirming])
+    expect(rpc.mock.calls.at(-1)?.[0]).toMatchObject({ kind: 'discard_draft', generation: 2 })
+    expect(s.state.view).toBeNull()
   })
 
   it('saves exactly the clicked text while retaining later typing as an uncommitted draft', async () => {

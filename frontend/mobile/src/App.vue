@@ -28,7 +28,7 @@ import { canvasText } from './canvasLocale'
 import { useMobileTheme } from './theme'
 import { resolveCanvasFile } from '../../src/services/workspaceDocuments'
 import { rebaseImportedImages } from './mobileMarkdown'
-import type { DraftSummary, DraftView, Entry, MutationIntent, NoteDocument, NotePage, Page, PendingOperation, SaveIntent } from './types'
+import type { DraftSummary, Entry, MutationIntent, NoteDocument, NotePage, Page, PendingOperation, SaveIntent } from './types'
 
 const language = ref<Language>(savedLanguage()), copy = computed(() => text(language.value))
 const appearanceEnabled = ref(false)
@@ -127,7 +127,7 @@ const number = (value: number) => new Intl.NumberFormat(language.value).format(v
 
 interface PathDialog { kind: 'path'; action: 'create' | 'copy' | 'rename'; path: string; format: 'markdown' | 'canvas'; doc: NoteDocument | null; busy: boolean; error: string }
 interface MutationDialog { kind: 'mutation'; intent: MutationIntent; doc: NoteDocument | null; busy: boolean; error: string }
-interface DiscardDialog { kind: 'discard'; id: string; edit_session: string; busy: boolean; error: string }
+interface DiscardDialog { kind: 'discard'; confirm: (active: () => boolean) => Promise<void>; busy: boolean; error: string }
 interface LinkDialog { kind: 'link'; href: string; busy: boolean; error: string }
 const dialog = ref<PathDialog | MutationDialog | DiscardDialog | LinkDialog | null>(null), pathInput = ref<HTMLInputElement>()
 watch(language, value => { appLocale.value = value; document.documentElement.lang = value; try { localStorage.setItem(languageKey, value) } catch { /* Session preference still works. */ } }, { immediate: true })
@@ -390,30 +390,22 @@ async function inspect(operation: PendingOperation) {
     }
   } catch (error) { if (active()) listError.value = errorCode(error) }
 }
+const discardBlocked = computed(() => session.state.saving || session.state.loading || session.state.composing
+  || Boolean(session.state.saveRefreshError) || saveNeedsReview.value || canvasFieldsPending.value
+  || imageBlocked.value || actionBusy.value || navigationBusy.value)
 function reviewDiscard() {
-  if (saveNeedsReview.value) return
-  const draft = session.state.view?.draft
-  if (draft) dialog.value = { kind: 'discard', id: draft.id, edit_session: draft.edit_session, busy: false, error: '' }
+  if (dialog.value || discardBlocked.value) return
+  const confirm = session.reviewDiscard()
+  if (confirm) dialog.value = { kind: 'discard', confirm, busy: false, error: '' }
 }
 async function discard() {
   const active = dialog.value
-  if (!active || active.kind !== 'discard' || active.busy) return
+  if (!active || active.kind !== 'discard' || active.busy || active.error) return
   active.busy = true
   try {
-    let missing = false
-    try {
-      const status = await mobileRequest<DraftView>({ kind: 'draft_status', draft_id: active.id })
-      if (status.pending_save || saveNeedsReview.value) throw new Error('PENDING_SAVE_REQUIRES_REVIEW')
-    } catch (error) {
-      if (errorCode(error) !== 'DRAFT_NOT_FOUND') throw error
-      missing = true
-    }
-    if (dialog.value !== active) return
-    if (!missing) await mobileRequest({ kind: 'discard_draft', draft_id: active.id, edit_session: active.edit_session })
-    if (dialog.value !== active) return
+    await active.confirm(() => !disposed && dialog.value === active && !discardBlocked.value)
+    if (disposed || dialog.value !== active) return
     dialog.value = null
-    // The explicit discard must not flush its removed draft again.
-    await session.closeAfterDiscard(active.id)
     await load()
   } catch (error) { if (dialog.value === active) active.error = errorCode(error) }
   finally { if (dialog.value === active) active.busy = false }
@@ -475,7 +467,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
           <button class="quiet" :disabled="session.state.composing || canvasFieldsPending" @click="openPath('copy')">{{ copy.copy }}</button>
           <button class="quiet" :disabled="dirty || session.state.saving || actionBusy || imageBlocked" @click="reviewFile('rename')">{{ copy.rename }}</button>
           <button class="quiet danger" :disabled="dirty || session.state.saving || actionBusy || imageBlocked" @click="reviewFile('delete')">{{ copy.delete }}</button>
-          <button class="quiet" :disabled="session.state.saving || session.state.composing || saveNeedsReview" @click="reviewDiscard">{{ copy.discard }}</button>
+          <button class="quiet" :disabled="discardBlocked" @click="reviewDiscard">{{ copy.discard }}</button>
         </div></details>
         </template>
       </EditorToolbar>
@@ -590,7 +582,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
         <template v-else>
           <h2 id="dialog-title">{{ copy.discardTitle }}</h2><p>{{ copy.discardHelp }}</p>
           <p v-if="dialog.error" role="alert">{{ displayError(dialog.error) }}</p>
-          <div class="button-row"><button class="quiet" :disabled="dialog.busy" @click="cancelDialog">{{ copy.cancel }}</button><button class="danger" :disabled="dialog.busy" @click="discard">{{ copy.discard }}</button></div>
+          <div class="button-row"><button class="quiet" :disabled="dialog.busy" @click="cancelDialog">{{ copy.cancel }}</button><button class="danger" :disabled="dialog.busy || Boolean(dialog.error) || discardBlocked" @click="discard">{{ copy.discard }}</button></div>
         </template>
       </section>
     </AppDialog>

@@ -42,7 +42,7 @@ async function api(request: MobileRequest): Promise<unknown> {
     case 'observe_mutation': return clone(mutation)
     case 'apply_mutation': mutation = { ...mutation!, state: 'committed' }; if (mutation.kind === 'delete') present = false; return clone(mutation)
     case 'cancel_mutation': mutation = { ...mutation!, state: 'cancelled' }; return clone(mutation)
-    case 'discard_draft': return { discarded: true }
+    case 'discard_draft': return { discarded: true, draft_id: request.draft_id, edit_session: request.edit_session, generation: request.generation }
     case 'prepare_image':
       image = { operation_id: 'original-native-image', draft_id: draft.id, path: draft.path, generation: draft.generation,
         asset_path: 'attachments/ab/abcd.png', reference: 'attachments/ab/abcd.png', hash: 'abcd', size: 4,
@@ -135,6 +135,102 @@ it('checks and discards only the local draft while leaving saved note bytes unch
   const actions = host.mobileRequest.mock.calls.map(([r]) => r.kind)
   expect(actions.indexOf('draft_status')).toBeLessThan(actions.indexOf('discard_draft'))
   expect(actions.includes('apply_save')).toBe(false)
+})
+
+async function canvasDiscardReview() {
+  doc.path = draft.path = 'board.canvas'
+  doc.content = draft.content = '{"nodes":[],"edges":[]}'
+  await start()
+  await wrapper!.get('.tree-node[aria-label="board.canvas"]').trigger('click')
+  await flushPromises()
+  await wrapper!.get('.file-actions summary').trigger('click')
+  await button('Discard draft').trigger('click')
+  return wrapper!.get('.mobile-dialog .danger')
+}
+
+const discardCalls = () => host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'discard_draft')
+
+it.each([
+  { id: 'other' }, { edit_session: 'replacement' }, { file_id: 'file-b' }, { path: 'b.canvas' },
+  { generation: 1 }, { saved_generation: 1 }, { base_hash: 'other' }, { content: 'different' },
+])('blocks Canvas discard when native status differs from review %o', async change => {
+  const confirm = await canvasDiscardReview()
+  const prior = snapshot()
+  host.mobileRequest.mockImplementation(async (r: MobileRequest) => r.kind === 'draft_status'
+    ? { ...prior, draft: { ...prior.draft, ...change } } : api(r))
+  await confirm.trigger('click'); await flushPromises()
+  expect(discardCalls()).toHaveLength(0)
+  expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(prior.draft.content)
+  expect(wrapper!.get('.mobile-dialog [role="alert"]').text()).not.toBe('')
+})
+
+it.each(['pending_image', 'pending_mutation', 'pending_save'])('blocks Canvas discard when %s appears after review', async field => {
+  const confirm = await canvasDiscardReview()
+  host.mobileRequest.mockImplementation(async (r: MobileRequest) => r.kind === 'draft_status'
+    ? { ...snapshot(), [field]: { operation_id: 'pending' } } : api(r))
+  await confirm.trigger('click'); await flushPromises()
+  expect(discardCalls()).toHaveLength(0)
+  expect(wrapper!.find('.editor-page').exists()).toBe(true)
+})
+
+it.each(['draft_status', 'discard_draft'])('keeps later input during a delayed Canvas discard %s', async phase => {
+  const confirm = await canvasDiscardReview()
+  let complete!: (value: unknown) => void
+  const delayed = new Promise<unknown>(resolve => { complete = resolve })
+  host.mobileRequest.mockImplementation(async (r: MobileRequest) => r.kind === phase ? delayed : api(r))
+  await confirm.trigger('click'); await flushPromises()
+  const canvas = wrapper!.getComponent({ name: 'MobileCanvas' })
+  const latest = draft.content + '\n'
+  canvas.vm.$emit('update:modelValue', latest)
+  complete(phase === 'draft_status' ? snapshot() : { discarded: true, draft_id: draft.id, edit_session: draft.edit_session, generation: 0 })
+  await flushPromises()
+  expect(discardCalls()).toHaveLength(phase === 'draft_status' ? 0 : 1)
+  expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(latest)
+})
+
+it.each(['validation', 'composition-start'] as const)('blocks Canvas discard during %s', async event => {
+  const confirm = await canvasDiscardReview()
+  const canvas = wrapper!.getComponent({ name: 'MobileCanvas' })
+  if (event === 'validation') canvas.vm.$emit('validation', true)
+  else canvas.vm.$emit('compositionStart')
+  await flushPromises()
+  expect(confirm.attributes('disabled')).toBeDefined()
+  await confirm.trigger('click'); await flushPromises()
+  expect(discardCalls()).toHaveLength(0)
+  expect(wrapper!.find('.editor-page').exists()).toBe(true)
+})
+
+it('keeps the editor on missing Canvas discard status', async () => {
+  const confirm = await canvasDiscardReview()
+  host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+    if (r.kind === 'draft_status') throw Error('DRAFT_NOT_FOUND')
+    return api(r)
+  })
+  await confirm.trigger('click'); await flushPromises()
+  expect(discardCalls()).toHaveLength(0)
+  expect(wrapper!.find('.editor-page').exists()).toBe(true)
+})
+
+it.each([{ discarded: false }, { discarded: true, generation: 1 }, { discarded: true, draft_id: 'other' }])(
+  'keeps the editor on an unconfirmed Canvas discard reply %o', async change => {
+    const confirm = await canvasDiscardReview()
+    host.mobileRequest.mockImplementation(async (r: MobileRequest) => r.kind === 'discard_draft'
+      ? { draft_id: draft.id, edit_session: draft.edit_session, generation: 0, ...change } : api(r))
+    await confirm.trigger('click'); await flushPromises()
+    expect(wrapper!.find('.editor-page').exists()).toBe(true)
+    expect(confirm.attributes('disabled')).toBeDefined()
+    expect(discardCalls()).toHaveLength(1)
+  },
+)
+
+it('sends one Canvas discard for exactly the reviewed revision', async () => {
+  const confirm = await canvasDiscardReview()
+  await Promise.all([confirm.trigger('click'), confirm.trigger('click')]); await flushPromises()
+  expect(discardCalls().map(([r]) => r)).toEqual([{
+    kind: 'discard_draft', draft_id: draft.id, edit_session: draft.edit_session, generation: 0,
+    saved_generation: 0, file_id: draft.file_id, path: draft.path, base_hash: draft.base_hash,
+  }])
+  expect(wrapper!.find('.editor-page').exists()).toBe(false)
 })
 
 it('wires real editor bytes through draft persistence and the original frozen save', async () => {
