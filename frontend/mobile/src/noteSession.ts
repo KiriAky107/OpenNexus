@@ -18,6 +18,12 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   })
   let epoch = 0, navigation = 0, disposed = false
   let feedback = 0
+  // The last acknowledged draft can differ from both the open view and live input.
+  let persistedContent = ''
+  function rememberDraft(generation: number, content: string) {
+    state.persistedGeneration = generation
+    persistedContent = content
+  }
   let timer: ReturnType<typeof setTimeout> | undefined
   let tail: Promise<unknown> = Promise.resolve()
   function enqueue<T>(action: () => Promise<T>): Promise<T> {
@@ -48,7 +54,8 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   function applyView(view: DraftView) {
     epoch++
     state.view = view; state.content = view.draft.content; state.generation = view.draft.generation
-    state.persistedGeneration = view.draft.generation; state.savedGeneration = view.draft.saved_generation
+    rememberDraft(view.draft.generation, view.draft.content)
+    state.savedGeneration = view.draft.saved_generation
     state.pendingSave = view.pending_save; state.unknownSave = Boolean(view.pending_save)
     state.saveRefreshError = ''
     clearError(); state.composing = false
@@ -63,7 +70,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
       }
       if (current(c)) {
-        state.persistedGeneration = Math.max(state.persistedGeneration, c.generation)
+        if (c.generation >= state.persistedGeneration) rememberDraft(c.generation, c.content)
         if (state.error && feedback === owner) clearError()
       }
     } catch (error) {
@@ -109,13 +116,41 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       throw error
     } finally { if (!disposed && request === navigation) state.loading = false }
   }
-  async function refresh(c: Capture) {
+  function matchesPending(draft: Draft, pending: SaveIntent | null) {
+    const original = state.pendingSave
+    if (pending === null) {
+      // A definite rejection may remove the intent without advancing the saved version.
+      return !original || !state.unknownSave || draft.saved_generation === original.generation
+    }
+    if (!pending || pending.state !== 'prepared' || typeof pending.operation_id !== 'string' || !pending.operation_id
+      || pending.draft_id !== draft.id || pending.file_id !== draft.file_id || pending.path !== draft.path
+      || pending.expected !== draft.base_hash || !Number.isSafeInteger(pending.generation)
+      || pending.generation <= draft.saved_generation || pending.generation > draft.generation
+      || typeof pending.content !== 'string'
+      || (pending.generation === draft.generation && pending.content !== draft.content)) return false
+    // A lost prepare response can leave the editor without an operation ID.
+    if (!original) return state.unknownSave
+    return pending.operation_id === original.operation_id && pending.generation === original.generation
+      && pending.content === original.content && pending.expected === original.expected
+      && pending.file_id === original.file_id && pending.path === original.path
+  }
+  async function refresh(c: Capture, source: 'status' | 'image' = 'status') {
     const result = await rpc<DraftView>({ kind: 'draft_status', draft_id: c.id })
     if (!current(c)) return
-    if (result.draft.edit_session !== c.session) throw new Error('DRAFT_SESSION_CHANGED')
-    // Never copy server text over newer in-memory input.
+    const draft = result?.draft, fileId = state.view?.draft.file_id
+    if (!draft || draft.edit_session !== c.session) throw new Error('DRAFT_SESSION_CHANGED')
+    // A status read may confirm the captured text, never typing that happened during the read.
+    const matchesText = draft.generation === state.persistedGeneration
+      ? draft.content === persistedContent
+      : draft.generation > state.persistedGeneration && draft.generation === c.generation && draft.content === c.content
+    if (draft.id !== c.id || draft.path !== c.path || (fileId !== null && draft.file_id !== fileId)
+      || !matchesText || (source === 'image' && draft.generation !== c.generation)
+      || !Number.isSafeInteger(draft.saved_generation)
+      || (draft.saved_generation !== state.savedGeneration && draft.saved_generation !== state.pendingSave?.generation)
+      || draft.saved_generation < state.savedGeneration || draft.saved_generation > draft.generation
+      || !matchesPending(draft, result.pending_save)) throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
     state.view = result
-    state.persistedGeneration = Math.max(state.persistedGeneration, result.draft.generation)
+    rememberDraft(draft.generation, draft.content)
     state.savedGeneration = result.draft.saved_generation
     state.pendingSave = result.pending_save; state.unknownSave = Boolean(result.pending_save)
     state.saveRefreshError = ''
@@ -159,15 +194,15 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   }
   async function checkResult() {
     const c = capture(); if (!c) return
+    const owner = feedback
     return enqueue(async () => {
-      const owner = feedback
       const recoveringSavedView = Boolean(state.saveRefreshError)
       try {
         await refresh(c)
         if (current(c) && feedback === owner && !recoveringSavedView) clearError()
       } catch (error) {
         if (current(c) && recoveringSavedView) state.saveRefreshError = errorCode(error)
-        else fail(c, error)
+        else if (feedback === owner || !state.error) fail(c, error)
         throw error
       }
     })
@@ -178,8 +213,12 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     if (state.content !== intent.content_after || state.generation !== intent.generation + 1) {
       if (state.content !== intent.content_before || state.generation !== intent.generation || !updateEditor()) throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
     }
+    const inserted = capture()
+    if (!inserted || !current(c) || inserted.generation !== intent.generation + 1 || inserted.content !== intent.content_after) {
+      throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
+    }
     stopTimer()
-    await enqueue(() => refresh(c))
+    await enqueue(() => refresh(inserted, 'image'))
   }
   async function original(action: 'apply_save' | 'cancel_save') {
     const c = capture(), id = state.pendingSave?.operation_id
@@ -216,12 +255,12 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     const previous = capture()
     await flush()
     requireUnchanged(previous)
-    navigation++; epoch++; state.loading = false; state.view = null; state.content = ''; clearError()
+    navigation++; epoch++; state.loading = false; state.view = null; state.content = ''; persistedContent = ''; clearError()
   }
   async function closeAfterDiscard(id: string) {
     stopTimer(); await tail
     if (state.view?.draft.id !== id) return
-    navigation++; epoch++; state.view = null; state.content = ''; clearError()
+    navigation++; epoch++; state.view = null; state.content = ''; persistedContent = ''; clearError()
   }
   async function copy(path: string) {
     const c = capture(); if (!c) return
