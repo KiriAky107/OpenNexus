@@ -347,6 +347,69 @@ it('pins Canvas placement before asynchronous file reads and permits reordered o
   expect(h.inserted()).toBe(1)
 })
 
+async function reopenedCanvas(variant: string) {
+  const h = harness('normal', true)
+  const draft = h.draft()
+  const nodes = ['a', 'b'].map((id, i) => ({ id, type: 'text', x: i * 140, y: 0, width: 120, height: 80, text: id }))
+  const edges = [{ id: 'e', fromNode: 'a', toNode: 'b' }]
+  const extra = { original: ['keep', 'all'] }
+  draft.content = JSON.stringify({ nodes, edges, extra })
+  const image = { file: imagePath, id: 'image-old', type: 'file', x: -100, y: 200, width: 320, height: 240 }
+  if (variant === 'node') nodes[0]!.text = 'changed'
+  if (variant === 'edge') edges.pop()
+  if (variant === 'metadata') extra.original.reverse()
+  if (variant === 'duplicate') nodes.push({ ...nodes[0]!, id: 'c' })
+  if (variant === 'id') image.id = 'image-other'
+  if (variant === 'width') image.width++
+  if (variant === 'fraction') image.x = 0.5
+  if (variant === 'bounds') image.y = 1000001
+  if (variant === 'file') image.file = 'other.png'
+  h.setPending({
+    operation_id: 'old', draft_id: draft.id, path: draft.path, generation: draft.generation,
+    asset_path: imagePath, reference: imagePath, hash: imageHash, size: 9, state: 'prepared', error: null,
+    content_before: draft.content, content_after: JSON.stringify({ extra, edges, nodes: [...nodes, image] }),
+  })
+  await h.notes.openDraft('a'); h.image.bind()
+  return h
+}
+
+it.each(['node', 'edge', 'metadata', 'duplicate', 'id', 'width', 'fraction', 'bounds', 'file'])(
+  'blocks a changed reopened Canvas image (%s) but allows cancelling the original', async variant => {
+    const h = await reopenedCanvas(variant)
+    const before = h.notes.state.content
+    await h.image.retry()
+    expect(writes(h.calls)).toEqual([])
+    expect(h.image.state.error).toBe('MOBILE_IMAGE_NOT_CONFIRMED')
+    expect(h.image.state.pending?.operation_id).toBe('old')
+    await h.image.cancel()
+    expect(writes(h.calls)).toEqual([{ kind: 'cancel_image', operation_id: 'old' }])
+    expect(h.image.state.pending).toBeNull()
+    expect(h.notes.state.content).toBe(before)
+    expect(h.draft().content).toBe(before)
+  },
+)
+
+it('keeps the current editor when a changed reopened Canvas image is reported committed', async () => {
+  const h = await reopenedCanvas('edge')
+  const before = h.notes.state.content
+  h.replies.image = (kind, reply) => kind === 'observe_image' ? { ...reply, state: 'committed' } : reply
+  await h.image.check()
+  expect(h.inserted()).toBe(0)
+  expect(h.notes.state.content).toBe(before)
+  expect(h.image.state.error).toBe('MOBILE_IMAGE_NOT_CONFIRMED')
+  expect(writes(h.calls)).toEqual([])
+})
+
+it('accepts a reopened Canvas image with reordered keys and exactly one new node', async () => {
+  const h = await reopenedCanvas('valid')
+  const after = h.image.state.pending!.content_after
+  await h.image.retry()
+  expect(h.notes.state.content).toBe(after)
+  expect(writes(h.calls)).toEqual([{ kind: 'apply_image', operation_id: 'old' }])
+  expect(h.inserted()).toBe(1)
+  expect(h.image.state.pending).toBeNull()
+})
+
 async function existingCanvas(edited = false) {
   const h = harness('normal', true)
   await h.notes.openDraft('a'); h.image.bind()

@@ -25,24 +25,36 @@ function matchesAsset(intent: ImageIntent) {
   if (!/^[a-f0-9]{64}$/.test(hash)) return false
   const stem = `attachments/${hash.slice(0, 2)}/${hash}.`
   if (!['png', 'jpg', 'gif', 'webp'].some(ext => asset_path === stem + ext)) return false
-  const reference = /\.canvas$/i.test(path) ? asset_path : '../'.repeat(path.split('/').length - 1) + asset_path
+  // Keep a recovered Canvas operation available for cancellation. Verify its node before use.
+  if (/\.canvas$/i.test(path)) return intent.reference === asset_path
+  const reference = '../'.repeat(path.split('/').length - 1) + asset_path
   return intent.reference === reference && intent.content_after.includes(reference)
+}
+
+function matchesCanvasInsertion(intent: ImageIntent, point?: { x: number; y: number }) {
+  try {
+    const expected = JSON.parse(intent.content_before)
+    const after = JSON.parse(intent.content_after)
+    if (!Object.hasOwn(expected, 'nodes')) expected.nodes = []
+    if (!Array.isArray(expected.nodes) || !Array.isArray(after.nodes)) return false
+    const { x, y } = point ?? after.nodes.at(-1)
+    if (![x, y].every(n => Number.isSafeInteger(n) && Math.abs(n) <= 1_000_000)) return false
+    expected.nodes.push({
+      id: `image-${intent.operation_id}`, type: 'file', file: intent.asset_path,
+      x, y, width: 320, height: 240,
+    })
+    return sameJson(expected, after)
+  } catch { return false }
+}
+
+function requireInsertion(intent: ImageIntent) {
+  if (/\.canvas$/i.test(intent.path) && !matchesCanvasInsertion(intent)) throw Error(invalidReceipt)
 }
 
 function matchesSelection(intent: ImageIntent, selected: SelectedImage) {
   const { selection, hash, size } = selected
   if (intent.size !== size || intent.hash !== hash) return false
-  if ('x' in selection) {
-    try {
-      const expected = JSON.parse(intent.content_before)
-      expected.nodes ??= []
-      expected.nodes.push({
-        id: `image-${intent.operation_id}`, type: 'file', file: intent.asset_path,
-        x: selection.x, y: selection.y, width: 320, height: 240,
-      })
-      return sameJson(expected, JSON.parse(intent.content_after))
-    } catch { return false }
-  }
+  if ('x' in selection) return matchesCanvasInsertion(intent, selection)
   const link = `![](${intent.reference})`
   if ('template' in selection) {
     const token = `![](opennexus-rich-image-${selection.marker})`
@@ -112,6 +124,7 @@ export function createImageSession(notes: ReturnType<typeof createNoteSession>, 
   async function accept(intent: ImageIntent, active: () => boolean) {
     state.pending = { ...intent }
     if (intent.state === 'committed') {
+      requireInsertion(intent)
       await notes.acceptImage(intent, () => editor()?.acceptImage(intent.content_before, intent.content_after) ?? false)
     } else if (intent.state === 'cancelled') {
       await notes.checkResult()
@@ -122,6 +135,7 @@ export function createImageSession(notes: ReturnType<typeof createNoteSession>, 
   }
   async function apply(original: ImageIntent, active: () => boolean) {
     requireCurrentInput(original)
+    requireInsertion(original)
     const result = await rpc<ImageIntent>({ kind: 'apply_image', operation_id: original.operation_id })
     if (!active()) return
     requireReceipt(result, original, ['committed'])

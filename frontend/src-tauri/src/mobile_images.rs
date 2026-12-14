@@ -91,6 +91,54 @@ fn image_extension(bytes: &[u8]) -> Result<&'static str> {
     }
 }
 
+fn canvas_with_image(
+    before: &str,
+    id: &str,
+    asset_path: &str,
+    x: i64,
+    y: i64,
+) -> Result<serde_json::Value> {
+    crate::canvas_contract::validate(before.as_bytes())?;
+    let mut document: serde_json::Value = serde_json::from_str(before)
+        .map_err(|_| HostError::new("CANVAS_INVALID"))?;
+    let object = document
+        .as_object_mut()
+        .ok_or_else(|| HostError::new("CANVAS_INVALID"))?;
+    let nodes = object
+        .entry("nodes")
+        .or_insert_with(|| serde_json::json!([]))
+        .as_array_mut()
+        .ok_or_else(|| HostError::new("CANVAS_INVALID"))?;
+    nodes.push(serde_json::json!({
+        "id": format!("image-{id}"), "type": "file", "file": asset_path,
+        "x": x, "y": y, "width": 320, "height": 240,
+    }));
+    Ok(document)
+}
+
+// A recovered intent has no live picker. Only the position comes from the candidate.
+fn validate_canvas_insertion(intent: &ImageIntent) -> Result<()> {
+    let invalid = || HostError::new("CANVAS_INVALID");
+    crate::canvas_contract::validate(intent.content_after.as_bytes())?;
+    let after: serde_json::Value =
+        serde_json::from_str(&intent.content_after).map_err(|_| invalid())?;
+    let image = after["nodes"]
+        .as_array()
+        .and_then(|nodes| nodes.last())
+        .ok_or_else(invalid)?;
+    let expected = canvas_with_image(
+        &intent.content_before,
+        &intent.operation_id,
+        &intent.asset_path,
+        image["x"].as_i64().ok_or_else(invalid)?,
+        image["y"].as_i64().ok_or_else(invalid)?,
+    )?;
+    if after != expected || intent.reference != intent.asset_path {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 impl DraftStore {
     pub fn image(&self, operation_id: &str) -> Result<ImageIntent> {
         self.db
@@ -271,18 +319,7 @@ impl DraftStore {
                 (reference, after)
             }
             ImagePlacement::Canvas { x, y } => {
-                crate::canvas_contract::validate(draft.content.as_bytes())?;
-                let mut document: serde_json::Value = serde_json::from_str(&draft.content)
-                    .map_err(|_| HostError::new("CANVAS_INVALID"))?;
-                let object = document
-                    .as_object_mut()
-                    .ok_or_else(|| HostError::new("CANVAS_INVALID"))?;
-                let nodes = object
-                    .entry("nodes")
-                    .or_insert_with(|| serde_json::json!([]))
-                    .as_array_mut()
-                    .ok_or_else(|| HostError::new("CANVAS_INVALID"))?;
-                nodes.push(serde_json::json!({"id":format!("image-{id}"),"type":"file","x":x,"y":y,"width":320,"height":240,"file":asset_path}));
+                let document = canvas_with_image(&draft.content, &id, &asset_path, x, y)?;
                 let after = serde_json::to_string_pretty(&document)
                     .map_err(|_| HostError::new("HOST_SERIALIZE_FAILED"))?
                     + "\n";
@@ -345,14 +382,19 @@ impl DraftStore {
         }
         super::draft_content_bound(&intent.path, &intent.content_after)?;
         if crate::canvas_contract::is_canvas(&intent.path) {
-            crate::canvas_contract::validate(intent.content_after.as_bytes())?;
+            validate_canvas_insertion(&intent)?;
         }
         let bytes: Vec<u8> = self.db.query_row(
             "SELECT bytes FROM image_intents WHERE operation_id=?1",
             [operation_id],
             |r| r.get(0),
         )?;
-        if hash(&bytes) != intent.hash {
+        let digest = hash(&bytes);
+        let extension = image_extension(&bytes)?;
+        if digest != intent.hash
+            || intent.size != bytes.len()
+            || intent.asset_path != format!("attachments/{}/{}.{}", &digest[..2], digest, extension)
+        {
             return Err(HostError::new("DATABASE_ERROR"));
         }
         if ws.operation(operation_id)?.is_some() {
@@ -594,6 +636,62 @@ mod tests {
         store.apply_image(&mut ws, &id).unwrap();
         assert_eq!(first, store.get(&d.id).unwrap());
         assert_eq!(store.pending_operations(0, 20).unwrap()["total"], 0);
+    }
+
+    #[test]
+    fn recovered_canvas_image_rejects_changed_document_before_asset_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ws = workspace(temp.path());
+        let store = DraftStore::open(temp.path()).unwrap();
+        let draft = store
+            .create_with_content(&ws, "board.canvas", r#"{"edges":[],"extra":{"keep":true}}"#)
+            .unwrap();
+        let intent = store
+            .prepare_canvas_image(
+                &ws,
+                &draft.id,
+                &draft.edit_session,
+                draft.generation,
+                -40,
+                120,
+                &STANDARD.encode(PNG),
+            )
+            .unwrap();
+        drop(store);
+        let mut store = DraftStore::open(temp.path()).unwrap();
+        let id = &intent.operation_id;
+        for change in ["metadata", "identity", "fraction", "asset"] {
+            let mut after: serde_json::Value = serde_json::from_str(&intent.content_after).unwrap();
+            let mut path = intent.asset_path.clone();
+            match change {
+                "metadata" => after["extra"]["keep"] = false.into(),
+                "identity" => after["nodes"][0]["id"] = "image-other".into(),
+                "fraction" => after["nodes"][0]["x"] = 0.5.into(),
+                "asset" => {
+                    path = path.replace(".png", ".jpg");
+                    after["nodes"][0]["file"] = path.clone().into();
+                }
+                _ => unreachable!(),
+            }
+            let candidate = after.to_string();
+            crate::canvas_contract::validate(candidate.as_bytes()).unwrap();
+            store.db.execute(
+                "UPDATE image_intents SET content_after=?1,asset_path=?2,reference=?2 WHERE operation_id=?3",
+                params![candidate, path, id],
+            ).unwrap();
+            let error = store.apply_image(&mut ws, id).unwrap_err();
+            let expected = if change == "asset" {
+                "DATABASE_ERROR"
+            } else {
+                "CANVAS_INVALID"
+            };
+            assert_eq!(error.code, expected);
+            assert_eq!(store.get(&draft.id).unwrap(), draft);
+            assert_eq!(store.observe_image(id).unwrap().state, "prepared");
+            assert!(ws.operation(id).unwrap().is_none());
+            assert!(!ws.resolve(&path).unwrap().exists());
+        }
+        assert_eq!(store.cancel_image(id).unwrap().state, "cancelled");
     }
 
     #[test]
