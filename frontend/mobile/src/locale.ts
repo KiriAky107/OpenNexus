@@ -90,6 +90,7 @@ const errors: Record<string, [string, string]> = {
   FILE_ALREADY_EXISTS: ['此路径已有文件，请选择另一个名称。', 'A file already uses this path. Choose another name.'],
   PATH_CONFLICT: ['目标路径已被占用，请重新审阅。', 'The destination is already in use. Review another path.'],
   DRAFT_REQUIRES_SAVE: ['请先保存或处理当前草稿。', 'Save or resolve the current draft first.'],
+  MOBILE_IMAGE_NOT_CONFIRMED: ['未能确认这次图片导入。请先核对原操作的结果，当前输入已保留。', 'Could not confirm this image import. Check the original result. Your current input was kept.'],
   MOBILE_SAVE_NOT_CONFIRMED: ['未能确认这次保存。请先核对原操作的结果，当前输入已保留。', 'Could not confirm this save. Check the original result. Your current input was kept.'],
   PENDING_SAVE_REQUIRES_REVIEW: ['先核对原保存操作，再决定是否按原内容重试。', 'Check the original save before deciding whether to retry its content.'],
   OPERATION_RECOVERY_REQUIRED: ['原操作仍需恢复，请先核对，不要另建操作。', 'The original operation requires recovery. Check it before creating another action.'],

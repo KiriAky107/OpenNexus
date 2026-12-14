@@ -38,15 +38,24 @@ function harness(mode: 'normal' | 'lost-prepare' | 'lost-apply' = 'normal', canv
       default: throw Error(`Unexpected ${request.kind}`)
     }
   }) as NativeRequest
-  const notes = createNoteSession(rpc)
+  const replies = {
+    status: (view: DraftView): DraftView => view,
+    image: (_kind: string, reply: ImageIntent): unknown => reply,
+  }
+  const intercepted = (async (request: MobileRequest) => {
+    const reply = await rpc(request)
+    if (request.kind === 'draft_status') return replies.status(reply as DraftView)
+    return request.kind.endsWith('_image') ? replies.image(request.kind, reply as ImageIntent) : reply
+  }) as NativeRequest
+  const notes = createNoteSession(intercepted)
   let inserted = 0
   const image = createImageSession(notes, () => ({ acceptImage(before, after) {
     if (notes.state.content !== before) return false
     notes.edit(after); inserted++; return true
-  } }), rpc)
+  } }), intercepted)
   cleanups.push(() => { image.dispose(); notes.dispose() })
   const file = new File([new Uint8Array([1, 2, 3, 4])], 'selected.png', { type: 'image/png' })
-  return { notes, image, calls, file, key: 'a:lease-a', inserted: () => inserted, draft: () => draft }
+  return { notes, image, replies, calls, file, key: 'a:lease-a', inserted: () => inserted, draft: () => draft }
 }
 
 it('freezes exact selected bytes and UTF-16 range before one insertion, keeping Markdown unsaved', async () => {
@@ -120,4 +129,156 @@ it('freezes the actual rich-editor candidate instead of guessing raw Markdown of
   expect(h.image.state.unknown).toBe(true);await h.image.check()
   expect(h.calls.filter(request=>request.kind==='apply_image')).toHaveLength(1)
   expect(h.inserted()).toBe(1);expect(h.notes.state.content).toBe('**中文 😀**\r\n![](../attachments/ab/abcd.png)\r\n')
+})
+
+async function interruptedCanvas() {
+  const h = harness('lost-prepare', true)
+  await h.notes.openDraft('a'); h.image.bind()
+  await h.image.importFile(h.file, { x: 30, y: 70 }, h.key, 1)
+  return h
+}
+
+const writes = (calls: MobileRequest[]) => calls.filter(r => r.kind === 'apply_image' || r.kind === 'cancel_image')
+
+it.each([
+  { id: 'foreign' }, { path: 'other.canvas' }, { edit_session: 'other' }, { generation: 2 },
+  { content: 'newer' }, { file_id: 'other' }, { base_hash: 'other' }, { saved_generation: 0 },
+])('ignores a mismatched status after lost Canvas prepare %j', async change => {
+  const h = await interruptedCanvas()
+  h.replies.status = view => ({ ...view, draft: { ...view.draft, ...change } })
+  await h.image.check()
+  expect(h.calls.some(r => r.kind === 'observe_image')).toBe(false)
+  expect(h.image.state.pending).toBeNull()
+  expect(h.image.state.unknown).toBe(true)
+  expect(h.notes.state.content).toBe(h.draft().content)
+})
+
+it.each([
+  { draft_id: 'other' }, { path: 'other.canvas' }, { generation: 2 }, { content_before: 'foreign' },
+  { operation_id: ' ' }, { state: 'cancelled' }, { size: 99 },
+])('does not apply an invalid Canvas prepare %j', async change => {
+  const h = harness('normal', true)
+  await h.notes.openDraft('a'); h.image.bind()
+  h.replies.image = (kind, reply) => kind === 'prepare_canvas_image' ? { ...reply, ...change } : reply
+  await h.image.importFile(h.file, { x: 10, y: 10 }, h.key, 1)
+  expect(writes(h.calls)).toEqual([])
+  expect(h.image.state.pending).toBeNull()
+  expect(h.image.state.unknown).toBe(true)
+})
+
+it.each(['retry', 'cancel'] as const)('never redirects %s to another image operation', async action => {
+  const h = await interruptedCanvas()
+  await h.image.check()
+  const original = clone(h.image.state.pending)
+  h.replies.image = (_, reply) => ({ ...reply, operation_id: 'other' })
+  await h.image[action]()
+  expect(writes(h.calls)).toEqual([])
+  expect(h.image.state.pending).toEqual(original)
+  expect(h.image.state.unknown).toBe(true)
+  h.replies.image = (_, reply) => reply
+  await h.image[action]()
+  expect(writes(h.calls)).toEqual([{ kind: action === 'retry' ? 'apply_image' : 'cancel_image', operation_id: 'original-image-id' }])
+  expect(h.inserted()).toBe(action === 'retry' ? 1 : 0)
+  expect(h.image.state.pending).toBeNull()
+})
+
+it.each([
+  { draft_id: 'elsewhere' }, { generation: 3 }, { content_after: 'other' }, { hash: 'other' },
+  { reference: 'other' }, { asset_path: 'other' }, { size: 3 }, { error: 'UNKNOWN' },
+])('keeps the reviewed image when observation changes %j', async change => {
+  const h = await interruptedCanvas()
+  await h.image.check()
+  const original = clone(h.image.state.pending)
+  h.replies.image = (_, reply) => ({ ...reply, ...change })
+  await h.image.retry()
+  expect(writes(h.calls)).toEqual([])
+  expect(h.image.state.pending).toEqual(original)
+})
+
+it.each(['retry', 'cancel'] as const)('keeps the original operation on a foreign %s receipt', async action => {
+  const h = await interruptedCanvas()
+  await h.image.check()
+  const before = h.notes.state.content
+  h.replies.image = (kind, reply) => kind === 'observe_image' ? reply : { ...reply, operation_id: 'other' }
+  await h.image[action]()
+  expect(h.notes.state.content).toBe(before)
+  expect(h.image.state.pending?.operation_id).toBe('original-image-id')
+  expect(h.image.state.unknown).toBe(true)
+  await h.image.check()
+  expect(h.inserted()).toBe(action === 'retry' ? 1 : 0)
+  expect(writes(h.calls)).toHaveLength(1)
+  expect(h.image.state.pending).toBeNull()
+})
+
+it('keeps later Canvas input while the prepare reply is in flight', async () => {
+  const h = harness('normal', true)
+  await h.notes.openDraft('a'); h.image.bind()
+  h.replies.image = (kind, reply) => {
+    if (kind === 'prepare_canvas_image') h.notes.edit('later input')
+    return reply
+  }
+  await h.image.importFile(h.file, { x: 5, y: 7 }, h.key, 1)
+  await h.image.retry()
+  expect(writes(h.calls)).toEqual([])
+  expect(h.notes.state.content).toBe('later input')
+  expect(h.image.state.pending?.operation_id).toBe('original-image-id')
+})
+
+it('requires review before acting on a newly discovered Canvas import', async () => {
+  const h = await interruptedCanvas()
+  await h.image.cancel()
+  expect(writes(h.calls)).toEqual([])
+  expect(h.image.state.pending?.operation_id).toBe('original-image-id')
+})
+
+it.each([{ draft_id: 'other' }, { size: 8 }, { content_before: 'changed' }, { operation_id: '' }])(
+  'does not adopt an unrelated pending image after a lost prepare %j', async change => {
+    const h = await interruptedCanvas()
+    h.replies.status = view => ({ ...view, pending_image: { ...view.pending_image!, ...change } })
+    await h.image.check()
+    expect(h.image.state.pending).toBeNull()
+    expect(h.image.state.unknown).toBe(true)
+    expect(h.calls.some(r => r.kind === 'observe_image')).toBe(false)
+    h.replies.status = view => view
+    await h.image.check()
+    expect(h.image.state.pending?.operation_id).toBe('original-image-id')
+    expect(writes(h.calls)).toEqual([])
+  },
+)
+
+it('keeps a missing status field distinct from confirmed absence', async () => {
+  const h = await interruptedCanvas()
+  h.replies.status = view => { delete view.pending_image; return view }
+  await h.image.check()
+  expect(h.image.state.unknown).toBe(true)
+  h.replies.status = view => ({ ...view, pending_image: null })
+  await h.image.check()
+  expect(h.image.state.unknown).toBe(false)
+  expect(writes(h.calls)).toEqual([])
+})
+
+it('allows cancellation but not replay of an older image after reopening a later draft', async () => {
+  const h = await interruptedCanvas()
+  h.notes.edit('later input')
+  await h.notes.openDraft('a'); h.image.bind()
+  expect(h.image.state.pending?.operation_id).toBe('original-image-id')
+  await h.image.retry()
+  expect(writes(h.calls)).toEqual([])
+  await h.image.cancel()
+  expect(writes(h.calls)).toEqual([{ kind: 'cancel_image', operation_id: 'original-image-id' }])
+  expect(h.image.state.pending).toBeNull()
+  expect(h.notes.state.content).toBe('later input')
+})
+
+it('does not clear another binding while refreshing a committed import', async () => {
+  const h = harness('normal', true)
+  await h.notes.openDraft('a'); h.image.bind()
+  h.replies.status = view => {
+    h.notes.state.view!.pending_image = { ...h.image.state.pending!, state: 'prepared', operation_id: 'next-image' }
+    h.image.bind()
+    return view
+  }
+  await h.image.importFile(h.file, { x: 7, y: 10 }, h.key, 1)
+  expect(h.image.state.pending?.operation_id).toBe('next-image')
+  expect(h.image.state.busy).toBe(false)
 })

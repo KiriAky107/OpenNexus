@@ -9,6 +9,8 @@ on:
       - frontend/mobile/src/AppOffline.spec.ts
       - frontend/mobile/src/ExportPanel.vue
       - frontend/mobile/src/ExportPanel.spec.ts
+      - frontend/mobile/src/imageSession.ts
+      - frontend/mobile/src/imageSession.spec.ts
       - frontend/mobile/src/noteSession.ts
       - frontend/mobile/src/noteSession.spec.ts
       - frontend/mobile/src/canvasSession.spec.ts
@@ -36,4 +38,4 @@ jobs:
       - name: Test Markdown and Canvas save recovery and export delivery
         run: >-
           pnpm test --maxWorkers=1 --no-cache
-          mobile/src/AppOffline.spec.ts mobile/src/noteSession.spec.ts mobile/src/canvasSession.spec.ts mobile/src/ExportPanel.spec.ts
+          mobile/src/AppOffline.spec.ts mobile/src/noteSession.spec.ts mobile/src/imageSession.spec.ts mobile/src/canvasSession.spec.ts mobile/src/ExportPanel.spec.ts
