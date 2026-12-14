@@ -20,14 +20,19 @@ function sameJson(a: unknown, b: unknown): boolean {
     && sameJson((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key]))
 }
 
+function matchesAsset(intent: ImageIntent) {
+  const { hash, asset_path, path } = intent
+  if (!/^[a-f0-9]{64}$/.test(hash)) return false
+  const stem = `attachments/${hash.slice(0, 2)}/${hash}.`
+  if (!['png', 'jpg', 'gif', 'webp'].some(ext => asset_path === stem + ext)) return false
+  const reference = /\.canvas$/i.test(path) ? asset_path : '../'.repeat(path.split('/').length - 1) + asset_path
+  return intent.reference === reference && intent.content_after.includes(reference)
+}
+
 function matchesSelection(intent: ImageIntent, selected: SelectedImage) {
   const { selection, hash, size } = selected
   if (intent.size !== size || intent.hash !== hash) return false
-  const stem = `attachments/${hash.slice(0, 2)}/${hash}.`
-  if (!['png', 'jpg', 'gif', 'webp'].some(ext => intent.asset_path === stem + ext)) return false
-
   if ('x' in selection) {
-    if (intent.reference !== intent.asset_path) return false
     try {
       const expected = JSON.parse(intent.content_before)
       expected.nodes ??= []
@@ -38,9 +43,7 @@ function matchesSelection(intent: ImageIntent, selected: SelectedImage) {
       return sameJson(expected, JSON.parse(intent.content_after))
     } catch { return false }
   }
-  const reference = '../'.repeat(intent.path.split('/').length - 1) + intent.asset_path
-  if (intent.reference !== reference) return false
-  const link = `![](${reference})`
+  const link = `![](${intent.reference})`
   if ('template' in selection) {
     const token = `![](opennexus-rich-image-${selection.marker})`
     return selection.template.includes(token) && selection.template.replace(token, link) === intent.content_after
@@ -58,7 +61,7 @@ function requirePrepared(intent: ImageIntent, draft: Draft, selected?: SelectedI
     || !Number.isSafeInteger(intent.size) || intent.size < 1 || intent.size > 5 * 1024 * 1024
     || typeof intent.content_before !== 'string' || typeof intent.content_after !== 'string' || !intent.content_after
     || ![intent.asset_path, intent.reference, intent.hash].every(value => typeof value === 'string' && value.trim())
-    || !intent.content_after.includes(intent.reference)
+    || !matchesAsset(intent)
     || (selected && (intent.generation !== draft.generation || !matchesSelection(intent, selected)))) {
     throw Error(invalidReceipt)
   }
@@ -86,9 +89,9 @@ export function createImageSession(notes: ReturnType<typeof createNoteSession>, 
   const state = reactive({ busy: false, pending: null as ImageIntent | null, unknown: false, error: '' })
   const key = () => { const d = notes.state.view?.draft; return d ? `${d.id}:${d.edit_session}` : '' }
   let epoch = 0
-  let unconfirmed: { draft: Draft; selected: SelectedImage } | null = null
+  let pendingLookup: { draft: Draft; selected?: SelectedImage } | null = null
   function bind() {
-    epoch++; unconfirmed = null
+    epoch++; pendingLookup = null
     state.pending = null; state.unknown = false; state.error = ''; state.busy = false
     const view = notes.state.view
     if (!view || view.pending_image == null) return
@@ -132,8 +135,8 @@ export function createImageSession(notes: ReturnType<typeof createNoteSession>, 
     catch (error) {
       if (!active()) return
       state.error = errorCode(error)
-      if (rejected.has(state.error) && !state.unknown) unconfirmed = null
-      state.unknown = state.unknown || Boolean(unconfirmed) || (Boolean(state.pending) && !rejected.has(state.error))
+      if (rejected.has(state.error) && !state.unknown) pendingLookup = null
+      state.unknown = state.unknown || Boolean(pendingLookup) || (Boolean(state.pending) && !rejected.has(state.error))
     }
     finally { if (active()) state.busy = false }
   }
@@ -157,11 +160,23 @@ export function createImageSession(notes: ReturnType<typeof createNoteSession>, 
       for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192))
       const draft = { ...notes.state.view!.draft, generation, content: notes.state.content }
       const common = { draft_id: draft.id, edit_session: draft.edit_session, generation, content_base64: btoa(binary) }
-      unconfirmed = { draft, selected }
-      const intent = await rpc<ImageIntent>('x' in selection ? { kind: 'prepare_canvas_image', ...common, ...selection } : 'template' in selection ? { kind: 'prepare_rich_image', ...common, ...selection } : { kind: 'prepare_image', ...common, ...selection })
+      pendingLookup = { draft, selected }
+      let intent: ImageIntent
+      try {
+        intent = await rpc<ImageIntent>('x' in selection
+          ? { kind: 'prepare_canvas_image', ...common, ...selection }
+          : 'template' in selection
+            ? { kind: 'prepare_rich_image', ...common, ...selection }
+            : { kind: 'prepare_image', ...common, ...selection })
+      } catch (error) {
+        // Only this prepare rejection identifies a different, earlier operation.
+        // Retain the flushed draft for discovery, but never compare it to the rejected selection.
+        if (active() && errorCode(error) === 'PENDING_IMAGE_REQUIRES_REVIEW') pendingLookup = { draft }
+        throw error
+      }
       if (!active()) return
       requirePrepared(intent, draft, selected)
-      unconfirmed = null
+      pendingLookup = null
       const original = { ...intent }
       state.pending = original
       await apply(original, active)
@@ -172,19 +187,19 @@ export function createImageSession(notes: ReturnType<typeof createNoteSession>, 
       const reviewed = state.pending !== null
       let original = state.pending ? { ...state.pending } : null
       if (!original) {
-        const expected = unconfirmed?.draft ?? notes.state.view?.draft
+        const expected = pendingLookup?.draft ?? notes.state.view?.draft
         if (!expected) return
         const result = await rpc<DraftView>({ kind: 'draft_status', draft_id: expected.id })
         if (!active()) return
         requireStatus(result, expected)
         if (result.pending_image === null) {
-          unconfirmed = null; state.unknown = false; return
+          pendingLookup = null; state.unknown = false; return
         }
         if (!result.pending_image) throw Error(invalidReceipt)
-        requirePrepared(result.pending_image, expected, unconfirmed?.selected)
+        requirePrepared(result.pending_image, expected, pendingLookup?.selected)
         original = { ...result.pending_image }
         state.pending = original
-        unconfirmed = null
+        pendingLookup = null
       }
       const observed = await rpc<ImageIntent>({ kind: 'observe_image', operation_id: original.operation_id })
       if (!active()) return

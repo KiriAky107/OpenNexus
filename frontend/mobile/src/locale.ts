@@ -108,7 +108,7 @@ const errors: Record<string, [string, string]> = {
   WORKSPACE_IMAGE_UNSUPPORTED: ['请选择 PNG、JPEG、GIF 或 WebP 原图片。', 'Choose a PNG, JPEG, GIF or WebP image.'],
   MOBILE_SELECTION_INVALID: ['选区已失效，请重新选择插入位置。', 'The selection is invalid. Choose the insertion point again.'],
   MOBILE_EDITOR_CONTENT_CHANGED: ['正文状态已改变，未替换当前输入。请核对原操作或保留为新笔记。', 'The document state changed. Current input was kept. Check the original operation or keep a new note.'],
-  PENDING_IMAGE_REQUIRES_REVIEW: ['请先核对原图片导入，再决定是否按原内容重试。', 'Check the original image import before deciding whether to retry it.'],
+  PENDING_IMAGE_REQUIRES_REVIEW: ['此草稿有一项待处理的图片导入。请先核对原操作，再决定重试或取消。', 'This draft has a pending image import. Check the original operation before retrying or cancelling it.'],
   MOBILE_EXPORT_RESULT_UNKNOWN: ['尚未确认文件保存结果，请核对原保存位置。', 'The file save is not confirmed. Check the original destination.'],
   MOBILE_EXPORT_CHANGED: ['原内容包已改变，未写入目标。请重新准备并审阅快照。', 'The original snapshot changed. Nothing was written to a destination. Prepare and review a new snapshot.'],
   MOBILE_EXPORT_TOO_LARGE: ['内容超过导出上限，未创建目标文件。', 'The content exceeds export limits. No destination file was created.'],

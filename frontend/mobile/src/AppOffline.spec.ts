@@ -46,12 +46,14 @@ async function api(request: MobileRequest): Promise<unknown> {
     case 'cancel_mutation': mutation = { ...mutation!, state: 'cancelled' }; return clone(mutation)
     case 'discard_draft': return { discarded: true, draft_id: request.draft_id, edit_session: request.edit_session, generation: request.generation }
     case 'prepare_image':
+      if (image?.state === 'prepared') throw Error('PENDING_IMAGE_REQUIRES_REVIEW')
       image = { operation_id: 'original-native-image', draft_id: draft.id, path: draft.path, generation: draft.generation,
         asset_path: imagePath, reference: imagePath, hash: imageHash, size: 9,
         content_before: draft.content, content_after: draft.content.slice(0,request.from)+`![](${imagePath})`+draft.content.slice(request.to),state:'prepared',error:null }
       return clone(image)
     case 'apply_image': image = { ...image!, state: 'committed' }; draft = { ...draft, content:image.content_after,generation:image.generation+1 }; return clone(image)
     case 'observe_image': return clone(image)
+    case 'cancel_image': image = { ...image!, state: 'cancelled' }; return clone(image)
     default: throw Error(`Unexpected native request: ${request.kind}`)
   }
 }
@@ -125,6 +127,38 @@ it('imports the selected original image into the real editor at its raw cursor a
   await button('Undo').trigger('click'); await flushPromises()
   expect(wrapper!.emitted('error')).toBeUndefined()
   expect(view.state.doc.toString()).toBe(original.replace(/\r\n/g,'\n'))
+})
+
+it('unlocks the editor after reviewing and cancelling an earlier image import', async () => {
+  await start(); await open()
+  const original = draft.content
+  const hash = '1cd153041b3d879295c47092b98f7458eb01d021db67f47e8d7f76d93d8b8ff5'
+  const path = `attachments/1c/${hash}.png`
+  image = {
+    operation_id: 'prior-import', draft_id: draft.id, path: draft.path, generation: draft.generation,
+    asset_path: path, reference: path, hash, size: 9, content_before: original,
+    content_after: original + `![](${path})`, state: 'prepared', error: null,
+  }
+  await wrapper!.get('.file-actions summary').trigger('click')
+  await button('Add image').trigger('click')
+  const input = wrapper!.get('input[type="file"]')
+  Object.defineProperty(input.element, 'files', {
+    value: [new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 112])], 'new.png', { type: 'image/png' })],
+  })
+  await input.trigger('change')
+  await vi.waitFor(() => expect(wrapper!.text()).toContain('PENDING_IMAGE_REQUIRES_REVIEW'))
+  expect(button('Add image').attributes('disabled')).toBeDefined()
+  expect(wrapper!.text()).not.toContain('Cancel original intent')
+  await button('Check original result').trigger('click'); await flushPromises()
+  expect(wrapper!.text()).toContain('prior-import')
+  expect(wrapper!.text()).toContain(path)
+  expect(host.mobileRequest.mock.calls.some(([r]) => r.kind === 'cancel_image')).toBe(false)
+  await button('Cancel original intent').trigger('click'); await flushPromises()
+  expect(host.mobileRequest.mock.calls.map(([r]) => r).filter(r => ['cancel_image', 'apply_image'].includes(r.kind)))
+    .toEqual([{ kind: 'cancel_image', operation_id: 'prior-import' }])
+  expect(button('Add image').attributes('disabled')).toBeUndefined()
+  expect(draft.content).toBe(original)
+  expect(doc.content).toBe(original)
 })
 
 it('checks and discards only the local draft while leaving saved note bytes unchanged', async () => {

@@ -22,6 +22,7 @@ function harness(mode: 'normal' | 'lost-prepare' | 'lost-apply' = 'normal', canv
       case 'prepare_canvas_image':
       case 'prepare_rich_image':
       case 'prepare_image':
+        if (intent?.state === 'prepared') throw 'PENDING_IMAGE_REQUIRES_REVIEW'
         intent = { operation_id: 'original-image-id', draft_id: draft.id, path: draft.path, generation: draft.generation,
           asset_path: imagePath, reference: canvas ? imagePath : `../${imagePath}`, hash: imageHash, size: 9,
           content_before: draft.content, content_after: request.kind === 'prepare_canvas_image'
@@ -57,7 +58,8 @@ function harness(mode: 'normal' | 'lost-prepare' | 'lost-apply' = 'normal', canv
   } }), intercepted)
   cleanups.push(() => { image.dispose(); notes.dispose() })
   const file = new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 112])], 'selected.png', { type: 'image/png' })
-  return { notes, image, replies, calls, file, key: 'a:lease-a', inserted: () => inserted, draft: () => draft }
+  function setPending(value: ImageIntent) { intent = clone(value) }
+  return { notes, image, replies, calls, file, key: 'a:lease-a', inserted: () => inserted, draft: () => draft, setPending }
 }
 
 it('freezes exact selected bytes and UTF-16 range before one insertion, keeping Markdown unsaved', async () => {
@@ -343,4 +345,98 @@ it('pins Canvas placement before asynchronous file reads and permits reordered o
   await importing
   expect(JSON.parse(h.notes.state.content).nodes[0]).toMatchObject({ x: 4, y: -20 })
   expect(h.inserted()).toBe(1)
+})
+
+async function existingCanvas(edited = false) {
+  const h = harness('normal', true)
+  await h.notes.openDraft('a'); h.image.bind()
+  const draft = h.draft()
+  const hash = '1cd153041b3d879295c47092b98f7458eb01d021db67f47e8d7f76d93d8b8ff5'
+  const path = `attachments/1c/${hash}.png`
+  const node = { id: 'image-earlier', type: 'file', file: path, x: 1, y: 2, width: 320, height: 240 }
+  h.setPending({
+    operation_id: 'earlier', draft_id: draft.id, path: draft.path, generation: draft.generation,
+    asset_path: path, reference: path, hash, size: 9, state: 'prepared', error: null,
+    content_before: draft.content, content_after: JSON.stringify({ ...JSON.parse(draft.content), nodes: [node] }),
+  })
+  if (edited) h.notes.edit('{"nodes":[],"edges":[],"later":true}')
+  await h.image.importFile(h.file, { x: 80, y: 90 }, h.key, h.notes.state.generation)
+  expect(h.image.state.error).toBe('PENDING_IMAGE_REQUIRES_REVIEW')
+  expect(h.image.state.pending).toBeNull()
+  expect(h.image.state.unknown).toBe(true)
+  expect(h.calls.at(-1)?.kind).toBe('prepare_canvas_image')
+  return h
+}
+
+it.each(['check', 'retry', 'cancel'] as const)('only discovers the existing Canvas import on first %s after rejection', async action => {
+  const h = await existingCanvas()
+  await h.image[action]()
+  expect(h.image.state.pending?.operation_id).toBe('earlier')
+  expect(h.calls.slice(-2)).toEqual([
+    { kind: 'draft_status', draft_id: 'a' },
+    { kind: 'observe_image', operation_id: 'earlier' },
+  ])
+  expect(writes(h.calls)).toEqual([])
+  await h.image.cancel()
+  expect(writes(h.calls)).toEqual([{ kind: 'cancel_image', operation_id: 'earlier' }])
+  expect(h.image.state.pending).toBeNull()
+  expect(h.image.state.unknown).toBe(false)
+  expect(h.calls.filter(r => r.kind === 'prepare_canvas_image')).toHaveLength(1)
+  expect(h.inserted()).toBe(0)
+})
+
+it('keeps the flushed edit when cancelling an existing Canvas import from an older generation', async () => {
+  const h = await existingCanvas(true)
+  const before = h.notes.state.content
+  await h.image.check()
+  expect(h.image.state.pending?.generation).toBe(1)
+  await h.image.retry()
+  expect(writes(h.calls)).toEqual([])
+  await h.image.cancel()
+  expect(writes(h.calls)).toEqual([{ kind: 'cancel_image', operation_id: 'earlier' }])
+  expect(h.notes.state.content).toBe(before)
+  expect(h.draft().content).toBe(before)
+  expect(h.image.state.pending).toBeNull()
+})
+
+it('explicitly retries only the reviewed existing Canvas import', async () => {
+  const h = await existingCanvas()
+  await h.image.check()
+  await h.image.retry()
+  expect(writes(h.calls)).toEqual([{ kind: 'apply_image', operation_id: 'earlier' }])
+  expect(JSON.parse(h.notes.state.content).nodes[0]).toMatchObject({ id: 'image-earlier', x: 1, y: 2 })
+  expect(h.inserted()).toBe(1)
+})
+
+it.each(['session', 'draft', 'asset', 'missing'])('does not adopt a bad existing Canvas import response (%s)', async variant => {
+  const h = await existingCanvas()
+  h.replies.status = view => {
+    if (variant === 'session') view.draft.edit_session = 'another'
+    if (variant === 'draft') view.pending_image!.draft_id = 'another'
+    if (variant === 'asset') view.pending_image!.asset_path = imagePath
+    if (variant === 'missing') delete view.pending_image
+    return view
+  }
+  await h.image.check()
+  expect(h.calls.some(r => r.kind === 'observe_image')).toBe(false)
+  expect(h.image.state.pending).toBeNull()
+  expect(h.image.state.unknown).toBe(true)
+  h.replies.status = view => view
+  await h.image.check()
+  expect(h.image.state.pending?.operation_id).toBe('earlier')
+  expect(writes(h.calls)).toEqual([])
+})
+
+it('a later status error cannot turn a lost prepare into an existing Canvas import rejection', async () => {
+  const h = await interruptedCanvas()
+  h.replies.status = () => { throw Error('PENDING_IMAGE_REQUIRES_REVIEW') }
+  await h.image.check()
+  h.replies.status = view => {
+    view.pending_image!.content_after = view.pending_image!.content_after.replace('"x":30', '"x":50')
+    return view
+  }
+  await h.image.check()
+  expect(h.image.state.pending).toBeNull()
+  expect(h.image.state.unknown).toBe(true)
+  expect(h.calls.some(r => r.kind === 'observe_image')).toBe(false)
 })
