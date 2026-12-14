@@ -366,17 +366,55 @@ impl DraftStore {
         if actual != bytes {
             return Err(HostError::new("REVISION_CONFLICT"));
         }
+        self.finish_image(&draft, &intent)
+    }
+
+    fn finish_image(&mut self, draft: &Draft, intent: &ImageIntent) -> Result<ImageIntent> {
+        // The attachment write can outlive the editor. Commit both rows only if the
+        // draft and the prepared insertion still match what we read before that I/O.
         let tx = self.db.transaction()?;
-        tx.execute(
-            "UPDATE drafts SET content=?1,generation=generation+1 WHERE id=?2",
-            params![intent.content_after, intent.draft_id],
+        let edited = tx.execute(
+            "UPDATE drafts SET content=?1,generation=generation+1
+             WHERE id=?2 AND edit_session=?3 AND generation=?4 AND content=?5
+               AND path=?6 AND file_id IS ?7 AND base_hash=?8 AND saved_generation=?9",
+            params![
+                intent.content_after,
+                intent.draft_id,
+                draft.edit_session,
+                intent.generation,
+                intent.content_before,
+                intent.path,
+                draft.file_id,
+                draft.base_hash,
+                draft.saved_generation,
+            ],
         )?;
-        tx.execute(
-            "UPDATE image_intents SET state='committed',error=NULL,bytes=X'' WHERE operation_id=?1",
-            [operation_id],
+        if edited != 1 {
+            return Err(HostError::new("DRAFT_GENERATION_CONFLICT"));
+        }
+        let committed = tx.execute(
+            "UPDATE image_intents SET state='committed',bytes=X''
+             WHERE operation_id=?1 AND state='prepared' AND error IS NULL AND draft_id=?2
+               AND path=?3 AND generation=?4 AND content_before=?5 AND content_after=?6
+               AND asset_path=?7 AND reference=?8 AND hash=?9 AND size=?10",
+            params![
+                intent.operation_id,
+                intent.draft_id,
+                intent.path,
+                intent.generation,
+                intent.content_before,
+                intent.content_after,
+                intent.asset_path,
+                intent.reference,
+                intent.hash,
+                intent.size,
+            ],
         )?;
+        if committed != 1 {
+            return Err(HostError::new("INVALID_OPERATION"));
+        }
         tx.commit()?;
-        self.image(operation_id)
+        self.image(&intent.operation_id)
     }
 
     pub fn cancel_image(&self, operation_id: &str) -> Result<ImageIntent> {
@@ -384,7 +422,7 @@ impl DraftStore {
         if intent.state == "prepared" {
             // An already imported object stays in the Vault/outbox; cancellation removes no user data.
             self.db.execute(
-                "UPDATE image_intents SET state='cancelled',bytes=X'' WHERE operation_id=?1",
+                "UPDATE image_intents SET state='cancelled',bytes=X'' WHERE operation_id=?1 AND state='prepared'",
                 [operation_id],
             )?;
         }
@@ -556,6 +594,64 @@ mod tests {
         store.apply_image(&mut ws, &id).unwrap();
         assert_eq!(first, store.get(&d.id).unwrap());
         assert_eq!(store.pending_operations(0, 20).unwrap()["total"], 0);
+    }
+
+    #[test]
+    fn late_canvas_image_commit_preserves_new_input_session_and_cancellation() {
+        for change in ["edit", "checkout", "cancel"] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut ws = workspace(temp.path());
+            let mut store = DraftStore::open(temp.path()).unwrap();
+            let draft = store.create(&ws, "board.canvas").unwrap();
+            let intent = store
+                .prepare_canvas_image(
+                    &ws,
+                    &draft.id,
+                    &draft.edit_session,
+                    1,
+                    20,
+                    -40,
+                    &STANDARD.encode(PNG),
+                )
+                .unwrap();
+            let id = &intent.operation_id;
+            ws.write_operation(&intent.asset_path, "", PNG, "local", id)
+                .unwrap();
+            match change {
+                "edit" => {
+                    store
+                        .persist(&draft.id, &draft.edit_session, 2, "later input")
+                        .unwrap();
+                }
+                "checkout" => {
+                    store.checkout(&draft.id).unwrap();
+                }
+                "cancel" => {
+                    store.cancel_image(id).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let current = store.get(&draft.id).unwrap();
+            let operation = store.observe_image(id).unwrap();
+            let expected = if change == "cancel" {
+                "INVALID_OPERATION"
+            } else {
+                "DRAFT_GENERATION_CONFLICT"
+            };
+            assert_eq!(store.finish_image(&draft, &intent).unwrap_err().code, expected);
+            assert_eq!(store.get(&draft.id).unwrap(), current);
+            assert_eq!(store.observe_image(id).unwrap(), operation);
+            assert_eq!(
+                std::fs::read(ws.resolve(&intent.asset_path).unwrap()).unwrap(),
+                PNG
+            );
+            if change == "checkout" {
+                let result = store.apply_image(&mut ws, id).unwrap();
+                assert_eq!(result.state, "committed");
+                assert_eq!(store.get(&draft.id).unwrap().content, intent.content_after);
+                assert_eq!(store.cancel_image(id).unwrap(), result);
+            }
+        }
     }
 
     #[test]

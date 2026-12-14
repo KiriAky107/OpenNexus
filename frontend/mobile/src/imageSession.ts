@@ -9,18 +9,57 @@ const rejected = new Set(['MOBILE_IMAGE_TOO_LARGE', 'WORKSPACE_IMAGE_UNSUPPORTED
 
 const invalidReceipt = 'MOBILE_IMAGE_NOT_CONFIRMED'
 
-function requirePrepared(intent: ImageIntent, draft: Draft, size?: number) {
+type SelectedImage = { selection: ImageSelection; hash: string; size: number }
+
+// The native JSON writer can reorder object keys, but must preserve every existing value.
+function sameJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b)) return false
+  const keys = Object.keys(a)
+  return keys.length === Object.keys(b).length && keys.every(key => Object.hasOwn(b, key)
+    && sameJson((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key]))
+}
+
+function matchesSelection(intent: ImageIntent, selected: SelectedImage) {
+  const { selection, hash, size } = selected
+  if (intent.size !== size || intent.hash !== hash) return false
+  const stem = `attachments/${hash.slice(0, 2)}/${hash}.`
+  if (!['png', 'jpg', 'gif', 'webp'].some(ext => intent.asset_path === stem + ext)) return false
+
+  if ('x' in selection) {
+    if (intent.reference !== intent.asset_path) return false
+    try {
+      const expected = JSON.parse(intent.content_before)
+      expected.nodes ??= []
+      expected.nodes.push({
+        id: `image-${intent.operation_id}`, type: 'file', file: intent.asset_path,
+        x: selection.x, y: selection.y, width: 320, height: 240,
+      })
+      return sameJson(expected, JSON.parse(intent.content_after))
+    } catch { return false }
+  }
+  const reference = '../'.repeat(intent.path.split('/').length - 1) + intent.asset_path
+  if (intent.reference !== reference) return false
+  const link = `![](${reference})`
+  if ('template' in selection) {
+    const token = `![](opennexus-rich-image-${selection.marker})`
+    return selection.template.includes(token) && selection.template.replace(token, link) === intent.content_after
+  }
+  return intent.content_after === intent.content_before.slice(0, selection.from) + link + intent.content_before.slice(selection.to)
+}
+
+function requirePrepared(intent: ImageIntent, draft: Draft, selected?: SelectedImage) {
   // A reopened draft may have later edits. The older operation can still be reviewed and cancelled.
   if (!intent || intent.state !== 'prepared' || intent.error !== null
     || typeof intent.operation_id !== 'string' || !intent.operation_id.trim()
     || intent.draft_id !== draft.id || intent.path !== draft.path
     || !Number.isSafeInteger(intent.generation) || intent.generation < 0 || intent.generation > draft.generation
     || (intent.generation === draft.generation && intent.content_before !== draft.content)
-    || (size !== undefined && (intent.generation !== draft.generation || intent.size !== size))
     || !Number.isSafeInteger(intent.size) || intent.size < 1 || intent.size > 5 * 1024 * 1024
     || typeof intent.content_before !== 'string' || typeof intent.content_after !== 'string' || !intent.content_after
     || ![intent.asset_path, intent.reference, intent.hash].every(value => typeof value === 'string' && value.trim())
-    || !intent.content_after.includes(intent.reference)) {
+    || !intent.content_after.includes(intent.reference)
+    || (selected && (intent.generation !== draft.generation || !matchesSelection(intent, selected)))) {
     throw Error(invalidReceipt)
   }
 }
@@ -47,7 +86,7 @@ export function createImageSession(notes: ReturnType<typeof createNoteSession>, 
   const state = reactive({ busy: false, pending: null as ImageIntent | null, unknown: false, error: '' })
   const key = () => { const d = notes.state.view?.draft; return d ? `${d.id}:${d.edit_session}` : '' }
   let epoch = 0
-  let unconfirmed: { draft: Draft; size: number } | null = null
+  let unconfirmed: { draft: Draft; selected: SelectedImage } | null = null
   function bind() {
     epoch++; unconfirmed = null
     state.pending = null; state.unknown = false; state.error = ''; state.busy = false
@@ -98,24 +137,30 @@ export function createImageSession(notes: ReturnType<typeof createNoteSession>, 
     }
     finally { if (active()) state.busy = false }
   }
-  async function importFile(file: File, selection: ImageSelection, selectedKey: string, generation: number) {
+  async function importFile(file: File, placement: ImageSelection, selectedKey: string, generation: number) {
     if (selectedKey !== key() || generation !== notes.state.generation) { state.error = 'MOBILE_EDITOR_CONTENT_CHANGED'; return }
     if (state.pending || state.unknown) { state.error = 'PENDING_IMAGE_REQUIRES_REVIEW'; return }
     return perform(async active => {
       if (!file.size || file.size > 5 * 1024 * 1024) throw Error('MOBILE_IMAGE_TOO_LARGE')
       if (notes.state.composing) throw Error('INPUT_COMPOSITION_ACTIVE')
+      const selection = { ...placement }
       await notes.flush()
       const bytes = new Uint8Array(await file.arrayBuffer())
-      let binary = ''
-      for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192))
+      if (!active() || generation !== notes.state.generation) return
+      if (bytes.length !== file.size || !crypto.subtle) throw Error(invalidReceipt)
+      const digest = await crypto.subtle.digest('SHA-256', bytes)
       if (!active() || generation !== notes.state.generation) return
       if (notes.state.composing) throw Error('INPUT_COMPOSITION_ACTIVE')
+      const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+      const selected = { selection, size: bytes.length, hash }
+      let binary = ''
+      for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192))
       const draft = { ...notes.state.view!.draft, generation, content: notes.state.content }
       const common = { draft_id: draft.id, edit_session: draft.edit_session, generation, content_base64: btoa(binary) }
-      unconfirmed = { draft, size: file.size }
+      unconfirmed = { draft, selected }
       const intent = await rpc<ImageIntent>('x' in selection ? { kind: 'prepare_canvas_image', ...common, ...selection } : 'template' in selection ? { kind: 'prepare_rich_image', ...common, ...selection } : { kind: 'prepare_image', ...common, ...selection })
       if (!active()) return
-      requirePrepared(intent, draft, file.size)
+      requirePrepared(intent, draft, selected)
       unconfirmed = null
       const original = { ...intent }
       state.pending = original
@@ -136,7 +181,7 @@ export function createImageSession(notes: ReturnType<typeof createNoteSession>, 
           unconfirmed = null; state.unknown = false; return
         }
         if (!result.pending_image) throw Error(invalidReceipt)
-        requirePrepared(result.pending_image, expected, unconfirmed?.size)
+        requirePrepared(result.pending_image, expected, unconfirmed?.selected)
         original = { ...result.pending_image }
         state.pending = original
         unconfirmed = null

@@ -6,6 +6,8 @@ import type { Draft, DraftView, ImageIntent, MobileRequest, NativeRequest } from
 
 const cleanups: (() => void)[] = []
 afterEach(() => cleanups.splice(0).forEach(fn => fn()))
+const imageHash = 'f0f13693f907bc8fce43b63e8ee4b1886d35a2e5cf0b2576f63e606c9201fd59'
+const imagePath = `attachments/f0/${imageHash}.png`
 const clone = <T>(x: T): T => JSON.parse(JSON.stringify(x)) as T
 function harness(mode: 'normal' | 'lost-prepare' | 'lost-apply' = 'normal', canvas = false) {
   let draft: Draft = { id: 'a', path: canvas ? 'canvas/a.canvas' : 'notes/a.md', file_id: 'file-a', edit_session: 'lease-a', generation: 1, saved_generation: 1, base_hash: 'hash', content: canvas ? '{"nodes":[],"edges":[],"original":"中文 😀"}\r\n' : '😀\r\n原文' }
@@ -21,11 +23,11 @@ function harness(mode: 'normal' | 'lost-prepare' | 'lost-apply' = 'normal', canv
       case 'prepare_rich_image':
       case 'prepare_image':
         intent = { operation_id: 'original-image-id', draft_id: draft.id, path: draft.path, generation: draft.generation,
-          asset_path: 'attachments/ab/abcd.png', reference: canvas ? 'attachments/ab/abcd.png' : '../attachments/ab/abcd.png', hash: 'abcd', size: 4,
+          asset_path: imagePath, reference: canvas ? imagePath : `../${imagePath}`, hash: imageHash, size: 9,
           content_before: draft.content, content_after: request.kind === 'prepare_canvas_image'
-            ? JSON.stringify({ ...JSON.parse(draft.content), nodes: [{ id: 'original-image-node', type: 'file', file: 'attachments/ab/abcd.png', x: request.x, y: request.y, width: 320, height: 240 }] }) + '\n'
-            : request.kind === 'prepare_rich_image' ? request.template.replace(`![](opennexus-rich-image-${request.marker})`, '![](../attachments/ab/abcd.png)')
-            : draft.content.slice(0, request.from) + '![](../attachments/ab/abcd.png)' + draft.content.slice(request.to), state: 'prepared', error: null }
+            ? JSON.stringify({ ...JSON.parse(draft.content), nodes: [{ id: 'image-original-image-id', type: 'file', file: imagePath, x: request.x, y: request.y, width: 320, height: 240 }] }) + '\n'
+            : request.kind === 'prepare_rich_image' ? request.template.replace(`![](opennexus-rich-image-${request.marker})`, `![](../${imagePath})`)
+            : draft.content.slice(0, request.from) + `![](../${imagePath})` + draft.content.slice(request.to), state: 'prepared', error: null }
         if (mode === 'lost-prepare' && drop) { drop = false; throw Error('MOBILE_HOST_INTERRUPTED') }
         return clone(intent)
       case 'apply_image':
@@ -54,15 +56,15 @@ function harness(mode: 'normal' | 'lost-prepare' | 'lost-apply' = 'normal', canv
     notes.edit(after); inserted++; return true
   } }), intercepted)
   cleanups.push(() => { image.dispose(); notes.dispose() })
-  const file = new File([new Uint8Array([1, 2, 3, 4])], 'selected.png', { type: 'image/png' })
+  const file = new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 112])], 'selected.png', { type: 'image/png' })
   return { notes, image, replies, calls, file, key: 'a:lease-a', inserted: () => inserted, draft: () => draft }
 }
 
 it('freezes exact selected bytes and UTF-16 range before one insertion, keeping Markdown unsaved', async () => {
   const h = harness(); await h.notes.openDraft('a'); h.image.bind()
   await h.image.importFile(h.file, { from: 4, to: 6 }, h.key, 1)
-  expect(h.calls.find(r => r.kind === 'prepare_image')).toEqual({ kind: 'prepare_image', draft_id: 'a', edit_session: 'lease-a', generation: 1, from: 4, to: 6, content_base64: 'AQIDBA==' })
-  expect(h.inserted()).toBe(1); expect(h.notes.state.content).toBe('😀\r\n![](../attachments/ab/abcd.png)')
+  expect(h.calls.find(r => r.kind === 'prepare_image')).toEqual({ kind: 'prepare_image', draft_id: 'a', edit_session: 'lease-a', generation: 1, from: 4, to: 6, content_base64: 'iVBORw0KGgpw' })
+  expect(h.inserted()).toBe(1); expect(h.notes.state.content).toBe(`😀\r\n![](../${imagePath})`)
   expect(h.notes.state.generation).toBe(2); expect(h.notes.state.persistedGeneration).toBe(2); expect(h.notes.state.savedGeneration).toBe(1)
   expect(h.image.state.pending).toBeNull(); expect(h.image.state.error).toBe('')
 })
@@ -80,7 +82,7 @@ it('recovers a committed import after losing its reply with only the original re
 it('freezes a Canvas image node and recovers a lost reply without using Markdown selection offsets', async () => {
   const h = harness('lost-apply', true); await h.notes.openDraft('a'); h.image.bind()
   await h.image.importFile(h.file, { x: -40, y: 120 }, h.key, 1)
-  expect(h.calls.find(r => r.kind === 'prepare_canvas_image')).toEqual({ kind: 'prepare_canvas_image', draft_id: 'a', edit_session: 'lease-a', generation: 1, x: -40, y: 120, content_base64: 'AQIDBA==' })
+  expect(h.calls.find(r => r.kind === 'prepare_canvas_image')).toEqual({ kind: 'prepare_canvas_image', draft_id: 'a', edit_session: 'lease-a', generation: 1, x: -40, y: 120, content_base64: 'iVBORw0KGgpw' })
   expect(h.calls.some(r => r.kind === 'prepare_image')).toBe(false); expect(h.image.state.unknown).toBe(true)
   expect(h.inserted()).toBe(0)
   await h.image.check()
@@ -88,7 +90,7 @@ it('freezes a Canvas image node and recovers a lost reply without using Markdown
   expect(h.calls.filter(r => r.kind === 'observe_image')).toHaveLength(1)
   expect(h.inserted()).toBe(1); expect(h.image.state.unknown).toBe(false)
   const actual = JSON.parse(h.notes.state.content)
-  expect(actual.original).toBe('中文 😀'); expect(actual.nodes[0]).toMatchObject({ file: 'attachments/ab/abcd.png', x: -40, y: 120 })
+  expect(actual.original).toBe('中文 😀'); expect(actual.nodes[0]).toMatchObject({ file: imagePath, x: -40, y: 120 })
 })
 
 it('finds an unexecuted prepared import read-only, then explicitly retries its original ID', async () => {
@@ -124,11 +126,11 @@ it('freezes the actual rich-editor candidate instead of guessing raw Markdown of
   const h=harness('lost-apply');await h.notes.openDraft('a');h.image.bind()
   const marker='2a9846b3-58ba-4fa8-b154-7dbdf6ec875e',template=`**中文 😀**\r\n![](opennexus-rich-image-${marker})\r\n`
   await h.image.importFile(h.file,{template,marker},h.key,1)
-  expect(h.calls.find(request=>request.kind==='prepare_rich_image')).toEqual({kind:'prepare_rich_image',draft_id:'a',edit_session:'lease-a',generation:1,template,marker,content_base64:'AQIDBA=='})
+  expect(h.calls.find(request=>request.kind==='prepare_rich_image')).toEqual({kind:'prepare_rich_image',draft_id:'a',edit_session:'lease-a',generation:1,template,marker,content_base64:'iVBORw0KGgpw'})
   expect(h.calls.some(request=>request.kind==='prepare_image')).toBe(false)
   expect(h.image.state.unknown).toBe(true);await h.image.check()
   expect(h.calls.filter(request=>request.kind==='apply_image')).toHaveLength(1)
-  expect(h.inserted()).toBe(1);expect(h.notes.state.content).toBe('**中文 😀**\r\n![](../attachments/ab/abcd.png)\r\n')
+  expect(h.inserted()).toBe(1);expect(h.notes.state.content).toBe(`**中文 😀**\r\n![](../${imagePath})\r\n`)
 })
 
 async function interruptedCanvas() {
@@ -281,4 +283,64 @@ it('does not clear another binding while refreshing a committed import', async (
   await h.image.importFile(h.file, { x: 7, y: 10 }, h.key, 1)
   expect(h.image.state.pending?.operation_id).toBe('next-image')
   expect(h.image.state.busy).toBe(false)
+})
+
+it.each(['same size, other bytes', 'other position', 'other node ID', 'changed metadata', 'wrong path', 'extra node'])(
+  'rejects a recovered Canvas candidate with %s before observing or replaying it', async variant => {
+    const h = await interruptedCanvas()
+    const before = h.notes.state.content
+    h.replies.status = view => {
+      const item = view.pending_image!
+      const after = JSON.parse(item.content_after)
+      const node = after.nodes[0]
+      if (variant === 'same size, other bytes') {
+        item.hash = '1cd153041b3d879295c47092b98f7458eb01d021db67f47e8d7f76d93d8b8ff5'
+        node.file = item.reference = item.asset_path = `attachments/1c/${item.hash}.png`
+      } else if (variant === 'other position') node.x++
+      else if (variant === 'other node ID') node.id = 'image-another-id'
+      else if (variant === 'changed metadata') delete after.original
+      else if (variant === 'wrong path') node.file = item.reference = item.asset_path = 'attachments/other.png'
+      else after.nodes.unshift({ ...node, id: 'second' })
+      item.content_after = JSON.stringify(after)
+      return view
+    }
+    await h.image.check()
+    expect(h.calls.some(r => r.kind === 'observe_image')).toBe(false)
+    expect(h.image.state.unknown).toBe(true)
+    expect(h.image.state.pending).toBeNull()
+    expect(h.notes.state.content).toBe(before)
+    h.replies.status = view => view
+    await h.image.check()
+    expect(h.image.state.pending?.operation_id).toBe('original-image-id')
+    expect(writes(h.calls)).toEqual([])
+  },
+)
+
+it.each([{ from: 4, to: 6 }, { template: 'line ![](opennexus-rich-image-id)', marker: 'id' }])(
+  'checks exact Markdown placement for %j before apply', async selection => {
+    const h = harness()
+    await h.notes.openDraft('a'); h.image.bind()
+    h.replies.image = (kind, reply) => kind.startsWith('prepare_')
+      ? { ...reply, content_after: 'wrong ' + reply.content_after } : reply
+    await h.image.importFile(h.file, selection, h.key, 1)
+    expect(writes(h.calls)).toEqual([])
+    expect(h.image.state.error).toBe('MOBILE_IMAGE_NOT_CONFIRMED')
+    expect(h.notes.state.content).toBe(h.draft().content)
+  },
+)
+
+it('pins Canvas placement before asynchronous file reads and permits reordered object keys', async () => {
+  const h = harness('normal', true)
+  await h.notes.openDraft('a'); h.image.bind()
+  const point = { x: 4, y: -20 }
+  h.replies.image = (_, reply) => {
+    const after = JSON.parse(reply.content_after)
+    reply.content_after = JSON.stringify({ original: after.original, edges: [], nodes: after.nodes }, null, 2) + '\n'
+    return reply
+  }
+  const importing = h.image.importFile(h.file, point, h.key, 1)
+  point.x = 999
+  await importing
+  expect(JSON.parse(h.notes.state.content).nodes[0]).toMatchObject({ x: 4, y: -20 })
+  expect(h.inserted()).toBe(1)
 })

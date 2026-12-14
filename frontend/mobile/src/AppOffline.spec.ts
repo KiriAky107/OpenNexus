@@ -14,6 +14,8 @@ vi.mock('./native', () => host)
 let wrapper: VueWrapper | undefined
 let doc: NoteDocument, draft: Draft, pending: SaveIntent | null, mutation: MutationIntent | null, present: boolean
 let image: ImageIntent | null
+const imageHash = 'f0f13693f907bc8fce43b63e8ee4b1886d35a2e5cf0b2576f63e606c9201fd59'
+const imagePath = `attachments/f0/${imageHash}.png`
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
 const snapshot = (): DraftView => clone({ draft, current: draft.file_id && present ? doc : null, current_error: draft.file_id && !present ? 'FILE_NOT_FOUND' : null, pending_save: pending, pending_mutation: mutation?.state === 'prepared' ? mutation : null, pending_image: image?.state === 'prepared' ? image : null })
 async function api(request: MobileRequest): Promise<unknown> {
@@ -45,8 +47,8 @@ async function api(request: MobileRequest): Promise<unknown> {
     case 'discard_draft': return { discarded: true, draft_id: request.draft_id, edit_session: request.edit_session, generation: request.generation }
     case 'prepare_image':
       image = { operation_id: 'original-native-image', draft_id: draft.id, path: draft.path, generation: draft.generation,
-        asset_path: 'attachments/ab/abcd.png', reference: 'attachments/ab/abcd.png', hash: 'abcd', size: 4,
-        content_before: draft.content, content_after: draft.content.slice(0,request.from)+'![](attachments/ab/abcd.png)'+draft.content.slice(request.to),state:'prepared',error:null }
+        asset_path: imagePath, reference: imagePath, hash: imageHash, size: 9,
+        content_before: draft.content, content_after: draft.content.slice(0,request.from)+`![](${imagePath})`+draft.content.slice(request.to),state:'prepared',error:null }
       return clone(image)
     case 'apply_image': image = { ...image!, state: 'committed' }; draft = { ...draft, content:image.content_after,generation:image.generation+1 }; return clone(image)
     case 'observe_image': return clone(image)
@@ -113,10 +115,12 @@ it('imports the selected original image into the real editor at its raw cursor a
   view.dispatch({ selection: { anchor: view.state.doc.length } })
   await wrapper!.get('.file-actions summary').trigger('click'); await button('Add image').trigger('click')
   const input = wrapper!.get('input[type="file"]')
-  Object.defineProperty(input.element,'files',{ value:[new File([new Uint8Array([1,2,3,4])],'chosen.png',{ type:'image/png' })],configurable:true })
-  await input.trigger('change'); await flushPromises()
-  expect(host.mobileRequest.mock.calls.find(([r])=>r.kind==='prepare_image')?.[0]).toMatchObject({ from:original.length,to:original.length,content_base64:'AQIDBA==' })
-  expect(draft.content).toBe(original+'![](attachments/ab/abcd.png)');expect(doc.content).toBe(original)
+  Object.defineProperty(input.element,'files',{ value:[new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 112])],'chosen.png',{ type:'image/png' })],configurable:true })
+  await input.trigger('change')
+  await vi.waitFor(() => expect(draft.content).toBe(original + `![](${imagePath})`))
+  await flushPromises()
+  expect(host.mobileRequest.mock.calls.find(([r])=>r.kind==='prepare_image')?.[0]).toMatchObject({ from:original.length,to:original.length,content_base64:'iVBORw0KGgpw' })
+  expect(doc.content).toBe(original)
   expect(wrapper!.get('.save-status').text()).toBe('Draft kept on this device')
   await button('Undo').trigger('click'); await flushPromises()
   expect(wrapper!.emitted('error')).toBeUndefined()
