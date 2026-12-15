@@ -241,6 +241,44 @@ it.each(['success', 'failure'])('flushes Canvas repair text under the original d
   } finally { wrapper.unmount() }
 })
 
+it.each(['invalid', 'repaired'])('retains the %s canvas draft on storage failure until an explicit retry', async state => {
+  const navigation = canvasFiles(true)
+  const wrapper = mount(App)
+  try {
+    await flushPromises()
+    await wrapper.get('.tree-node[aria-label="a.canvas"]').trigger('click')
+    await flushPromises()
+    await button(wrapper, 'Review original JSON').trigger('click')
+    const content = state === 'invalid' ? '{修复中 😀' : '{"nodes":[],"edges":[],"extra":"修复 😀"}'
+    await wrapper.get('.repair textarea').setValue(content)
+    if (state === 'repaired') await wrapper.get('.repair button').trigger('click')
+    host.mobileRequest.mockRejectedValueOnce(Error('QUOTA_EXCEEDED'))
+    const other = wrapper.get('.tree-node[aria-label="b.canvas"]')
+    await other.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Storage is full')
+    expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'open_note')).toHaveLength(1)
+    const writes = () => host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'persist_draft')
+    expect(writes()).toHaveLength(1)
+    const request = writes()[0]![0]
+    expect(request).toMatchObject({ draft_id: 'draft-a', edit_session: 'session-a', content })
+    if (state === 'invalid') expect(wrapper.get<HTMLTextAreaElement>('.repair textarea').element.value).toBe(content)
+    else expect(wrapper.find('.canvas-viewport').exists()).toBe(true)
+    expect(wrapper.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(content)
+    await button(wrapper, 'Keep draft again').trigger('click')
+    await flushPromises()
+    expect(writes()[1]![0]).toEqual(request)
+    expect(wrapper.text()).not.toContain('Storage is full')
+    await other.trigger('click')
+    await flushPromises()
+    navigation.complete()
+    await flushPromises()
+    expect(writes()).toHaveLength(2)
+    expect(host.mobileRequest.mock.calls.some(([r]) => ['prepare_save', 'apply_save'].includes(r.kind))).toBe(false)
+    expect(wrapper.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toContain('https://example.org/b')
+  } finally { wrapper.unmount() }
+})
+
 async function openCanvasField(wrapper: ReturnType<typeof mount>) {
   await flushPromises()
   await wrapper.get('.tree-node[aria-label="a.canvas"]').trigger('click')

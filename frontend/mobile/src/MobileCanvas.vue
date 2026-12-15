@@ -29,7 +29,7 @@ const feedback = computed(() => localError.value || invalidFields.value.size ? c
 let model: CanvasModel | undefined, gestures: CanvasGestures | undefined, geometry: CanvasGeometry | undefined
 const composing = ref(false), toolsMenu = ref<InstanceType<typeof CanvasToolbar>>()
 const propertyEditPending = computed(() => composing.value || invalidFields.value.size > 0)
-let batch = '', disposed = false, resizeObserver: ResizeObserver | undefined
+let batch = '', disposed = false
 const connectionTapSlop = 8
 let connectionTap: { pointerId: number; nodeId: string; clientX: number; clientY: number } | undefined
 const dimensions = ref({ width: 390, height: 500 })
@@ -342,13 +342,24 @@ function applyRepair() {
 function visibility() { if (document.visibilityState === 'hidden') { cancel(); closeToolbar() } }
 watch(() => props.readOnly, value => { if (value) cancel() })
 watch(() => props.modelValue, source => { if (model && source !== model.source) { cancel(); emit('error', 'CANVAS_EDITOR_CONTENT_CHANGED') } })
+// A damaged canvas mounts its viewport only after the user applies a repair.
+watch(host, (element, _, onCleanup) => {
+  if (!element || typeof ResizeObserver === 'undefined') return
+  const observer = new ResizeObserver(entries => {
+    if (disposed || element !== host.value) return
+    const box = entries.find(entry => entry.target === element)?.contentRect
+    if (!box) return
+    dimensions.value = { width: box.width, height: box.height }
+    cancel()
+  })
+  observer.observe(element)
+  onCleanup(() => observer.disconnect())
+}, { flush: 'post' })
 onMounted(() => {
   document.addEventListener('visibilitychange', visibility)
   window.addEventListener('pointerdown', toolbarOutside)
-  if (typeof ResizeObserver !== 'undefined') { resizeObserver = new ResizeObserver(entries => { const box = entries[0]?.contentRect; if (box) dimensions.value = { width: box.width, height: box.height }; cancel() }); if (host.value) resizeObserver.observe(host.value) }
-  void nextTick()
 })
-onBeforeUnmount(() => { disposed = true; cancel(); imageCache.dispose(); resizeObserver?.disconnect(); document.removeEventListener('visibilitychange', visibility); window.removeEventListener('pointerdown', toolbarOutside) })
+onBeforeUnmount(() => { disposed = true; cancel(); imageCache.dispose(); document.removeEventListener('visibilitychange', visibility); window.removeEventListener('pointerdown', toolbarOutside) })
 
 // Recovery locks the canvas. Unfinished fields can still exist outside the draft generation.
 function canInsertImage() {

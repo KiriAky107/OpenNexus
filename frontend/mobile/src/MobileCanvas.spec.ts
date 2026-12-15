@@ -137,17 +137,25 @@ it('starts narrow canvas tools collapsed without hiding the canvas or changing o
   expect(wrapper.emitted('update:modelValue')).toBeUndefined()
   wrapper.unmount()
 })
-it('shows tools inline at tablet width and returns to a collapsed phone panel without editing the document', async () => {
+function observeViewport() {
   let resize!: ResizeObserverCallback
+  const observe = vi.fn<(target: Element) => void>(), disconnect = vi.fn()
   vi.stubGlobal('ResizeObserver', class {
     constructor(callback: ResizeObserverCallback) { resize = callback }
-    observe() {} disconnect() {}
+    observe = observe
+    disconnect = disconnect
   })
-  const wrapper = mount(MobileCanvas, { props: { modelValue: original, language: 'en' }, attachTo: document.body })
-  const width = async (value: number) => {
-    resize([{ contentRect: { width: value, height: 600 } } as ResizeObserverEntry], {} as ResizeObserver)
+  const width = async (value: number, target: Element | undefined = observe.mock.lastCall?.[0]) => {
+    if (!target) return
+    resize([{ target, contentRect: { width: value, height: 600 } } as ResizeObserverEntry], {} as ResizeObserver)
     await nextTick()
   }
+  return { observe, disconnect, width }
+}
+
+it('shows tools inline at tablet width and returns to a collapsed phone panel without editing the document', async () => {
+  const { width } = observeViewport()
+  const wrapper = mount(MobileCanvas, { props: { modelValue: original, language: 'en' }, attachTo: document.body })
   try {
     await wrapper.get('button[aria-label="Canvas tools"]').trigger('click')
     await width(800)
@@ -544,6 +552,64 @@ it('cancels a pending touch on Android Back and ignores its later pointer-up', a
 
 const damagedCanvas = () => mount(MobileCanvas, { props: { modelValue: '{broken', language: 'en' } })
 const review = 'Review original JSON'
+
+async function restoreScene(wrapper: ReturnType<typeof damagedCanvas>) {
+  await button(wrapper, review).trigger('click')
+  await wrapper.get('.repair textarea').setValue(original)
+  await wrapper.get('.repair button').trigger('click')
+  await nextTick()
+}
+
+it('binds the repaired viewport once and positions new content using its actual size', async () => {
+  const { observe, disconnect, width } = observeViewport()
+  const wrapper = damagedCanvas()
+  try {
+    expect(observe).not.toHaveBeenCalled()
+    await restoreScene(wrapper)
+    expect(observe).toHaveBeenCalledWith(wrapper.get('.canvas-viewport').element)
+    await width(900)
+    expect(wrapper.find('button[aria-label="Canvas tools"]').exists()).toBe(false)
+    expect(wrapper.vm.imagePosition()).toEqual({ x: 350, y: 220 })
+    await button(wrapper, 'Text').trigger('click')
+    expect(JSON.parse(wrapper.vm.source()).nodes.at(-1)).toMatchObject({ x: 350, y: 240 })
+    expect(observe).toHaveBeenCalledTimes(1)
+  } finally { wrapper.unmount(); vi.unstubAllGlobals() }
+  expect(disconnect).toHaveBeenCalledTimes(1)
+})
+
+it.each(['drag', 'resize'])('cancels a %s when the repaired viewport changes size', async action => {
+  const { width } = observeViewport()
+  const wrapper = damagedCanvas()
+  try {
+    await restoreScene(wrapper)
+    await width(900)
+    await select(wrapper)
+    await previewGesture(wrapper, action === 'drag' ? '[data-node="a"]' : '[data-resize]')
+    await width(390)
+    await pointer(wrapper, '.canvas-viewport', 'pointerup', { pointerId: 1 })
+    expect(wrapper.emitted('update:modelValue')).toHaveLength(1)
+    expect(wrapper.vm.source()).toBe(original.replaceAll('\r\n', '\n'))
+    expect(wrapper.vm.imagePosition()).toEqual({ x: 95, y: 220 })
+    await previewGesture(wrapper, '[data-node="a"]')
+    await pointer(wrapper, '.canvas-viewport', 'pointerup', { pointerId: 1 })
+    expect(wrapper.emitted('update:modelValue')).toHaveLength(2)
+    expect(JSON.parse(wrapper.vm.source()).nodes[0]).toMatchObject({ x: 70, y: 90 })
+  } finally { wrapper.unmount(); vi.unstubAllGlobals() }
+})
+
+it('ignores resize notifications for a foreign element during a repaired viewport drag', async () => {
+  const { width } = observeViewport()
+  const wrapper = damagedCanvas()
+  try {
+    await restoreScene(wrapper)
+    await width(900)
+    await previewGesture(wrapper, '[data-node="a"]')
+    await width(390, document.createElement('div'))
+    await pointer(wrapper, '.canvas-viewport', 'pointerup', { pointerId: 1 })
+    expect(JSON.parse(wrapper.vm.source()).nodes[0]).toMatchObject({ x: 70, y: 90 })
+    expect(wrapper.vm.imagePosition()).toEqual({ x: 350, y: 220 })
+  } finally { wrapper.unmount(); vi.unstubAllGlobals() }
+})
 
 it('keeps Canvas repair open during composition and submits only the committed text', async () => {
   const wrapper = damagedCanvas()
