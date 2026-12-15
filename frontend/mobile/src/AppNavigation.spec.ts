@@ -215,6 +215,79 @@ async function openCanvasField(wrapper: ReturnType<typeof mount>) {
   return wrapper.get<HTMLTextAreaElement>('.canvas-properties textarea')
 }
 
+it.each([
+  ['URL', 'https://example.org/unfinished', 'cancel'],
+  ['Note / image', 'Notes/中文.md', 'confirm'],
+])('keeps a pending Canvas reference (%s) until explicit resolution', async (label, value, action) => {
+  const navigation = canvasFiles()
+  host.mobileCapabilities.mockResolvedValue({ protocol: 1, platform: 'android', workspace: true, notes: true, navigation: true, exports: true, version: '0.1.0-dev1' })
+  const wrapper = mount(App)
+  try {
+    const property = await openCanvasField(wrapper)
+    await button(wrapper, label).trigger('click')
+    const input = wrapper.get<HTMLInputElement>('.canvas-dialog input')
+    await input.setValue(value)
+    await property.trigger('compositionstart')
+    await property.setValue('https://example.org/late')
+    for (const action of ['Rename', 'Delete', 'Keep as a new note', 'Export saved content']) {
+      expect(button(wrapper, action).element).toHaveProperty('disabled', true)
+    }
+    const other = wrapper.get('.tree-node[aria-label="b.canvas"]')
+    await other.trigger('click'); await flushPromises()
+    expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'open_note')).toHaveLength(1)
+    expect(wrapper.get('.mobile-files button[aria-label="New note"]').element).toHaveProperty('disabled', true)
+    back(); await flushPromises()
+    expect(wrapper.get<HTMLInputElement>('.canvas-dialog input').element.value).toBe(value)
+    expect(host.mobileRequest.mock.calls.some(([r]) => r.kind === 'persist_draft')).toBe(false)
+    if (action === 'confirm') await wrapper.get('.canvas-dialog form').trigger('submit')
+    else await wrapper.get('.canvas-dialog button[type="button"]').trigger('click')
+    expect(wrapper.find('.canvas-dialog').exists()).toBe(false)
+    await other.trigger('click'); await flushPromises()
+    const writes = host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'persist_draft')
+    expect(writes).toHaveLength(action === 'confirm' ? 1 : 0)
+    if (action === 'confirm') expect(writes[0]![0]).toMatchObject({
+      draft_id: 'draft-a', edit_session: 'session-a', content: expect.stringContaining(value),
+    })
+    navigation.complete()
+    await flushPromises()
+    expect(wrapper.getComponent({ name: 'MobileCanvas' }).props('modelValue')).not.toContain(value)
+    expect(wrapper.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toContain('https://example.org/b')
+  } finally { wrapper.unmount() }
+})
+
+it('closes an empty Canvas reference with Back without leaving the canvas', async () => {
+  canvasFiles()
+  const wrapper = mount(App)
+  try {
+    await openCanvasField(wrapper)
+    await button(wrapper, 'URL').trigger('click')
+    back(); await flushPromises()
+    expect(wrapper.find('.canvas-dialog').exists()).toBe(false)
+    expect(wrapper.find('[data-node="shared"]').exists()).toBe(true)
+    expect(wrapper.get('.mobile-files button[aria-label="New note"]').element).toHaveProperty('disabled', false)
+  } finally { wrapper.unmount() }
+})
+
+it.each(['success', 'failure'])('ignores a late Canvas reference request during navigation (%s)', async outcome => {
+  const navigation = canvasFiles()
+  const wrapper = mount(App)
+  try {
+    await openCanvasField(wrapper)
+    await wrapper.get('.tree-node[aria-label="b.canvas"]').trigger('click')
+    await flushPromises()
+    const canvas = wrapper.getComponent({ name: 'MobileCanvas' })
+    expect(canvas.props('readOnly')).toBe(true)
+    wrapper.getComponent({ name: 'CanvasToolbar' }).vm.$emit('addLink')
+    await flushPromises()
+    expect(wrapper.find('.canvas-dialog').exists()).toBe(false)
+    if (outcome === 'success') navigation.complete()
+    else navigation.fail()
+    await flushPromises()
+    expect(wrapper.find('.canvas-dialog').exists()).toBe(false)
+    expect(host.mobileRequest.mock.calls.some(([r]) => r.kind === 'persist_draft')).toBe(false)
+  } finally { wrapper.unmount() }
+})
+
 it('keeps unfinished Canvas properties when switching files from the sidebar', async () => {
   const navigation = canvasFiles()
   const wrapper = mount(App)

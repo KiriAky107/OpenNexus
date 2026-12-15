@@ -276,6 +276,72 @@ it('adds a real editable node, keeps exporter fields, and preserves its content 
   const source = wrapper.vm.source(); await wrapper.setProps({ language: 'zh-CN' }); expect(wrapper.vm.source()).toBe(source)
   wrapper.unmount()
 })
+it('keeps a Canvas reference across Back, language changes and repeated toolbar actions', async () => {
+  const wrapper = setup()
+  try {
+    await button(wrapper, 'URL').trigger('click')
+    const value = 'https://example.org/未完成'
+    await wrapper.get('.canvas-dialog input').setValue(value)
+    await wrapper.setProps({ language: 'zh-CN' })
+    expect(wrapper.get<HTMLInputElement>('.canvas-dialog input').element.value).toBe(value)
+    expect(wrapper.vm.handleBack()).toBe(true)
+    await nextTick()
+    expect(wrapper.get<HTMLInputElement>('.canvas-dialog input').element.value).toBe(value)
+    await wrapper.setProps({ language: 'en' })
+    await button(wrapper, 'Note / image').trigger('click')
+    expect(wrapper.get<HTMLInputElement>('.canvas-dialog input').element.value).toBe(value)
+    expect(wrapper.emitted('validation')!.at(-1)).toEqual([true])
+    await wrapper.get('.canvas-dialog form').trigger('submit')
+    expect(wrapper.emitted('validation')!.at(-1)).toEqual([false])
+    expect(JSON.parse(wrapper.vm.source()).nodes.at(-1)).toMatchObject({ type: 'link', url: value })
+    expect(wrapper.emitted('update:modelValue')).toHaveLength(1)
+  } finally { wrapper.unmount() }
+})
+
+it.each(['input', 'submit', 'cancel', 'compositionend'])('ignores stale Canvas reference %s after reopening', async action => {
+  const wrapper = setup()
+  try {
+    await button(wrapper, 'URL').trigger('click')
+    const oldForm = wrapper.get('.canvas-dialog form')
+    const oldInput = wrapper.get<HTMLInputElement>('.canvas-dialog input')
+    const oldCancel = wrapper.get('.canvas-dialog button[type="button"]')
+    await oldInput.setValue('https://example.org/old')
+    await oldCancel.trigger('click')
+    await button(wrapper, 'URL').trigger('click')
+    const input = wrapper.get<HTMLInputElement>('.canvas-dialog input')
+    const value = 'https://example.org/new'
+    await input.setValue(value)
+    if (action === 'input') await oldInput.setValue('https://example.org/foreign')
+    if (action === 'submit') await oldForm.trigger('submit')
+    if (action === 'cancel') await oldCancel.trigger('click')
+    if (action === 'compositionend') {
+      await input.trigger('compositionstart')
+      await oldInput.trigger('compositionend')
+      expect(wrapper.emitted('compositionEnd')).toBeUndefined()
+      await input.trigger('compositionend')
+    }
+    expect(wrapper.get<HTMLInputElement>('.canvas-dialog input').element.value).toBe(value)
+    expect(wrapper.vm.source()).toBe(original)
+    await wrapper.get('.canvas-dialog form').trigger('submit')
+    expect(JSON.parse(wrapper.vm.source()).nodes.at(-1).url).toBe(value)
+    expect(wrapper.emitted('update:modelValue')).toHaveLength(1)
+  } finally { wrapper.unmount() }
+})
+
+it('clears an invalid Canvas reference warning only on explicit cancellation', async () => {
+  const wrapper = setup()
+  try {
+    await button(wrapper, 'Note / image').trigger('click')
+    await wrapper.get('.canvas-dialog input').setValue('../private')
+    await wrapper.get('.canvas-dialog form').trigger('submit')
+    expect(wrapper.find('.canvas-dialog [role=alert]').exists()).toBe(true)
+    await wrapper.get('.canvas-dialog button[type="button"]').trigger('click')
+    expect(wrapper.find('.canvas-editor [role=alert]').exists()).toBe(false)
+    expect(wrapper.vm.source()).toBe(original)
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+  } finally { wrapper.unmount() }
+})
+
 it('rejects an unsafe file reference without changing the current document or closing its review', async () => {
   const wrapper = setup(); await button(wrapper, 'Note / image').trigger('click')
   await wrapper.get('.canvas-dialog input').setValue('../private')

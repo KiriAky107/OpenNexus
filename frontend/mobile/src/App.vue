@@ -203,7 +203,7 @@ async function navigateBack() {
       preferencesOpen.value = false; return
     }
     if (primaryOpen.value || secondaryOpen.value) { closePanels(); return }
-    if (canvasFieldsPending.value) return
+    if (canvasFieldsPending.value) { canvas.value?.handleBack(); return }
     if (fileActions.value?.open) { fileActions.value.open = false; return }
     if (preview.value) { preview.value = false; return }
     if (isCanvas.value && canvas.value?.handleBack()) return
@@ -241,8 +241,11 @@ function selectImage() {
 }
 function togglePreview() { if (fileActions.value) fileActions.value.open = false; preview.value = !preview.value; editor.value?.blur() }
 async function openExport() {
+  if (canvasNavigationBlocked.value) return
   await runEditor(async () => {
-    await session.flush(); editor.value?.blur()
+    await session.flush()
+    if (canvasNavigationBlocked.value) return
+    editor.value?.blur()
     if (fileActions.value) fileActions.value.open = false
     exportOpen.value = true
   })
@@ -286,7 +289,7 @@ function notePath(value: string, format: 'markdown' | 'canvas') {
 }
 async function reviewFile(action: 'rename' | 'delete') {
   const key = documentKey(), generation = session.state.generation, file = session.state.view?.draft.file_id
-  if (!key || !file || dirty.value || session.state.composing || actionBusy.value) return
+  if (!key || !file || dirty.value || session.state.composing || actionBusy.value || canvasNavigationBlocked.value) return
   actionBusy.value = true
   try {
     await session.flush()
@@ -462,11 +465,11 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
         <input ref="imageInput" class="sr-only" type="file" accept="image/png,image/jpeg,image/gif,image/webp" :aria-label="copy.addImage" @change="imageSelected" />
         <details ref="fileActions" class="file-actions"><summary>{{ copy.more }}</summary><div class="action-menu">
           <button v-if="!isCanvas" class="quiet" :disabled="session.state.composing" @click="togglePreview">{{ preview ? copy.editText : copy.preview }}</button>
-          <button v-if="exportAllowed" class="quiet" :disabled="session.state.composing || session.state.saving || imageBlocked" @click="openExport">{{ copy.exportContent }}</button>
+          <button v-if="exportAllowed" class="quiet" :disabled="session.state.composing || session.state.saving || imageBlocked || canvasNavigationBlocked" @click="openExport">{{ copy.exportContent }}</button>
           <button v-if="!isCanvas" class="quiet" :disabled="preview || session.state.composing || session.state.saving || Boolean(session.state.pendingSave) || imageBlocked" @click="selectImage">{{ copy.addImage }}</button>
           <button class="quiet" :disabled="session.state.composing || canvasFieldsPending" @click="openPath('copy')">{{ copy.copy }}</button>
-          <button class="quiet" :disabled="dirty || session.state.saving || actionBusy || imageBlocked" @click="reviewFile('rename')">{{ copy.rename }}</button>
-          <button class="quiet danger" :disabled="dirty || session.state.saving || actionBusy || imageBlocked" @click="reviewFile('delete')">{{ copy.delete }}</button>
+          <button class="quiet" :disabled="dirty || session.state.saving || actionBusy || imageBlocked || canvasNavigationBlocked" @click="reviewFile('rename')">{{ copy.rename }}</button>
+          <button class="quiet danger" :disabled="dirty || session.state.saving || actionBusy || imageBlocked || canvasNavigationBlocked" @click="reviewFile('delete')">{{ copy.delete }}</button>
           <button class="quiet" :disabled="discardBlocked" @click="reviewDiscard">{{ copy.discard }}</button>
         </div></details>
         </template>

@@ -18,6 +18,8 @@ const scene = ref<InstanceType<typeof CanvasScene>>()
 const host = computed(() => scene.value?.element), revision = ref(0), selected = ref<string[]>([]), edgeId = ref('')
 const multi = ref(false), connecting = ref(false), connectFrom = ref(''), panel = ref(false), localError = ref('')
 const addType = ref<'file' | 'link' | null>(null), addValue = ref(''), clipboard = ref('')
+const referenceForm = ref<HTMLFormElement>()
+let referenceSequence = 0
 const repairOpen = ref(false), repairValue = ref(props.modelValue), invalid = ref(false)
 const copy = computed(() => canvasText(props.language))
 const rawFields = ref<Record<string, string>>(Object.create(null)), invalidFields = ref(new Set<string>())
@@ -70,11 +72,12 @@ function guardPropertyEvent(event: Event) {
   // The old form can still be mounted before Vue patches the selection. Detached
   // slot controls can also deliver events after the same item has been reopened.
   const form = event.currentTarget as HTMLElement
-  if (!panel.value || form !== propertyForm.value?.$el || form.dataset.propertyOwner !== propertyOwner.value) {
+  if (addType.value || !panel.value || form !== propertyForm.value?.$el || form.dataset.propertyOwner !== propertyOwner.value) {
     event.stopPropagation()
   }
 }
-watch(() => invalidFields.value.size > 0, pending => emit('validation', pending), { immediate: true })
+watch(() => invalidFields.value.size > 0 || addType.value !== null,
+  pending => emit('validation', pending), { immediate: true, flush: 'sync' })
 function fieldKey(key: string, edge = false) { return JSON.stringify([edge ? 'edge' : 'node', edge ? activeEdge.value?.id : activeNode.value?.id, key]) }
 function fieldValue(key: string, edge = false) { return rawFields.value[fieldKey(key, edge)] ?? (edge ? activeEdge.value?.[key] : activeNode.value?.[key]) ?? '' }
 const nodePropertyValues=computed(()=>Object.fromEntries(['value','label','background','x','y','width','height','color','subpath'].map(key=>[key,fieldValue(key==='value'?activeNode.value?.type==='text'?'text':activeNode.value?.type==='file'?'file':activeNode.value?.type==='link'?'url':'label':key)])))
@@ -95,14 +98,16 @@ const scenePreviews = computed(() => Object.fromEntries(nodes.value.flatMap(node
   return [path, { url: image?.url, text: image?.error === 'limit' ? copy.value.imageLimit : image?.url ? undefined : copy.value.imageUnavailable }]
 })))
 function imageError(path: string) { const key = canvasImagePath(path); if (key) imageCache.failed(key) }
-function requestOpen(node: CanvasNode) { if (props.readOnly || composing.value || invalidFields.value.size) return; if (node.type === 'link') emit('link',node.url!); else if (node.type === 'file' && resolveCanvasFile(node.file)) emit('link',node.file!) }
+function requestOpen(node: CanvasNode) { if (props.readOnly || propertyEditPending.value || addType.value) return; if (node.type === 'link') emit('link',node.url!); else if (node.type === 'file' && resolveCanvasFile(node.file)) emit('link',node.file!) }
 const sceneOrder = computed(() => new Map(nodes.value.map((node,index) => [node.id,index])))
 const sceneNodeLookup = computed(() => { revision.value; return geometry?.nodes })
 function selectEdge(id: string) { if (composing.value || invalidFields.value.size || props.readOnly) return; edgeId.value = id; selected.value = [] }
 const edges = computed(() => { revision.value; return geometry?.project(gestures?.preview ?? new Map()).filter(item => item.geometry && intersects(item.geometry.bounds, bounds.value)) ?? [] })
 const hasSelection = computed(() => Boolean(selected.value.length || activeEdge.value))
 const title = (node: CanvasNode) => node.type === 'text' ? node.text ?? '' : node.type === 'file' ? node.file ?? '' : node.type === 'link' ? node.url ?? '' : node.label ?? ''
-function guarded(action: () => boolean | unknown, fieldInput = false) {
+function guarded(action: () => unknown, operation?: 'field' | CanvasNode['type']) {
+  if (addType.value && addType.value !== operation) return false
+  const fieldInput = operation === 'field'
   if (!model || props.readOnly || composing.value || disposed || (!fieldInput && invalidFields.value.size)) return false
   localError.value = ''
   try { const before = model.source; action(); if (model.source !== before) { if (!fieldInput) rawFields.value = Object.create(null); notify() }; toolsMenu.value?.closeMenu(); closeToolbar(); return true }
@@ -187,17 +192,43 @@ function fit() {
 function add(type: CanvasNode['type'], value = '') {
   if (!gestures) return
   const position = gestures.world({ x: dimensions.value.width / 2 - 100, y: dimensions.value.height / 2 - 60 })
-  return guarded(() => { const id = model!.add(type, position.x, position.y, value); selected.value = [id]; edgeId.value = ''; panel.value = true; batch = crypto.randomUUID() })
+  return guarded(() => {
+    const id = model!.add(type, position.x, position.y, value)
+    selected.value = [id]; edgeId.value = ''; panel.value = true; batch = crypto.randomUUID()
+  }, type)
 }
-function addReference(type: 'file' | 'link') { cancel(); addType.value = type; addValue.value = ''; localError.value = ''; toolsMenu.value?.closeMenu(); closeToolbar() }
-function confirmReference() { const type = addType.value; if (type && add(type, addValue.value)) addType.value = null }
+function addReference(type: 'file' | 'link') {
+  if (disposed || props.readOnly || propertyEditPending.value || addType.value) return
+  cancel()
+  referenceSequence++
+  addType.value = type
+  localError.value = ''
+  toolsMenu.value?.closeMenu()
+  closeToolbar()
+}
+// Stop events from a detached form before v-model or the composition handlers see them.
+function guardReferenceEvent(event: Event) {
+  if (!disposed && !props.readOnly && addType.value && event.currentTarget === referenceForm.value) return
+  event.preventDefault()
+  event.stopImmediatePropagation()
+}
+function closeReference() {
+  if (composing.value) return
+  referenceForm.value = undefined
+  addValue.value = ''
+  localError.value = ''
+  addType.value = null
+}
+function confirmReference() {
+  if (addType.value && addValue.value && add(addType.value, addValue.value)) closeReference()
+}
 function property() { cancel(); if (invalidFields.value.size) return; closeToolbar(); panel.value = !panel.value; batch = crypto.randomUUID() }
 function keyboardSelect(id: string) {
   if (composing.value || invalidFields.value.size) return
   cancel(); selected.value = [id]; edgeId.value = ''; panel.value = true; batch = crypto.randomUUID()
 }
-function nodeField(key: keyof CanvasNode, value: unknown) { const node = activeNode.value; return node ? guarded(() => model!.updateNode(node.id, { [key]: value }, batch), true) : false }
-function edgeField(key: keyof CanvasEdge, value: unknown) { const edge = activeEdge.value; return edge ? guarded(() => model!.updateEdge(edge.id, { [key]: value }, batch), true) : false }
+function nodeField(key: keyof CanvasNode, value: unknown) { const node = activeNode.value; return node ? guarded(() => model!.updateNode(node.id, { [key]: value }, batch), 'field') : false }
+function edgeField(key: keyof CanvasEdge, value: unknown) { const edge = activeEdge.value; return edge ? guarded(() => model!.updateEdge(edge.id, { [key]: value }, batch), 'field') : false }
 function field(event: Event, key: string, edge = false, numeric = false) {
   const control = event.target as HTMLInputElement
   if (disposed) return
@@ -289,7 +320,7 @@ defineExpose({ undo, redo, cancel, canInsertImage, source: () => model?.source ?
   handleBack() {
     if (composing.value || invalidFields.value.size) return true
     if (gestures?.pointers.size) { cancel(); return true }
-    if (addType.value) { addType.value = null; return true }
+    if (addType.value) { if (!addValue.value) closeReference(); return true }
     if (toolsMenu.value?.closeMenu()) return true
     if (closeToolbar(true)) return true
     if (repairOpen.value) { repairOpen.value = false; return true }
@@ -311,7 +342,7 @@ defineExpose({ undo, redo, cancel, canInsertImage, source: () => model?.source ?
     <template v-else>
       <div v-if="compactTools" class="canvas-tools-toggle"><button ref="toolbarTrigger" class="button-secondary" :aria-label="copy.tools" :aria-expanded="toolbarOpen" :aria-controls="toolbarId" :disabled="composing" @click="toggleToolbar">{{ copy.tools }}</button></div>
       <div v-show="!compactTools || toolbarOpen" :id="toolbarId" ref="toolbarArea" class="canvas-tools-area" :class="{ 'floating-canvas-tools': compactTools }" role="region" :aria-label="copy.tools" @keydown="toolbarKeys">
-      <CanvasToolbar ref="toolsMenu" :language="language" touch :read-only="Boolean(readOnly || composing)" :selection-count="selected.length" :edge-selected="Boolean(edgeId)" :can-undo="Boolean(model?.canUndo)" :can-redo="Boolean(model?.canRedo)" :node-count="nodes.length" :sidebar="panel" :show-inspector="false" :arrange-enabled="false"
+      <CanvasToolbar ref="toolsMenu" :language="language" touch :read-only="Boolean(readOnly || composing || addType)" :selection-count="selected.length" :edge-selected="Boolean(edgeId)" :can-undo="Boolean(model?.canUndo)" :can-redo="Boolean(model?.canRedo)" :node-count="nodes.length" :sidebar="panel" :show-inspector="false" :arrange-enabled="false"
         @add-text="add('text',copy.textName)" @add-file="addReference('file')" @add-link="addReference('link')" @group="add('group',copy.groupName)" @connect="guarded(()=>model!.connect(selected[0]!,selected[1]!))" @undo="undo" @redo="redo" @copy="copySelection" @paste="paste" @remove="remove">
         <template #selection><button class="button-secondary" :disabled="readOnly || propertyEditPending" :aria-pressed="multi" @click="cancel();multi=!multi;connecting=false;closeToolbar()">{{ copy.select }}</button><button class="button-secondary" :disabled="readOnly || propertyEditPending" :aria-pressed="connecting" @click="cancel();connecting=!connecting;connectFrom='';multi=false;closeToolbar()">{{ copy.connect }}</button><button class="button-secondary" :disabled="!hasSelection || composing" @click="property">{{ copy.properties }}</button><button class="button-secondary" @click="fit">{{ copy.fit }}</button></template>
         <template #tools><button role="menuitem" :disabled="readOnly || !canInsertImage()" @click="cancel();closeToolbar();emit('image')">{{ copy.importImage }}</button><button role="menuitem" :disabled="readOnly || composing || !selected.length" @click="duplicate">{{ copy.duplicate }}</button></template>
@@ -321,7 +352,7 @@ defineExpose({ undo, redo, cancel, canInsertImage, source: () => model?.source ?
       <p v-if="feedback" role="alert">{{ feedback }} <button v-if="invalidFields.size" class="quiet" @click="discardFields">{{ copy.discardFields }}</button></p>
       <CanvasScene ref="scene" :nodes="visibleNodes" :node-lookup="sceneNodeLookup" :node-count="nodes.length" :edges="edges" :order="sceneOrder" :pan="{x:view.x,y:view.y}" :zoom="view.zoom" :selected="selected" :selected-edge="edgeId" :previews="scenePreviews" :read-only="Boolean(readOnly)" :label="copy.canvas" :empty-label="copy.empty" touch
         @pointerdown="down" @pointermove="move" @pointerup="up" @pointercancel="cancel" @lostpointercapture="lost" @node-pointer="down" @resize-pointer="down" @edge-pointer="down" @locate="keyboardSelect" @open="requestOpen" @select-edge="selectEdge" @image-error="imageError" />
-      <CanvasInspector v-if="panel" class="canvas-properties" :nodes="nodes" :edges="model?.document.edges ?? []" :selected="selected" :blocked="propertyEditPending" :language="language" touch @close="panel=false" @locate="locateNode" @select-edge="selectEdge">
+      <CanvasInspector v-if="panel" class="canvas-properties" :nodes="nodes" :edges="model?.document.edges ?? []" :selected="selected" :blocked="propertyEditPending || !!addType" :language="language" touch @close="panel=false" @locate="locateNode" @select-edge="selectEdge">
         <template #hint>{{ copy.hint }}</template>
         <CanvasProperties ref="propertyForm" :key="propertyOwner" :data-property-owner="propertyOwner"
           @input.capture="guardPropertyEvent" @change.capture="guardPropertyEvent"
@@ -333,7 +364,22 @@ defineExpose({ undo, redo, cancel, canInsertImage, source: () => model?.source ?
           <template #edgeActions><label>{{ copy.color }}<select class="select" :aria-label="copy.color" :value="fieldValue('color',true)" :disabled="readOnly" @change="field($event,'color',true)"><option value="">{{ copy.noColor }}</option><option v-for="value in ['1','2','3','4','5','6']" :key="value" :value="value">{{ value }}</option><option v-if="activeEdge?.color?.startsWith('#')" :value="activeEdge.color">{{ activeEdge.color }}</option></select></label></template>
         </CanvasProperties>
       </CanvasInspector>
-      <div v-if="addType" class="canvas-dialog" role="dialog" aria-modal="true" :aria-label="addType === 'file' ? copy.file : copy.link"><form @submit.prevent="confirmReference"><label>{{ addType === 'file' ? copy.fileValue : copy.urlValue }}<input v-model="addValue" autofocus :disabled="readOnly" @compositionstart="startComposition" @compositionend="finishComposition" /></label><p v-if="addType === 'file'">{{ copy.fileHelp }}</p><p v-if="localError" role="alert">{{ feedback }}</p><div><button type="button" class="quiet" :disabled="composing" @click="addType = null">{{ copy.cancel }}</button><button :disabled="readOnly || composing || !addValue">{{ copy.confirm }}</button></div></form></div>
+      <div v-if="addType" class="canvas-dialog" role="dialog" aria-modal="true" :aria-label="addType === 'file' ? copy.file : copy.link">
+        <form :key="referenceSequence" ref="referenceForm" @submit.prevent="confirmReference"
+          @input.capture="guardReferenceEvent" @change.capture="guardReferenceEvent"
+          @compositionstart.capture="guardReferenceEvent" @compositionend.capture="guardReferenceEvent"
+          @click.capture="guardReferenceEvent" @submit.capture="guardReferenceEvent">
+          <label>{{ addType === 'file' ? copy.fileValue : copy.urlValue }}
+            <input v-model="addValue" autofocus :disabled="readOnly" @compositionstart="startComposition" @compositionend="finishComposition" />
+          </label>
+          <p v-if="addType === 'file'">{{ copy.fileHelp }}</p>
+          <p v-if="localError" role="alert">{{ feedback }}</p>
+          <div>
+            <button type="button" class="quiet" :disabled="readOnly || composing" @click="closeReference">{{ copy.cancel }}</button>
+            <button :disabled="readOnly || composing || !addValue">{{ copy.confirm }}</button>
+          </div>
+        </form>
+      </div>
     </template>
   </section>
 </template>
