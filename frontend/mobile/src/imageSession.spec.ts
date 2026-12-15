@@ -261,6 +261,69 @@ it('keeps a missing status field distinct from confirmed absence', async () => {
   expect(writes(h.calls)).toEqual([])
 })
 
+it.each(['base', 'new file', 'missing image', 'other image', 'missing mutation', 'unconfirmed edit'])(
+  'keeps the reopened Canvas draft intact on a mismatched cancellation status (%s)', async variant => {
+    const h = await interruptedCanvas()
+    h.notes.edit('{"nodes":[],"edges":[],"later":true}')
+    if (variant === 'new file') h.draft().file_id = null
+    await h.notes.openDraft('a'); h.image.bind()
+    const before = clone(h.notes.state.view)
+    const original = clone(h.image.state.pending!)
+    if (variant === 'unconfirmed edit') h.notes.edit('{"nodes":[],"latest":true}')
+    const content = h.notes.state.content
+    h.replies.status = view => {
+      if (variant === 'base') view.draft.base_hash = 'unrelated'
+      if (variant === 'new file') view.draft.file_id = 'another'
+      if (variant === 'missing image') delete view.pending_image
+      if (variant === 'other image') view.pending_image = { ...original, operation_id: 'another' }
+      if (variant === 'missing mutation') Reflect.deleteProperty(view, 'pending_mutation')
+      if (variant === 'unconfirmed edit') Object.assign(view.draft, { generation: 3, content })
+      return view
+    }
+    await h.image.cancel()
+    expect(h.notes.state.view).toEqual(before)
+    expect(h.notes.state.persistedGeneration).toBe(2)
+    expect(h.notes.state.content).toBe(content)
+    expect(h.image.state.unknown).toBe(true)
+    expect(h.image.state.pending?.state).toBe('cancelled')
+    h.replies.status = view => view
+    await h.image.check()
+    expect(h.image.state.pending).toBeNull()
+    expect(h.notes.state.content).toBe(content)
+    expect(writes(h.calls)).toEqual([{ kind: 'cancel_image', operation_id: original.operation_id }])
+  },
+)
+
+it('keeps a reopened Canvas draft write error visible when cancelling an old image', async () => {
+  const h = await interruptedCanvas()
+  await h.notes.openDraft('a'); h.image.bind()
+  h.notes.reportError('QUOTA_EXCEEDED')
+  await h.image.cancel()
+  expect(h.notes.state.error).toBe('QUOTA_EXCEEDED')
+  expect(h.image.state.pending).toBeNull()
+})
+
+it.each(['base', 'missing image'])('does not adopt a mismatched committed image status (%s)', async variant => {
+  const h = await interruptedCanvas()
+  await h.image.check()
+  const before = clone(h.notes.state.view)
+  h.replies.status = view => {
+    if (variant === 'base') view.draft.base_hash = 'unrelated'
+    else delete view.pending_image
+    return view
+  }
+  await h.image.retry()
+  expect(h.notes.state.view).toEqual(before)
+  expect(h.notes.state.persistedGeneration).toBe(1)
+  expect(h.image.state.pending?.state).toBe('committed')
+  h.replies.status = view => view
+  await h.image.check()
+  expect(h.notes.state.persistedGeneration).toBe(2)
+  expect(h.image.state.pending).toBeNull()
+  expect(h.inserted()).toBe(1)
+  expect(writes(h.calls)).toHaveLength(1)
+})
+
 it('allows cancellation but not replay of an older image after reopening a later draft', async () => {
   const h = await interruptedCanvas()
   h.notes.edit('later input')

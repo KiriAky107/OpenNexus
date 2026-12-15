@@ -175,6 +175,42 @@ it('checks and discards only the local draft while leaving saved note bytes unch
   expect(actions.includes('apply_save')).toBe(false)
 })
 
+it('retains the selected node and later Canvas text across cancellation and a status recheck', async () => {
+  doc.path = draft.path = 'board.canvas'
+  doc.content = '{"nodes":[],"edges":[]}'
+  const node = { id: 'keep', type: 'text', x: 0, y: 0, width: 150, height: 100, text: 'later edit' }
+  draft.content = JSON.stringify({ nodes: [node], edges: [] })
+  draft.generation = 2
+  image = {
+    operation_id: 'old', draft_id: draft.id, path: draft.path, generation: 1, asset_path: imagePath,
+    reference: imagePath, hash: imageHash, size: 9, state: 'prepared', error: null, content_before: doc.content,
+    content_after: JSON.stringify({ nodes: [{ id: 'image-old', type: 'file', file: imagePath, x: 0, y: 0, width: 320, height: 240 }], edges: [] }),
+  }
+  const before = clone(draft)
+  await start()
+  await wrapper!.get('button[title="Recover drafts"]').trigger('click'); await flushPromises()
+  await wrapper!.get('.notes-page .note-row').trigger('click'); await flushPromises()
+  const selected = wrapper!.get('[data-node-id="keep"]')
+  await selected.trigger('keydown', { key: 'Enter' })
+  expect(selected.classes()).toContain('selected')
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    if (request.kind === 'draft_status') return { ...snapshot(), draft: { ...draft, base_hash: 'wrong' } }
+    return api(request)
+  })
+  await button('Cancel original intent').trigger('click'); await flushPromises()
+  expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('readOnly')).toBe(true)
+  expect(wrapper!.get('[data-node-id="keep"]').classes()).toContain('selected')
+  host.mobileRequest.mockImplementation(api)
+  await button('Check original result').trigger('click'); await flushPromises()
+  const canvas = wrapper!.getComponent({ name: 'MobileCanvas' })
+  expect(canvas.props('readOnly')).toBe(false)
+  expect(canvas.props('modelValue')).toBe(before.content)
+  expect(wrapper!.get('[data-node-id="keep"]').classes()).toContain('selected')
+  expect(draft).toEqual(before)
+  expect(host.mobileRequest.mock.calls.map(([r]) => r).filter(r => ['apply_image', 'cancel_image', 'persist_draft'].includes(r.kind)))
+    .toEqual([{ kind: 'cancel_image', operation_id: 'old' }])
+})
+
 async function canvasDiscardReview() {
   doc.path = draft.path = 'board.canvas'
   doc.content = draft.content = '{"nodes":[],"edges":[]}'

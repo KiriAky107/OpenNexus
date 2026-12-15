@@ -152,7 +152,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     if (!original) return state.unknownSave && !!unconfirmedPrepare && matchesSave(pending, unconfirmedPrepare)
     return pending.operation_id === original.operation_id && matchesSave(pending, original)
   }
-  async function refresh(c: Capture, source: 'status' | 'image' = 'status') {
+  async function refresh(c: Capture, source: 'status' | 'image' | 'cancel-image' = 'status') {
     const result = await rpc<DraftView>({ kind: 'draft_status', draft_id: c.id })
     if (!current(c)) return
     const draft = result?.draft, fileId = state.view?.draft.file_id
@@ -167,9 +167,18 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       || (draft.saved_generation !== state.savedGeneration && draft.saved_generation !== state.pendingSave?.generation)
       || draft.saved_generation < state.savedGeneration || draft.saved_generation > draft.generation
       || !matchesPending(draft, result.pending_save)) throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
-    unconfirmedPrepare = null
+    // Image completion never saves the file or changes its identity. A cancellation
+    // cannot acknowledge edits that have not received a draft write receipt.
+    if (source !== 'status' && (draft.file_id !== fileId || draft.base_hash !== state.view?.draft.base_hash
+      || draft.saved_generation !== state.savedGeneration || result.pending_image !== null
+      || result.pending_mutation !== null || result.pending_save !== null
+      || (source === 'cancel-image' && draft.generation !== state.persistedGeneration))) {
+      throw new Error('MOBILE_IMAGE_NOT_CONFIRMED')
+    }
     state.view = result
     rememberDraft(draft.generation, draft.content)
+    if (source !== 'status') return
+    unconfirmedPrepare = null
     state.savedGeneration = result.draft.saved_generation
     state.pendingSave = result.pending_save; state.unknownSave = Boolean(result.pending_save)
     state.saveRefreshError = ''
@@ -243,7 +252,9 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   }
   async function acceptImage(intent: ImageIntent, updateEditor: () => boolean) {
     const c = capture()
-    if (!c || c.id !== intent.draft_id || intent.state !== 'committed') throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
+    if (!c || c.id !== intent.draft_id || c.path !== intent.path) throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
+    if (intent.state === 'cancelled') return enqueue(() => refresh(c, 'cancel-image'))
+    if (intent.state !== 'committed') throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
     if (state.content !== intent.content_after || state.generation !== intent.generation + 1) {
       if (state.content !== intent.content_before || state.generation !== intent.generation || !updateEditor()) throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
     }

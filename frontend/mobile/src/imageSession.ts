@@ -123,12 +123,9 @@ export function createImageSession(notes: ReturnType<typeof createNoteSession>, 
   }
   async function accept(intent: ImageIntent, active: () => boolean) {
     state.pending = { ...intent }
-    if (intent.state === 'committed') {
-      requireInsertion(intent)
-      await notes.acceptImage(intent, () => editor()?.acceptImage(intent.content_before, intent.content_after) ?? false)
-    } else if (intent.state === 'cancelled') {
-      await notes.checkResult()
-    } else return
+    if (intent.state === 'prepared') return
+    if (intent.state === 'committed') requireInsertion(intent)
+    await notes.acceptImage(intent, () => editor()?.acceptImage(intent.content_before, intent.content_after) ?? false)
     if (!active()) return
     if (notes.state.view?.pending_image !== null) throw Error(invalidReceipt)
     state.pending = null; state.unknown = false; state.error = ''
