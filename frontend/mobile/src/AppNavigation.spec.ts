@@ -184,10 +184,10 @@ it('consumes native Back to collapse formatting before leaving or persisting the
   } finally { wrapper.unmount() }
 })
 
-function canvasFiles() {
+function canvasFiles(damaged = false) {
   const entries = ['a', 'b'].map(id => ({ file_id: id, path: id + '.canvas', hash: id, revision: 1, deleted: false, is_folder: false }))
   function view(entry: typeof entries[number]) {
-    const content = JSON.stringify({ nodes: [{ id: 'shared', type: 'link', x: 0, y: 0, width: 180, height: 90, url: 'https://example.org/' + entry.file_id }], edges: [] })
+    const content = damaged && entry.file_id === 'a' ? '{broken' : JSON.stringify({ nodes: [{ id: 'shared', type: 'link', x: 0, y: 0, width: 180, height: 90, url: 'https://example.org/' + entry.file_id }], edges: [] })
     return {
       draft: { ...draft(), id: 'draft-' + entry.file_id, edit_session: 'session-' + entry.file_id, file_id: entry.file_id, path: entry.path, content, saved_generation: 1 },
       current: { ...entry, content }, current_error: null, pending_save: null, pending_mutation: null,
@@ -206,6 +206,40 @@ function canvasFiles() {
   })
   return { complete: () => resolve(), fail: () => reject(Error('FILE_NOT_FOUND')) }
 }
+
+it.each(['success', 'failure'])('flushes Canvas repair text under the original draft and ignores late input during navigation (%s)', async outcome => {
+  const navigation = canvasFiles(true)
+  const wrapper = mount(App)
+  try {
+    await flushPromises()
+    await wrapper.get('.tree-node[aria-label="a.canvas"]').trigger('click')
+    await flushPromises()
+    await button(wrapper, 'Review original JSON').trigger('click')
+    const value = '{修复中 😀'
+    await wrapper.get('.repair textarea').setValue(value)
+    back(); await flushPromises()
+    expect(wrapper.find('.repair').exists()).toBe(false)
+    await button(wrapper, 'Review original JSON').trigger('click')
+    const field = wrapper.get<HTMLTextAreaElement>('.repair textarea')
+    expect(field.element.value).toBe(value)
+    await wrapper.get('.tree-node[aria-label="b.canvas"]').trigger('click')
+    await flushPromises()
+    expect(field.element.disabled).toBe(true)
+    field.element.value = '{late'
+    field.element.dispatchEvent(new Event('input', { bubbles: true }))
+    if (outcome === 'success') navigation.complete()
+    else navigation.fail()
+    await flushPromises()
+    const writes = host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'persist_draft')
+    expect(writes).toHaveLength(1)
+    expect(writes[0]![0]).toMatchObject({ draft_id: 'draft-a', edit_session: 'session-a', content: value })
+    if (outcome === 'success') {
+      expect(wrapper.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toContain('https://example.org/b')
+    } else {
+      expect(wrapper.get<HTMLTextAreaElement>('.repair textarea').element.value).toBe(value)
+    }
+  } finally { wrapper.unmount() }
+})
 
 async function openCanvasField(wrapper: ReturnType<typeof mount>) {
   await flushPromises()

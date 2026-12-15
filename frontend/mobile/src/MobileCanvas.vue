@@ -21,6 +21,8 @@ const addType = ref<'file' | 'link' | null>(null), addValue = ref(''), clipboard
 const referenceForm = ref<HTMLFormElement>()
 let referenceSequence = 0
 const repairOpen = ref(false), repairValue = ref(props.modelValue), invalid = ref(false)
+const repairPanel = ref<HTMLElement>(), repairComposition = ref<string>()
+let repairSequence = 0
 const copy = computed(() => canvasText(props.language))
 const rawFields = ref<Record<string, string>>(Object.create(null)), invalidFields = ref(new Set<string>())
 const feedback = computed(() => localError.value || invalidFields.value.size ? copy.value.invalidValue : '')
@@ -253,7 +255,39 @@ function startComposition() {
   emit('compositionStart')
 }
 function finishComposition() { composing.value = false; emit('compositionEnd') }
-function repairInput() { if (!composing.value && !props.readOnly) emit('update:modelValue', repairValue.value) }
+function toggleRepair() {
+  if (disposed || props.readOnly || composing.value || !invalid.value) return
+  // Invalidate the old panel immediately, even if Vue batches close and reopen.
+  repairPanel.value = undefined
+  if (!repairOpen.value) repairSequence++
+  repairOpen.value = !repairOpen.value
+}
+function guardRepairEvent(event: Event) {
+  // A previous textarea can still send input after Back or a successful repair.
+  if (!disposed && invalid.value && repairOpen.value && event.currentTarget === repairPanel.value) {
+    if (!props.readOnly) return
+    if (event.type === 'compositionend' && composing.value) {
+      repairComposition.value = undefined
+      finishComposition()
+    }
+    if (event.target instanceof HTMLTextAreaElement) event.target.value = repairValue.value
+  }
+  event.preventDefault()
+  event.stopPropagation()
+}
+function repairInput(event: Event) {
+  const value = (event.target as HTMLTextAreaElement).value
+  if (composing.value) { repairComposition.value = value; return }
+  if (value === repairValue.value) return
+  repairValue.value = value
+  emit('update:modelValue', value)
+}
+function finishRepairComposition(event: Event) {
+  if (!composing.value) return
+  repairComposition.value = undefined
+  finishComposition()
+  repairInput(event)
+}
 function endComposition(event: CompositionEvent, key: string, edge = false) {
   if (disposed) return
   if (!composing.value) {
@@ -300,7 +334,11 @@ function redo() {
 function openReference() {
   if (activeNode.value) requestOpen(activeNode.value)
 }
-function applyRepair() { if (props.readOnly || composing.value) return; initialize(repairValue.value); if (model) { emit('update:modelValue', model.source); repairOpen.value = false } }
+function applyRepair() {
+  if (props.readOnly || composing.value) return
+  initialize(repairValue.value)
+  if (model) repairOpen.value = false
+}
 function visibility() { if (document.visibilityState === 'hidden') { cancel(); closeToolbar() } }
 watch(() => props.readOnly, value => { if (value) cancel() })
 watch(() => props.modelValue, source => { if (model && source !== model.source) { cancel(); emit('error', 'CANVAS_EDITOR_CONTENT_CHANGED') } })
@@ -336,8 +374,15 @@ defineExpose({ undo, redo, cancel, canInsertImage, source: () => model?.source ?
 <template>
   <section class="canvas-editor" :aria-label="copy.canvas">
     <template v-if="invalid">
-      <p role="alert">{{ copy.invalid }}</p><button class="quiet" @click="repairOpen = !repairOpen">{{ copy.repair }}</button>
-      <div v-if="repairOpen" class="repair"><textarea v-model="repairValue" :aria-label="copy.repairLabel" :disabled="readOnly" @input="repairInput" @compositionstart="startComposition" @compositionend="finishComposition(); repairInput()" /><button :disabled="readOnly || composing" @click="applyRepair">{{ copy.repairApply }}</button></div>
+      <p role="alert">{{ copy.invalid }}</p>
+      <button class="quiet" :disabled="readOnly || composing" @click="toggleRepair">{{ copy.repair }}</button>
+      <div v-if="repairOpen" :key="repairSequence" ref="repairPanel" class="repair"
+        @input.capture="guardRepairEvent" @click.capture="guardRepairEvent"
+        @compositionstart.capture="guardRepairEvent" @compositionend.capture="guardRepairEvent">
+        <textarea :value="repairComposition ?? repairValue" :aria-label="copy.repairLabel" :disabled="readOnly"
+          @input="repairInput" @compositionstart="startComposition" @compositionend="finishRepairComposition" />
+        <button :disabled="readOnly || composing" @click="applyRepair">{{ copy.repairApply }}</button>
+      </div>
     </template>
     <template v-else>
       <div v-if="compactTools" class="canvas-tools-toggle"><button ref="toolbarTrigger" class="button-secondary" :aria-label="copy.tools" :aria-expanded="toolbarOpen" :aria-controls="toolbarId" :disabled="composing" @click="toggleToolbar">{{ copy.tools }}</button></div>

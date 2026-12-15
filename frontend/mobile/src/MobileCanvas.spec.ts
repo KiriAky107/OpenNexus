@@ -542,6 +542,111 @@ it('cancels a pending touch on Android Back and ignores its later pointer-up', a
   wrapper.unmount()
 })
 
+const damagedCanvas = () => mount(MobileCanvas, { props: { modelValue: '{broken', language: 'en' } })
+const review = 'Review original JSON'
+
+it('keeps Canvas repair open during composition and submits only the committed text', async () => {
+  const wrapper = damagedCanvas()
+  try {
+    await button(wrapper, review).trigger('click')
+    const field = wrapper.get<HTMLTextAreaElement>('.repair textarea')
+    await field.trigger('compositionstart')
+    field.element.value = '{中文 😀'
+    await field.trigger('input')
+    await button(wrapper, review).trigger('click')
+    expect(wrapper.vm.handleBack()).toBe(true)
+    await wrapper.setProps({ language: 'zh-CN' })
+    expect(wrapper.get<HTMLTextAreaElement>('.repair textarea').element.value).toBe('{中文 😀')
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    await field.trigger('compositionend')
+    expect(wrapper.emitted('compositionEnd')).toHaveLength(1)
+    expect(wrapper.emitted('update:modelValue')).toEqual([['{中文 😀']])
+  } finally { wrapper.unmount() }
+})
+
+it.each(['input', 'compositionstart', 'compositionend', 'apply'])('isolates a stale Canvas repair %s after reopening', async action => {
+  const wrapper = damagedCanvas()
+  try {
+    await button(wrapper, review).trigger('click')
+    const old = wrapper.get<HTMLTextAreaElement>('.repair textarea')
+    const apply = wrapper.get('.repair button')
+    expect(wrapper.vm.handleBack()).toBe(true)
+    await nextTick()
+    await button(wrapper, review).trigger('click')
+    const current = wrapper.get<HTMLTextAreaElement>('.repair textarea')
+    const value = '{"nodes":[],"edges":[],"extra":"最新"}'
+    await current.setValue(value)
+    if (action === 'apply') await apply.trigger('click')
+    if (action === 'input') await old.setValue('{older')
+    if (action === 'compositionstart') await old.trigger('compositionstart')
+    if (action === 'compositionend') {
+      await current.trigger('compositionstart')
+      await old.trigger('compositionend')
+      expect(wrapper.emitted('compositionEnd')).toBeUndefined()
+      await current.trigger('compositionend')
+    }
+    expect(wrapper.emitted('compositionStart')?.length ?? 0).toBe(action === 'compositionend' ? 1 : 0)
+    expect(wrapper.get<HTMLTextAreaElement>('.repair textarea').element.value).toBe(value)
+    expect(wrapper.emitted('update:modelValue')).toEqual([[value]])
+    await wrapper.get('.repair button').trigger('click')
+    expect(wrapper.vm.source()).toBe(value)
+    expect(wrapper.find('.repair').exists()).toBe(false)
+  } finally { wrapper.unmount() }
+})
+
+it('rejects Canvas repair events between a same-tick reopen and the DOM patch', async () => {
+  const wrapper = damagedCanvas()
+  try {
+    await button(wrapper, review).trigger('click')
+    const field = wrapper.get<HTMLTextAreaElement>('.repair textarea')
+    await field.setValue('{保留')
+    expect(wrapper.vm.handleBack()).toBe(true)
+    button(wrapper, review).element.click()
+    field.element.value = '{旧'
+    field.element.dispatchEvent(new Event('input', { bubbles: true }))
+    await nextTick()
+    expect(wrapper.get<HTMLTextAreaElement>('.repair textarea').element.value).toBe('{保留')
+    expect(wrapper.emitted('update:modelValue')).toEqual([['{保留']])
+  } finally { wrapper.unmount() }
+})
+
+it('ends Canvas repair composition without keeping partial input when locked', async () => {
+  const wrapper = damagedCanvas()
+  try {
+    await button(wrapper, review).trigger('click')
+    const field = wrapper.get<HTMLTextAreaElement>('.repair textarea')
+    await field.setValue('{保留')
+    await field.trigger('compositionstart')
+    field.element.value = '{保留未确认'
+    await field.trigger('input')
+    await wrapper.setProps({ readOnly: true })
+    field.element.dispatchEvent(new Event('compositionend', { bubbles: true }))
+    await wrapper.setProps({ readOnly: false })
+    expect(wrapper.emitted('compositionEnd')).toHaveLength(1)
+    expect(wrapper.emitted('update:modelValue')).toEqual([['{保留']])
+    expect(field.element.value).toBe('{保留')
+    await field.setValue('{继续')
+    expect(wrapper.emitted('update:modelValue')!.at(-1)).toEqual(['{继续'])
+  } finally { wrapper.unmount() }
+})
+
+it('ignores late Canvas repair input and apply after returning to the scene', async () => {
+  const wrapper = damagedCanvas()
+  try {
+    await button(wrapper, review).trigger('click')
+    const field = wrapper.get('.repair textarea'), apply = wrapper.get('.repair button')
+    const value = '{"nodes":[],"edges":[]}'
+    await field.setValue(value)
+    await apply.trigger('click')
+    const count = wrapper.emitted('update:modelValue')!.length
+    await field.setValue('{stale')
+    await apply.trigger('click')
+    expect(wrapper.emitted('update:modelValue')).toHaveLength(count)
+    expect(wrapper.vm.source()).toBe(value)
+    expect(wrapper.find('.canvas-viewport').exists()).toBe(true)
+  } finally { wrapper.unmount() }
+})
+
 it('sends invalid JSON repair input to the recoverable draft boundary before leaving its panel', async () => {
   const wrapper = mount(MobileCanvas, { props: { modelValue: '{broken original', language: 'en' } })
   await button(wrapper, 'Review original JSON').trigger('click')
