@@ -9,7 +9,7 @@ import CanvasToolbar from '../../src/features/editor/CanvasToolbar.vue'
 import { resolveCanvasFile } from '../../src/services/workspaceDocuments'
 import { CanvasGestures, type CanvasGestureTarget } from './canvasGestures'
 import { canvasText } from './canvasLocale'
-import { applyRepairEdit, repairDisplay } from './canvasRepairText'
+import { applyTextareaEdit, textareaDisplay } from './canvasTextarea'
 import { canvasImagePath, createCanvasImages } from './canvasImages'
 import type { Language } from './locale'
 
@@ -22,10 +22,11 @@ const addType = ref<'file' | 'link' | null>(null), addValue = ref(''), clipboard
 const referenceForm = ref<HTMLFormElement>()
 let referenceSequence = 0
 const repairOpen = ref(false), repairValue = ref(props.modelValue), invalid = ref(false)
-const repairText = computed(() => repairDisplay(repairValue.value))
+const repairText = computed(() => textareaDisplay(repairValue.value))
 const repairPanel = ref<HTMLElement>(), repairComposition = ref<string>()
 let repairSequence = 0
 const copy = computed(() => canvasText(props.language))
+const propertyPreview = ref<{ owner: string; value: string }>()
 const rawFields = ref<Record<string, string>>(Object.create(null)), invalidFields = ref(new Set<string>())
 const feedback = computed(() => localError.value || invalidFields.value.size ? copy.value.invalidValue : '')
 let model: CanvasModel | undefined, gestures: CanvasGestures | undefined, geometry: CanvasGeometry | undefined
@@ -70,7 +71,7 @@ const activeNode = computed(() => selected.value.length === 1 ? nodes.value.find
 const activeEdge = computed(() => { revision.value; return model?.document.edges.find(edge => edge.id === edgeId.value) })
 const propertyForm = ref<InstanceType<typeof CanvasProperties>>()
 const propertyOwner = computed(() => JSON.stringify([activeNode.value?.id, activeEdge.value?.id]))
-watch(propertyOwner, () => { rawFields.value = Object.create(null); invalidFields.value.clear(); batch = crypto.randomUUID() })
+watch(propertyOwner, () => { propertyPreview.value = undefined; rawFields.value = Object.create(null); invalidFields.value.clear(); batch = crypto.randomUUID() })
 
 function guardPropertyEvent(event: Event) {
   // The old form can still be mounted before Vue patches the selection. Detached
@@ -83,7 +84,20 @@ function guardPropertyEvent(event: Event) {
 watch(() => invalidFields.value.size > 0 || addType.value !== null,
   pending => emit('validation', pending), { immediate: true, flush: 'sync' })
 function fieldKey(key: string, edge = false) { return JSON.stringify([edge ? 'edge' : 'node', edge ? activeEdge.value?.id : activeNode.value?.id, key]) }
-function fieldValue(key: string, edge = false) { return rawFields.value[fieldKey(key, edge)] ?? (edge ? activeEdge.value?.[key] : activeNode.value?.[key]) ?? '' }
+function multilineSource(key: string) {
+  const node = activeNode.value
+  if (key === 'text' && node?.type === 'text') return node.text ?? ''
+  if (key === 'label' && node?.type === 'group') return node.label ?? ''
+}
+function fieldValue(key: string, edge = false) {
+  const owner = fieldKey(key, edge)
+  if (propertyPreview.value?.owner === owner) return propertyPreview.value.value
+  const raw = rawFields.value[owner]
+  if (raw !== undefined) return raw
+  if (edge) return activeEdge.value?.[key] ?? ''
+  const source = multilineSource(key)
+  return source === undefined ? activeNode.value?.[key] ?? '' : textareaDisplay(source)
+}
 const nodePropertyValues=computed(()=>Object.fromEntries(['value','label','background','x','y','width','height','color','subpath'].map(key=>[key,fieldValue(key==='value'?activeNode.value?.type==='text'?'text':activeNode.value?.type==='file'?'file':activeNode.value?.type==='link'?'url':'label':key)])))
 const edgePropertyValues=computed(()=>Object.fromEntries(['label','fromNode','toNode','fromSide','toSide','fromEnd','toEnd','color'].map(key=>[key,fieldValue(key,true)])))
 const nodeFieldKey=(key:string)=>key==='value'?activeNode.value?.type==='text'?'text':activeNode.value?.type==='file'?'file':activeNode.value?.type==='link'?'url':'label':key
@@ -234,7 +248,7 @@ function keyboardSelect(id: string) {
 function nodeField(key: keyof CanvasNode, value: unknown) { const node = activeNode.value; return node ? guarded(() => model!.updateNode(node.id, { [key]: value }, batch), 'field') : false }
 function edgeField(key: keyof CanvasEdge, value: unknown) { const edge = activeEdge.value; return edge ? guarded(() => model!.updateEdge(edge.id, { [key]: value }, batch), 'field') : false }
 function field(event: Event, key: string, edge = false, numeric = false) {
-  const control = event.target as HTMLInputElement
+  const control = event.target as HTMLInputElement | HTMLTextAreaElement
   if (disposed) return
   if (props.readOnly) {
     control.value = String(fieldValue(key, edge))
@@ -243,11 +257,21 @@ function field(event: Event, key: string, edge = false, numeric = false) {
   // A preview started before this edit must not overwrite it on pointer-up.
   if (gestures?.pointers.size) cancel()
   const raw = control.value, owner = fieldKey(key, edge)
+  // Keep the last committed or invalid value available if editing locks during composition.
+  if (composing.value) { propertyPreview.value = { owner, value: raw }; return }
   rawFields.value[owner] = raw
-  if (composing.value) return
-  const value = numeric ? Number(raw) : raw || undefined
+  // The textarea shows LF. The model retains the original breaks.
+  const source = edge ? undefined : multilineSource(key)
+  let value: string | number | undefined = numeric ? Number(raw) : raw || undefined
   if (numeric && (!raw || !Number.isFinite(value))) { invalidFields.value.add(owner); return }
-  const accepted = edge ? edgeField(key, value) : nodeField(key, key === 'text' || key === 'label' ? raw : value)
+  if (source !== undefined) {
+    value = applyTextareaEdit(source, textareaDisplay(source), raw, control.selectionStart ?? raw.length)
+    if (value === source) {
+      if (invalidFields.value.delete(owner)) localError.value = ''
+      return
+    }
+  } else if (!edge && key === 'label') value = raw
+  const accepted = edge ? edgeField(key, value) : nodeField(key, value)
   if (accepted) invalidFields.value.delete(owner); else invalidFields.value.add(owner)
 }
 function startComposition() {
@@ -280,7 +304,7 @@ function guardRepairEvent(event: Event) {
 function repairInput(event: Event) {
   const field = event.target as HTMLTextAreaElement
   if (composing.value) { repairComposition.value = field.value; return }
-  const source = applyRepairEdit(repairValue.value, repairText.value, field.value, field.selectionStart)
+  const source = applyTextareaEdit(repairValue.value, repairText.value, field.value, field.selectionStart)
   if (source === repairValue.value) return
   repairValue.value = source
   emit('update:modelValue', source)
@@ -298,6 +322,7 @@ function endComposition(event: CompositionEvent, key: string, edge = false) {
     control.value = String(fieldValue(key, edge))
     return
   }
+  propertyPreview.value = undefined
   composing.value = false
   field(event, key, edge)
   emit('compositionEnd')

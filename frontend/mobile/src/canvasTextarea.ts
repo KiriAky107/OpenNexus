@@ -13,12 +13,12 @@ function join(left: string, right: string) {
   return left.endsWith('\r') && right.startsWith('\n') ? left + '\r' + right : left + right
 }
 
-export function repairDisplay(source: string) {
+export function textareaDisplay(source: string) {
   return source.replace(/\r\n?/g, '\n')
 }
 
-/** Splice a single textarea edit into the original JSON without rewriting surrounding lines. */
-export function applyRepairEdit(source: string, before: string, after: string, caret: number) {
+/** Splice a single textarea edit into node content or raw JSON without rewriting surrounding lines. */
+export function applyTextareaEdit(source: string, before: string, after: string, caret: number) {
   if (before === after) return source
   if (!source.includes('\r')) return after
 

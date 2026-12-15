@@ -88,6 +88,81 @@ it('ignores late node input before the selection has rendered', async () => {
   } finally { wrapper.unmount() }
 })
 
+const multiline = '第一行 😀\r\n第二行\n第三行\r末行'
+function multilineCanvas(type: string) {
+  const key = type === 'text' ? 'text' : 'label'
+  const node = { id: 'a', type, x: 0, y: 0, width: 260, height: 180, [key]: multiline, vendor: { keep: true } }
+  const source = JSON.stringify({ nodes: [node], edges: [] }, null, 2) + '\n'
+  const wrapper = mount(MobileCanvas, { props: { modelValue: source, language: 'en' } })
+  const open = () => wrapper.get('[data-node="a"]').trigger('keydown.enter')
+  const field = () => wrapper.get<HTMLTextAreaElement>('.node-properties textarea')
+  return { key, node, source, wrapper, open, field }
+}
+
+it.each(['text', 'group'])('keeps multiline node %s unchanged on cancelled composition', async type => {
+  const { wrapper, open, field, source } = multilineCanvas(type)
+  try {
+    await open()
+    const control = field()
+    const before = control.element.value
+    await control.trigger('compositionstart')
+    await control.setValue(before + '拼')
+    await wrapper.setProps({ language: 'zh-CN' })
+    control.element.value = before
+    await control.trigger('compositionend')
+    await control.trigger('input')
+    expect(wrapper.vm.source()).toBe(source)
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    expect(wrapper.emitted('compositionEnd')).toHaveLength(1)
+  } finally { wrapper.unmount() }
+})
+
+it.each(['text', 'group'])('restores multiline node %s when composition ends under a read-only lock', async type => {
+  const { wrapper, open, field, source } = multilineCanvas(type)
+  try {
+    await open()
+    const control = field()
+    const before = control.element.value
+    await control.trigger('compositionstart')
+    await control.setValue(before + '未确认')
+    await wrapper.setProps({ readOnly: true })
+    await control.trigger('compositionend')
+    await wrapper.setProps({ readOnly: false })
+    expect(control.element.value).toBe(before)
+    expect(wrapper.vm.source()).toBe(source)
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    expect(wrapper.emitted('compositionEnd')).toHaveLength(1)
+  } finally { wrapper.unmount() }
+})
+
+it.each(['text', 'group'])('keeps multiline node %s endings through local edits, undo and redo', async type => {
+  const { wrapper, open, field, source, node, key } = multilineCanvas(type)
+  try {
+    await open()
+    const control = field()
+    const edited = multiline.replace('第二行', '第二行改')
+    control.element.value = edited
+    const caret = control.element.value.indexOf('改') + 1
+    control.element.setSelectionRange(caret, caret)
+    await control.trigger('input')
+    expect(control.element.selectionStart).toBe(caret)
+    expect(JSON.parse(wrapper.vm.source()).nodes[0]).toEqual({ ...node, [key]: edited })
+    const final = edited.replace('末行', '末行\r\n新增')
+    await control.setValue(final)
+    const changed = wrapper.vm.source()
+    expect(JSON.parse(changed).nodes[0][key]).toBe(final)
+    expect(changed).not.toContain('\r')
+    wrapper.vm.undo()
+    await wrapper.vm.$nextTick()
+    expect(wrapper.vm.source()).toBe(source)
+    wrapper.vm.redo()
+    await open()
+    expect(wrapper.vm.source()).toBe(changed)
+    expect(field().element.value).toBe(final.replace(/\r\n?/g, '\n'))
+    expect(wrapper.emitted('update:modelValue')).toHaveLength(4)
+  } finally { wrapper.unmount() }
+})
+
 it('ignores late composition events from a previous selection during Chinese input', async () => {
   const wrapper = mount(MobileCanvas, { props: { modelValue: original, language: 'en' } })
   try {

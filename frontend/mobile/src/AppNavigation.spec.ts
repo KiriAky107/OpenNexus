@@ -184,10 +184,10 @@ it('consumes native Back to collapse formatting before leaving or persisting the
   } finally { wrapper.unmount() }
 })
 
-function canvasFiles(damagedContent?: string) {
+function canvasFiles(firstContent?: string) {
   const entries = ['a', 'b'].map(id => ({ file_id: id, path: id + '.canvas', hash: id, revision: 1, deleted: false, is_folder: false }))
   function view(entry: typeof entries[number]) {
-    const content = damagedContent !== undefined && entry.file_id === 'a' ? damagedContent : JSON.stringify({ nodes: [{ id: 'shared', type: 'link', x: 0, y: 0, width: 180, height: 90, url: 'https://example.org/' + entry.file_id }], edges: [] })
+    const content = firstContent !== undefined && entry.file_id === 'a' ? firstContent : JSON.stringify({ nodes: [{ id: 'shared', type: 'link', x: 0, y: 0, width: 180, height: 90, url: 'https://example.org/' + entry.file_id }], edges: [] })
     return {
       draft: { ...draft(), id: 'draft-' + entry.file_id, edit_session: 'session-' + entry.file_id, file_id: entry.file_id, path: entry.path, content, saved_generation: 1 },
       current: { ...entry, content }, current_error: null, pending_save: null, pending_mutation: null,
@@ -206,6 +206,33 @@ function canvasFiles(damagedContent?: string) {
   })
   return { complete: () => resolve(), fail: () => reject(Error('FILE_NOT_FOUND')) }
 }
+
+it.each([false, true])('persists a multiline node only after a committed change (edited %s)', async edited => {
+  const text = '开头\r\n原文 😀\r保留\n末尾'
+  const node = { id: 'shared', type: 'text', x: 0, y: 0, width: 180, height: 90, text }
+  const source = JSON.stringify({ nodes: [node], edges: [] }, null, 2).replaceAll('\n', '\r\n') + '\r\n'
+  const navigation = canvasFiles(source)
+  const wrapper = mount(App)
+  try {
+    const field = await openCanvasField(wrapper)
+    await field.trigger('compositionstart')
+    await field.setValue(text.replace('原文', '原文修'))
+    const next = edited ? text.replace('原文', '原文修改') : text
+    field.element.value = next
+    await field.trigger('compositionend')
+    await field.trigger('input')
+    await wrapper.get('.tree-node[aria-label="b.canvas"]').trigger('click')
+    await flushPromises()
+    const writes = host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'persist_draft')
+    expect(writes).toHaveLength(edited ? 1 : 0)
+    if (edited) expect(writes[0]![0]).toMatchObject({
+      draft_id: 'draft-a', edit_session: 'session-a', generation: 2, content: source.replace('原文', '原文修改'),
+    })
+    navigation.complete()
+    await flushPromises()
+    expect(wrapper.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toContain('https://example.org/b')
+  } finally { wrapper.unmount() }
+})
 
 it.each([false, true])('persists repair line endings only for real edits (edited %s)', async edited => {
   const raw = '{\r\n"nodes":[],\r"meta":"😀",\n"edges":?\r\n}'
