@@ -611,6 +611,65 @@ it('ignores resize notifications for a foreign element during a repaired viewpor
   } finally { wrapper.unmount(); vi.unstubAllGlobals() }
 })
 
+const brokenLines = '{\r\n  "nodes":[],\n  "extra":"中文 😀",\r  "edges":BROKEN\r\n}\n'
+const displayLines = (value: string) => value.replace(/\r\n?/g, '\n')
+
+it('keeps repair line endings when composition is cancelled or input is unchanged', async () => {
+  const wrapper = mount(MobileCanvas, { props: { modelValue: brokenLines, language: 'en' } })
+  try {
+    await button(wrapper, review).trigger('click')
+    const field = wrapper.get<HTMLTextAreaElement>('.repair textarea')
+    await field.trigger('compositionstart')
+    await field.setValue(displayLines(brokenLines) + '拼')
+    field.element.value = displayLines(brokenLines)
+    await field.trigger('compositionend')
+    await field.trigger('input')
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    expect(wrapper.vm.source()).toBe(brokenLines)
+  } finally { wrapper.unmount() }
+})
+
+it('preserves mixed repair line endings and caret through editing, Back and apply', async () => {
+  const wrapper = mount(MobileCanvas, { props: { modelValue: brokenLines, language: 'en' } })
+  try {
+    await button(wrapper, review).trigger('click')
+    const field = wrapper.get<HTMLTextAreaElement>('.repair textarea')
+    const edited = brokenLines.replace('中文', '中文修改')
+    field.element.value = displayLines(edited)
+    const caret = field.element.value.indexOf(' 😀')
+    field.element.setSelectionRange(caret, caret)
+    await field.trigger('input')
+    expect(field.element.selectionStart).toBe(caret)
+    expect(wrapper.emitted('update:modelValue')).toEqual([[edited]])
+    expect(wrapper.vm.handleBack()).toBe(true)
+    await nextTick()
+    await button(wrapper, review).trigger('click')
+    const repaired = edited.replace('BROKEN', '[]')
+    await wrapper.get('.repair textarea').setValue(displayLines(repaired))
+    await wrapper.get('.repair button').trigger('click')
+    expect(wrapper.vm.source()).toBe(repaired)
+    expect(wrapper.emitted('update:modelValue')).toEqual([[edited], [repaired]])
+  } finally { wrapper.unmount() }
+})
+
+it.each<[string, string, string, number, string]>([
+  ['insert', 'a\r\nb\nc', 'a\nb\n\nc', 4, 'a\r\nb\r\n\nc'],
+  ['delete', 'a\r\n\nb', 'a\nb', 1, 'a\nb'],
+  ['join', 'a\rb\nc', 'a\n\nc', 2, 'a\r\r\nc'],
+  ['paste', 'a\rb\r\nc', 'a\n甲\n乙\nc', 5, 'a\r甲\r乙\r\nc'],
+])('maps repair line endings around a local %s', async (_, raw, next, caret, expected) => {
+  const wrapper = mount(MobileCanvas, { props: { modelValue: raw, language: 'en' } })
+  try {
+    await button(wrapper, review).trigger('click')
+    const field = wrapper.get<HTMLTextAreaElement>('.repair textarea')
+    field.element.value = next
+    field.element.setSelectionRange(caret, caret)
+    await field.trigger('input')
+    expect(wrapper.emitted('update:modelValue')).toEqual([[expected]])
+    expect(field.element.value).toBe(next)
+  } finally { wrapper.unmount() }
+})
+
 it('keeps Canvas repair open during composition and submits only the committed text', async () => {
   const wrapper = damagedCanvas()
   try {

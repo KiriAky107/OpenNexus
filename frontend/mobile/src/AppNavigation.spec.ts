@@ -184,10 +184,10 @@ it('consumes native Back to collapse formatting before leaving or persisting the
   } finally { wrapper.unmount() }
 })
 
-function canvasFiles(damaged = false) {
+function canvasFiles(damagedContent?: string) {
   const entries = ['a', 'b'].map(id => ({ file_id: id, path: id + '.canvas', hash: id, revision: 1, deleted: false, is_folder: false }))
   function view(entry: typeof entries[number]) {
-    const content = damaged && entry.file_id === 'a' ? '{broken' : JSON.stringify({ nodes: [{ id: 'shared', type: 'link', x: 0, y: 0, width: 180, height: 90, url: 'https://example.org/' + entry.file_id }], edges: [] })
+    const content = damagedContent !== undefined && entry.file_id === 'a' ? damagedContent : JSON.stringify({ nodes: [{ id: 'shared', type: 'link', x: 0, y: 0, width: 180, height: 90, url: 'https://example.org/' + entry.file_id }], edges: [] })
     return {
       draft: { ...draft(), id: 'draft-' + entry.file_id, edit_session: 'session-' + entry.file_id, file_id: entry.file_id, path: entry.path, content, saved_generation: 1 },
       current: { ...entry, content }, current_error: null, pending_save: null, pending_mutation: null,
@@ -207,8 +207,71 @@ function canvasFiles(damaged = false) {
   return { complete: () => resolve(), fail: () => reject(Error('FILE_NOT_FOUND')) }
 }
 
+it.each([false, true])('persists repair line endings only for real edits (edited %s)', async edited => {
+  const raw = '{\r\n"nodes":[],\r"meta":"😀",\n"edges":?\r\n}'
+  const navigation = canvasFiles(raw)
+  const wrapper = mount(App)
+  try {
+    await flushPromises()
+    await wrapper.get('.tree-node[aria-label="a.canvas"]').trigger('click')
+    await flushPromises()
+    await button(wrapper, 'Review original JSON').trigger('click')
+    const field = wrapper.get<HTMLTextAreaElement>('.repair textarea')
+    const content = edited ? raw.replace('?', '中文') : raw
+    await field.trigger('compositionstart')
+    await field.setValue(raw.replace('?', '中'))
+    field.element.value = content
+    await field.trigger('compositionend')
+    await wrapper.get('.tree-node[aria-label="b.canvas"]').trigger('click')
+    await flushPromises()
+    const writes = host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'persist_draft')
+    expect(writes).toHaveLength(edited ? 1 : 0)
+    if (edited) expect(writes[0]![0]).toMatchObject({ draft_id: 'draft-a', edit_session: 'session-a', generation: 2, content })
+    navigation.complete()
+    await flushPromises()
+    expect(wrapper.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toContain('https://example.org/b')
+  } finally { wrapper.unmount() }
+})
+
+it('keeps repair line endings through a restored draft and a second edit', async () => {
+  const source = '{\r\n"nodes":[],\r"meta":"原",\n"edges":?\r\n}'
+  const pending = source.replace('原', '原文 😀')
+  const repaired = pending.replace('?', '[]')
+  canvasFiles(source)
+  const wrapper = mount(App)
+  try {
+    await flushPromises()
+    const open = () => wrapper.get('.tree-node[aria-label="a.canvas"]').trigger('click')
+    await open()
+    await flushPromises()
+    await button(wrapper, 'Review original JSON').trigger('click')
+    await wrapper.get('.repair textarea').setValue(pending)
+    back(); await flushPromises()
+    back(); await flushPromises()
+    expect(wrapper.find('.canvas-editor').exists()).toBe(false)
+    const persisted = host.mobileRequest.mock.calls.findIndex(([r]) => r.kind === 'persist_draft')
+    expect(persisted).toBeGreaterThanOrEqual(0)
+    const stored = await host.mobileRequest.mock.results[persisted]!.value
+    expect(stored.content).toBe(pending)
+    host.mobileRequest.mockResolvedValueOnce({
+      draft: { ...stored, edit_session: 'recovered' },
+      current: { file_id: 'a', path: 'a.canvas', hash: 'a', revision: 1, content: source },
+      current_error: null, pending_save: null, pending_mutation: null,
+    })
+    await open()
+    await flushPromises()
+    await button(wrapper, 'Review original JSON').trigger('click')
+    const field = wrapper.get<HTMLTextAreaElement>('.repair textarea')
+    expect(field.element.value).toBe(pending.replace(/\r\n?/g, '\n'))
+    await field.setValue(repaired)
+    await wrapper.get('.repair button').trigger('click')
+    expect(wrapper.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(repaired)
+    expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'persist_draft')).toHaveLength(1)
+  } finally { wrapper.unmount() }
+})
+
 it.each(['success', 'failure'])('flushes Canvas repair text under the original draft and ignores late input during navigation (%s)', async outcome => {
-  const navigation = canvasFiles(true)
+  const navigation = canvasFiles('{broken')
   const wrapper = mount(App)
   try {
     await flushPromises()
@@ -242,7 +305,7 @@ it.each(['success', 'failure'])('flushes Canvas repair text under the original d
 })
 
 it.each(['invalid', 'repaired'])('retains the %s canvas draft on storage failure until an explicit retry', async state => {
-  const navigation = canvasFiles(true)
+  const navigation = canvasFiles('{broken')
   const wrapper = mount(App)
   try {
     await flushPromises()

@@ -9,6 +9,7 @@ import CanvasToolbar from '../../src/features/editor/CanvasToolbar.vue'
 import { resolveCanvasFile } from '../../src/services/workspaceDocuments'
 import { CanvasGestures, type CanvasGestureTarget } from './canvasGestures'
 import { canvasText } from './canvasLocale'
+import { applyRepairEdit, repairDisplay } from './canvasRepairText'
 import { canvasImagePath, createCanvasImages } from './canvasImages'
 import type { Language } from './locale'
 
@@ -21,6 +22,7 @@ const addType = ref<'file' | 'link' | null>(null), addValue = ref(''), clipboard
 const referenceForm = ref<HTMLFormElement>()
 let referenceSequence = 0
 const repairOpen = ref(false), repairValue = ref(props.modelValue), invalid = ref(false)
+const repairText = computed(() => repairDisplay(repairValue.value))
 const repairPanel = ref<HTMLElement>(), repairComposition = ref<string>()
 let repairSequence = 0
 const copy = computed(() => canvasText(props.language))
@@ -270,17 +272,18 @@ function guardRepairEvent(event: Event) {
       repairComposition.value = undefined
       finishComposition()
     }
-    if (event.target instanceof HTMLTextAreaElement) event.target.value = repairValue.value
+    if (event.target instanceof HTMLTextAreaElement) event.target.value = repairText.value
   }
   event.preventDefault()
   event.stopPropagation()
 }
 function repairInput(event: Event) {
-  const value = (event.target as HTMLTextAreaElement).value
-  if (composing.value) { repairComposition.value = value; return }
-  if (value === repairValue.value) return
-  repairValue.value = value
-  emit('update:modelValue', value)
+  const field = event.target as HTMLTextAreaElement
+  if (composing.value) { repairComposition.value = field.value; return }
+  const source = applyRepairEdit(repairValue.value, repairText.value, field.value, field.selectionStart)
+  if (source === repairValue.value) return
+  repairValue.value = source
+  emit('update:modelValue', source)
 }
 function finishRepairComposition(event: Event) {
   if (!composing.value) return
@@ -390,7 +393,7 @@ defineExpose({ undo, redo, cancel, canInsertImage, source: () => model?.source ?
       <div v-if="repairOpen" :key="repairSequence" ref="repairPanel" class="repair"
         @input.capture="guardRepairEvent" @click.capture="guardRepairEvent"
         @compositionstart.capture="guardRepairEvent" @compositionend.capture="guardRepairEvent">
-        <textarea :value="repairComposition ?? repairValue" :aria-label="copy.repairLabel" :disabled="readOnly"
+        <textarea :value="repairComposition ?? repairText" :aria-label="copy.repairLabel" :disabled="readOnly"
           @input="repairInput" @compositionstart="startComposition" @compositionend="finishRepairComposition" />
         <button :disabled="readOnly || composing" @click="applyRepair">{{ copy.repairApply }}</button>
       </div>
