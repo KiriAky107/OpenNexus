@@ -42,6 +42,7 @@ function harness(mode: 'normal' | 'lost-prepare' | 'lost-apply' = 'normal', canv
     }
   }) as NativeRequest
   const replies = {
+    canInsertImage: () => true,
     status: (view: DraftView): DraftView => view,
     image: (_kind: string, reply: ImageIntent): unknown => reply,
   }
@@ -52,7 +53,7 @@ function harness(mode: 'normal' | 'lost-prepare' | 'lost-apply' = 'normal', canv
   }) as NativeRequest
   const notes = createNoteSession(intercepted)
   let inserted = 0
-  const image = createImageSession(notes, () => ({ acceptImage(before, after) {
+  const image = createImageSession(notes, () => ({ canInsertImage: () => replies.canInsertImage(), acceptImage(before, after) {
     if (notes.state.content !== before) return false
     notes.edit(after); inserted++; return true
   } }), intercepted)
@@ -211,6 +212,53 @@ it.each(['retry', 'cancel'] as const)('keeps the original operation on a foreign
   await h.image.check()
   expect(h.inserted()).toBe(action === 'retry' ? 1 : 0)
   expect(writes(h.calls)).toHaveLength(1)
+  expect(h.image.state.pending).toBeNull()
+})
+
+it.each(['selection', 'file read', 'prepare reply'])('guards pending Canvas fields during %s', async phase => {
+  const h = harness('normal', true)
+  await h.notes.openDraft('a'); h.image.bind()
+  let ready = phase !== 'selection', reads = 0
+  h.replies.canInsertImage = () => ready
+  h.replies.image = (kind, reply) => {
+    if (kind === 'prepare_canvas_image' && phase === 'prepare reply') ready = false
+    return reply
+  }
+  const file = { size: h.file.size, arrayBuffer: async () => {
+    reads++
+    if (phase === 'file read') ready = false
+    return h.file.arrayBuffer()
+  } } as File
+  await h.image.importFile(file, { x: 10, y: 20 }, h.key, 1)
+  expect(reads).toBe(phase === 'selection' ? 0 : 1)
+  expect(h.calls.filter(r => r.kind === 'prepare_canvas_image')).toHaveLength(phase === 'prepare reply' ? 1 : 0)
+  expect(writes(h.calls)).toEqual([])
+  expect(h.inserted()).toBe(0)
+  expect(h.image.state.error).toBe('CANVAS_EDITOR_CONTENT_CHANGED')
+  if (phase === 'prepare reply') {
+    await h.image.cancel()
+    expect(writes(h.calls)).toEqual([{ kind: 'cancel_image', operation_id: 'original-image-id' }])
+    expect(h.image.state.pending).toBeNull()
+  }
+})
+
+it.each(['prepared', 'committed'] as const)('guards pending Canvas fields on a recovered %s image', async state => {
+  const h = state === 'prepared' ? await interruptedCanvas() : harness('lost-apply', true)
+  if (state === 'committed') {
+    await h.notes.openDraft('a'); h.image.bind()
+    await h.image.importFile(h.file, { x: 30, y: 70 }, h.key, 1)
+  } else await h.image.check()
+  const before = h.notes.state.content
+  h.replies.canInsertImage = () => false
+  await h.image.retry()
+  expect(h.notes.state.content).toBe(before)
+  expect(h.inserted()).toBe(0)
+  expect(writes(h.calls)).toHaveLength(state === 'committed' ? 1 : 0)
+  expect(h.image.state.pending?.operation_id).toBe('original-image-id')
+  h.replies.canInsertImage = () => true
+  await h.image.retry()
+  expect(h.inserted()).toBe(1)
+  expect(writes(h.calls)).toEqual([{ kind: 'apply_image', operation_id: 'original-image-id' }])
   expect(h.image.state.pending).toBeNull()
 })
 

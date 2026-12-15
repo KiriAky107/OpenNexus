@@ -291,6 +291,37 @@ it('does not replace a current document with a foreign acknowledgement', async (
   expect(wrapper.emitted('update:modelValue')).toBeUndefined(); wrapper.unmount()
 })
 
+it.each(['width', 'composition', 'reference'])('rejects a late Canvas image while editing %s', async kind => {
+  const wrapper = setup()
+  try {
+    await select(wrapper)
+    await button(wrapper, 'Properties').trigger('click')
+    expect(wrapper.vm.imagePosition()).not.toBeNull()
+    if (kind === 'reference') {
+      await button(wrapper, 'URL').trigger('click')
+      await wrapper.get('.canvas-dialog input').setValue('https://part')
+    } else if (kind === 'width') {
+      await wrapper.get('input[aria-label="width"]').setValue('')
+    } else {
+      const field = wrapper.get('.canvas-properties textarea')
+      await field.trigger('compositionstart')
+      await field.setValue('中文')
+    }
+    const after = JSON.parse(original)
+    after.nodes.push({ id: 'image-old', type: 'file', file: 'attachments/photo.png', x: 10, y: 20, width: 320, height: 240 })
+    expect(wrapper.vm.acceptImage(original, JSON.stringify(after))).toBe(false)
+    expect(wrapper.vm.imagePosition()).toBeNull()
+    expect(wrapper.vm.source()).toBe(original)
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    expect(wrapper.get('[data-node="a"]').classes()).toContain('selected')
+    const selector = kind === 'width' ? 'input[aria-label="width"]'
+      : kind === 'composition' ? '.canvas-properties textarea' : '.canvas-dialog input'
+    expect(wrapper.get<HTMLInputElement>(selector).element.value).toBe(
+      kind === 'width' ? '' : kind === 'composition' ? '中文' : 'https://part',
+    )
+  } finally { wrapper.unmount() }
+})
+
 it('accepts only the frozen original image result and keeps one undo back to exact original JSON', async () => {
   const wrapper = setup(), document = JSON.parse(original)
   document.nodes.push({ id: 'original-image-node', type: 'file', x: 0, y: 0, width: 320, height: 240, file: 'attachments/original.png' })

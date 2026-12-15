@@ -175,6 +175,60 @@ it('checks and discards only the local draft while leaving saved note bytes unch
   expect(actions.includes('apply_save')).toBe(false)
 })
 
+it('applies one reviewed Canvas image after reopening with no unfinished fields', async () => {
+  doc.path = draft.path = 'board.canvas'
+  doc.content = draft.content = '{"nodes":[],"edges":[]}'
+  const after = JSON.stringify({
+    nodes: [{ id: 'image-ready', type: 'file', file: imagePath, x: 10, y: 20, width: 320, height: 240 }],
+    edges: [],
+  })
+  image = {
+    operation_id: 'ready', draft_id: draft.id, path: draft.path, generation: draft.generation,
+    asset_path: imagePath, reference: imagePath, hash: imageHash, size: 9, state: 'prepared', error: null,
+    content_before: draft.content, content_after: after,
+  }
+  await start()
+  await wrapper!.get('.tree-node[aria-label="board.canvas"]').trigger('click'); await flushPromises()
+  const canvas = wrapper!.getComponent({ name: 'MobileCanvas' })
+  expect(canvas.props('readOnly')).toBe(true)
+  await button('Retry original content').trigger('click'); await flushPromises()
+  expect(canvas.props('readOnly')).toBe(false)
+  expect(canvas.props('modelValue')).toBe(after)
+  expect(draft.content).toBe(after)
+  expect(host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind === 'apply_image'))
+    .toEqual([{ kind: 'apply_image', operation_id: 'ready' }])
+})
+
+it.each(['width', 'composition'])('keeps unfinished %s input if a Canvas picker returns late', async kind => {
+  doc.path = draft.path = 'board.canvas'
+  doc.content = draft.content = JSON.stringify({
+    nodes: [{ id: 'a', type: 'text', x: 0, y: 0, width: 150, height: 100, text: 'original' }], edges: [],
+  })
+  const before = clone(draft)
+  await start()
+  await wrapper!.get('.tree-node[aria-label="board.canvas"]').trigger('click'); await flushPromises()
+  await wrapper!.get('[data-node-id="a"]').trigger('keydown', { key: 'Enter' })
+  const canvas = wrapper!.getComponent({ name: 'MobileCanvas' })
+  canvas.vm.$emit('image')
+  const field = wrapper!.get<HTMLInputElement | HTMLTextAreaElement>(
+    kind === 'width' ? 'input[aria-label="width"]' : '.canvas-properties textarea',
+  )
+  if (kind === 'composition') await field.trigger('compositionstart')
+  const raw = kind === 'width' ? '' : '输入中'
+  await field.setValue(raw)
+  const file = new File([new Uint8Array([1])], 'new.png', { type: 'image/png' })
+  const read = vi.spyOn(file, 'arrayBuffer')
+  const input = wrapper!.get('input[type="file"]')
+  Object.defineProperty(input.element, 'files', { value: [file], configurable: true })
+  await input.trigger('change'); await flushPromises()
+  expect(read).not.toHaveBeenCalled()
+  expect(field.element.value).toBe(raw)
+  expect(wrapper!.get('[data-node-id="a"]').classes()).toContain('selected')
+  expect(canvas.props('modelValue')).toBe(before.content)
+  expect(draft).toEqual(before)
+  expect(host.mobileRequest.mock.calls.some(([r]) => r.kind === 'prepare_canvas_image')).toBe(false)
+})
+
 it('retains the selected node and later Canvas text across cancellation and a status recheck', async () => {
   doc.path = draft.path = 'board.canvas'
   doc.content = '{"nodes":[],"edges":[]}'

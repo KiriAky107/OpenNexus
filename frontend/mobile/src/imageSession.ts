@@ -4,7 +4,10 @@ import { errorCode, type createNoteSession } from './noteSession'
 import type { Draft, DraftView, ImageIntent, NativeRequest } from './types'
 
 export type ImageSelection = { from: number; to: number } | { x: number; y: number } | { template: string; marker: string }
-export interface ImageEditor { acceptImage: (before: string, after: string) => boolean }
+export interface ImageEditor {
+  canInsertImage?: () => boolean
+  acceptImage: (before: string, after: string) => boolean
+}
 const rejected = new Set(['MOBILE_IMAGE_TOO_LARGE', 'WORKSPACE_IMAGE_UNSUPPORTED', 'MOBILE_SELECTION_INVALID', 'DRAFT_SESSION_CHANGED', 'DRAFT_GENERATION_CONFLICT', 'MOBILE_DRAFT_INVALID', 'PENDING_SAVE_REQUIRES_REVIEW', 'PENDING_MUTATION_REQUIRES_REVIEW', 'MOBILE_IMAGE_TARGET_UNSUPPORTED', 'CANVAS_INVALID', 'CANVAS_TOO_LARGE', 'CANVAS_TOO_COMPLEX'])
 
 const invalidReceipt = 'MOBILE_IMAGE_NOT_CONFIRMED'
@@ -114,9 +117,16 @@ export function createImageSession(notes: ReturnType<typeof createNoteSession>, 
       state.unknown = true; state.error = invalidReceipt
     }
   }
+  function requireReadyEditor() {
+    if (notes.state.composing) throw Error('INPUT_COMPOSITION_ACTIVE')
+    if (/\.canvas$/i.test(notes.state.view?.draft.path ?? '') && !editor()?.canInsertImage?.()) {
+      throw Error('CANVAS_EDITOR_CONTENT_CHANGED')
+    }
+  }
   function requireCurrentInput(intent: ImageIntent) {
     const draft = notes.state.view?.draft
-    if (notes.state.composing || draft?.id !== intent.draft_id || draft.path !== intent.path
+    requireReadyEditor()
+    if (draft?.id !== intent.draft_id || draft.path !== intent.path
       || notes.state.generation !== intent.generation || notes.state.content !== intent.content_before) {
       throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
     }
@@ -124,7 +134,10 @@ export function createImageSession(notes: ReturnType<typeof createNoteSession>, 
   async function accept(intent: ImageIntent, active: () => boolean) {
     state.pending = { ...intent }
     if (intent.state === 'prepared') return
-    if (intent.state === 'committed') requireInsertion(intent)
+    if (intent.state === 'committed') {
+      requireReadyEditor()
+      requireInsertion(intent)
+    }
     await notes.acceptImage(intent, () => editor()?.acceptImage(intent.content_before, intent.content_after) ?? false)
     if (!active()) return
     if (notes.state.view?.pending_image !== null) throw Error(invalidReceipt)
@@ -156,15 +169,20 @@ export function createImageSession(notes: ReturnType<typeof createNoteSession>, 
     if (state.pending || state.unknown) { state.error = 'PENDING_IMAGE_REQUIRES_REVIEW'; return }
     return perform(async active => {
       if (!file.size || file.size > 5 * 1024 * 1024) throw Error('MOBILE_IMAGE_TOO_LARGE')
-      if (notes.state.composing) throw Error('INPUT_COMPOSITION_ACTIVE')
+      const stillSelected = () => {
+        if (!active() || generation !== notes.state.generation) return false
+        requireReadyEditor()
+        return true
+      }
+      requireReadyEditor()
       const selection = { ...placement }
       await notes.flush()
+      if (!stillSelected()) return
       const bytes = new Uint8Array(await file.arrayBuffer())
-      if (!active() || generation !== notes.state.generation) return
+      if (!stillSelected()) return
       if (bytes.length !== file.size || !crypto.subtle) throw Error(invalidReceipt)
       const digest = await crypto.subtle.digest('SHA-256', bytes)
-      if (!active() || generation !== notes.state.generation) return
-      if (notes.state.composing) throw Error('INPUT_COMPOSITION_ACTIVE')
+      if (!stillSelected()) return
       const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
       const selected = { selection, size: bytes.length, hash }
       let binary = ''

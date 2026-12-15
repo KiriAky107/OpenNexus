@@ -280,7 +280,12 @@ onMounted(() => {
   void nextTick()
 })
 onBeforeUnmount(() => { disposed = true; cancel(); imageCache.dispose(); resizeObserver?.disconnect(); document.removeEventListener('visibilitychange', visibility); window.removeEventListener('pointerdown', toolbarOutside) })
-defineExpose({ undo, redo, cancel, source: () => model?.source ?? props.modelValue,
+
+// Recovery locks the canvas. Unfinished fields can still exist outside the draft generation.
+function canInsertImage() {
+  return Boolean(model && !disposed && !propertyEditPending.value && !addType.value && !repairOpen.value)
+}
+defineExpose({ undo, redo, cancel, canInsertImage, source: () => model?.source ?? props.modelValue,
   handleBack() {
     if (composing.value || invalidFields.value.size) return true
     if (gestures?.pointers.size) { cancel(); return true }
@@ -292,8 +297,8 @@ defineExpose({ undo, redo, cancel, source: () => model?.source ?? props.modelVal
     if (connecting.value || multi.value) { connecting.value = false; multi.value = false; connectFrom.value = ''; return true }
     return false
   },
-  imagePosition() { if (!gestures || composing.value || props.readOnly || invalidFields.value.size) return null; cancel(); const point = gestures.world({ x: dimensions.value.width / 2 - 100, y: dimensions.value.height / 2 - 80 }); return { x: Math.round(point.x), y: Math.round(point.y) } },
-  acceptImage(before: string, after: string) { if (!model || disposed || composing.value || model.source !== before) return false; try { cancel(); model.acceptSource(after); notify(); return true } catch { return false } },
+  imagePosition() { if (!gestures || props.readOnly || !canInsertImage()) return null; cancel(); const point = gestures.world({ x: dimensions.value.width / 2 - 100, y: dimensions.value.height / 2 - 80 }); return { x: Math.round(point.x), y: Math.round(point.y) } },
+  acceptImage(before: string, after: string) { if (!model || !canInsertImage() || model.source !== before) return false; try { cancel(); model.acceptSource(after); notify(); return true } catch { return false } },
 })
 </script>
 
@@ -309,7 +314,7 @@ defineExpose({ undo, redo, cancel, source: () => model?.source ?? props.modelVal
       <CanvasToolbar ref="toolsMenu" :language="language" touch :read-only="Boolean(readOnly || composing)" :selection-count="selected.length" :edge-selected="Boolean(edgeId)" :can-undo="Boolean(model?.canUndo)" :can-redo="Boolean(model?.canRedo)" :node-count="nodes.length" :sidebar="panel" :show-inspector="false" :arrange-enabled="false"
         @add-text="add('text',copy.textName)" @add-file="addReference('file')" @add-link="addReference('link')" @group="add('group',copy.groupName)" @connect="guarded(()=>model!.connect(selected[0]!,selected[1]!))" @undo="undo" @redo="redo" @copy="copySelection" @paste="paste" @remove="remove">
         <template #selection><button class="button-secondary" :disabled="readOnly || propertyEditPending" :aria-pressed="multi" @click="cancel();multi=!multi;connecting=false;closeToolbar()">{{ copy.select }}</button><button class="button-secondary" :disabled="readOnly || propertyEditPending" :aria-pressed="connecting" @click="cancel();connecting=!connecting;connectFrom='';multi=false;closeToolbar()">{{ copy.connect }}</button><button class="button-secondary" :disabled="!hasSelection || composing" @click="property">{{ copy.properties }}</button><button class="button-secondary" @click="fit">{{ copy.fit }}</button></template>
-        <template #tools><button role="menuitem" :disabled="readOnly || composing" @click="cancel();closeToolbar();emit('image')">{{ copy.importImage }}</button><button role="menuitem" :disabled="readOnly || composing || !selected.length" @click="duplicate">{{ copy.duplicate }}</button></template>
+        <template #tools><button role="menuitem" :disabled="readOnly || !canInsertImage()" @click="cancel();closeToolbar();emit('image')">{{ copy.importImage }}</button><button role="menuitem" :disabled="readOnly || composing || !selected.length" @click="duplicate">{{ copy.duplicate }}</button></template>
       </CanvasToolbar>
       </div>
       <p class="canvas-hint" role="status">{{ connecting ? copy.connectHelp : copy.hint }} <span v-if="hasSelection">{{ copy.selected }}: {{ selected.length || 1 }}</span></p>
