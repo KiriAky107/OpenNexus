@@ -450,6 +450,125 @@ it.each(['success', 'failure'])('ignores a late Canvas reference request during 
   } finally { wrapper.unmount() }
 })
 
+async function pickCanvasImage(wrapper: ReturnType<typeof mount>) {
+  wrapper.getComponent({ name: 'MobileCanvas' }).vm.$emit('image')
+  await flushPromises()
+  return wrapper.get<HTMLInputElement>('input[type="file"]')
+}
+
+// Report a short read so a valid picker reaches the byte reader but never prepares a native write.
+function returnImage(input: HTMLInputElement, read = vi.fn(async () => new ArrayBuffer(0))) {
+  const file = new File(['x'], 'selected.png', { type: 'image/png' })
+  Object.defineProperty(file, 'arrayBuffer', { value: read })
+  Object.defineProperty(input, 'files', { value: [file], configurable: true })
+  input.dispatchEvent(new Event('change', { bubbles: true }))
+  return read
+}
+
+it.each(['reopen', 'loading', 'failed switch', 'edit', 'cancel'])('ignores an obsolete Canvas image picker after %s', async reason => {
+  const navigation = canvasFiles()
+  const wrapper = mount(App)
+  try {
+    const field = await openCanvasField(wrapper)
+    const picker = await pickCanvasImage(wrapper)
+    if (reason === 'cancel') await picker.trigger('cancel')
+    else if (reason === 'edit') await field.setValue('https://example.org/edit')
+    else {
+      const target = reason === 'reopen' ? 'a' : 'b'
+      await wrapper.get('.tree-node[aria-label="' + target + '.canvas"]').trigger('click')
+      await flushPromises()
+      expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'open_note')).toHaveLength(2)
+      if (reason === 'failed switch') { navigation.fail(); await flushPromises() }
+    }
+    const read = returnImage(picker.element)
+    await flushPromises()
+    if (reason === 'loading') { navigation.complete(); await flushPromises() }
+    expect(read).not.toHaveBeenCalled()
+    expect(host.mobileRequest.mock.calls.some(([r]) => r.kind === 'prepare_canvas_image')).toBe(false)
+    const expected = reason === 'edit' ? 'edit' : reason === 'loading' ? 'b' : 'a'
+    expect(wrapper.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toContain('https://example.org/' + expected)
+  } finally { wrapper.unmount() }
+})
+
+it.each(['same draft', 'different draft', 'round trip'])('isolates the new Canvas image picker from a previous selection on the %s', async route => {
+  const navigation = canvasFiles()
+  const wrapper = mount(App)
+  try {
+    await openCanvasField(wrapper)
+    const previous = await pickCanvasImage(wrapper)
+    if (route !== 'same draft') {
+      await wrapper.get('.tree-node[aria-label="b.canvas"]').trigger('click')
+      await flushPromises()
+      navigation.complete()
+      await flushPromises()
+      if (route === 'round trip') {
+        await wrapper.get('.tree-node[aria-label="a.canvas"]').trigger('click')
+        await flushPromises()
+      }
+    }
+    const current = await pickCanvasImage(wrapper)
+    const stale = returnImage(previous.element)
+    await flushPromises()
+    expect(stale).not.toHaveBeenCalled()
+    const fresh = returnImage(current.element)
+    await flushPromises()
+    expect(fresh).toHaveBeenCalledTimes(1)
+    const duplicate = returnImage(current.element)
+    await flushPromises()
+    expect(duplicate).not.toHaveBeenCalled()
+    expect(host.mobileRequest.mock.calls.some(([r]) => ['prepare_canvas_image', 'persist_draft'].includes(r.kind))).toBe(false)
+  } finally { wrapper.unmount() }
+})
+
+it('opens only the latest Canvas image picker when requests overlap before render', async () => {
+  canvasFiles()
+  const wrapper = mount(App)
+  try {
+    await openCanvasField(wrapper)
+    const old = await pickCanvasImage(wrapper)
+    const clicked: HTMLInputElement[] = []
+    wrapper.get('.editor-page').element.addEventListener('click', event => {
+      if (event.target instanceof HTMLInputElement && event.target.type === 'file') clicked.push(event.target)
+    })
+    const canvas = wrapper.getComponent({ name: 'MobileCanvas' })
+    canvas.vm.$emit('image')
+    canvas.vm.$emit('image')
+    const stale = returnImage(old.element)
+    await flushPromises()
+    expect(stale).not.toHaveBeenCalled()
+    expect(clicked).toHaveLength(1)
+    expect(clicked[0]).toBe(wrapper.get('input[type="file"]').element)
+    expect(clicked[0]).not.toBe(old.element)
+    const fresh = returnImage(clicked[0]!)
+    await flushPromises()
+    expect(fresh).toHaveBeenCalledTimes(1)
+  } finally { wrapper.unmount() }
+})
+
+it('holds navigation during a Canvas file read even when the same draft can reopen', async () => {
+  canvasFiles()
+  const wrapper = mount(App)
+  try {
+    await openCanvasField(wrapper)
+    const picker = await pickCanvasImage(wrapper)
+    let finish!: (bytes: ArrayBuffer) => void
+    const read = vi.fn(async () => new Promise<ArrayBuffer>(resolve => { finish = resolve }))
+    returnImage(picker.element, read)
+    await flushPromises()
+    expect(read).toHaveBeenCalledTimes(1)
+    const same = wrapper.get('.tree-node[aria-label="a.canvas"]')
+    await same.trigger('click')
+    await flushPromises()
+    finish(new ArrayBuffer(0))
+    await flushPromises()
+    const opens = () => host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'open_note')
+    expect(opens()).toHaveLength(1)
+    await same.trigger('click')
+    await flushPromises()
+    expect(opens()).toHaveLength(2)
+  } finally { wrapper.unmount() }
+})
+
 it.each(['undo', 'discard'])('protects unfinished Canvas fields from %s during composition and persists only confirmed edits', async action => {
   const navigation = canvasFiles()
   const wrapper = mount(App)

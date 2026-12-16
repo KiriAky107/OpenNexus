@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { Brush, CircleCheck, Document, FolderOpened, Search } from '@element-plus/icons-vue'
 import WorkspaceFrame from '../../src/components/common/WorkspaceFrame.vue'
 import TitleBarFrame from '../../src/components/common/TitleBarFrame.vue'
@@ -45,13 +45,20 @@ const session = createNoteSession(), editor = ref<InstanceType<typeof MobileEdit
 const canvas = ref<InstanceType<typeof MobileCanvas>>()
 const canvasFieldsPending = ref(false)
 const isCanvas = computed(() => /\.canvas$/i.test(session.state.view?.draft.path ?? ''))
-const canvasNavigationBlocked = computed(() => isCanvas.value && (canvasFieldsPending.value || session.state.composing || session.state.loading))
 const canvasCopy = computed(() => canvasText(language.value))
 const images = createImageSession(session, () => isCanvas.value ? canvas.value : editor.value), imageInput = ref<HTMLInputElement>()
 const editorMode=ref<'source'|'wysiwyg'>('source')
 const preview = ref(false), fileActions = ref<HTMLDetailsElement>()
 const imageBlocked = computed(() => images.state.busy || Boolean(images.state.pending) || images.state.unknown)
-let imageSelection: { key: string; generation: number; selection: ImageSelection } | null = null
+const canvasNavigationBlocked = computed(() => isCanvas.value && (canvasFieldsPending.value || session.state.composing || session.state.loading || images.state.busy))
+interface ImagePicker {
+  id: symbol
+  key: string
+  generation: number
+  selection: ImageSelection
+  input?: HTMLInputElement
+}
+const imagePicker = shallowRef<ImagePicker>()
 const ready = ref(false), booting = ref(false), bootError = ref(''), version = ref('')
 const exportOpen = ref(false), exportAllowed = ref(false), externalAllowed = ref(false)
 const exportPanel = ref<InstanceType<typeof ExportPanel>>()
@@ -80,7 +87,11 @@ const unavailableSaveTarget = computed(() => {
   return target !== null && (target.file_id !== view.draft.file_id || target.path !== view.draft.path)
 })
 const documentKey = () => session.state.view ? `${session.state.view.draft.id}:${session.state.view.draft.edit_session}` : ''
-watch(documentKey, () => { images.bind(); imageSelection = null; preview.value = false; canvasFieldsPending.value = false })
+watch(documentKey, () => { images.bind(); imagePicker.value = undefined; preview.value = false; canvasFieldsPending.value = false })
+// Reopening a draft can return the same ID, session and generation.
+watch(() => session.state.loading || navigationBusy.value, busy => {
+  if (busy) imagePicker.value = undefined
+}, { flush: 'sync' })
 const basename = (path: string) => path.split('/').at(-1) || path
 const parent = (path: string) => path.split('/').slice(0, -1).join('/')
 const showNoteResults = computed(() => !loading.value && !listError.value)
@@ -231,13 +242,19 @@ async function save() {
 }
 function undo() { if (isCanvas.value) canvas.value?.undo(); else editor.value?.undo() }
 function redo() { if (isCanvas.value) canvas.value?.redo(); else editor.value?.redo() }
-function selectImage() {
+async function selectImage() {
+  if (disposed || session.state.loading || navigationBusy.value || imageBlocked.value || session.state.composing || session.state.pendingSave) return
   const selection = isCanvas.value ? canvas.value?.imagePosition() : editor.value?.selection()
-  if (!selection || imageBlocked.value || session.state.composing || session.state.pendingSave) return
-  imageSelection = { key: documentKey(), generation: session.state.generation, selection }
+  if (!selection) return
+  // Each request gets a separate file input. A late change must not consume a newer selection.
+  const picker: ImagePicker = { id: Symbol(), key: documentKey(), generation: session.state.generation, selection }
+  imagePicker.value = picker
   if (fileActions.value) fileActions.value.open = false
   editor.value?.blur()
-  imageInput.value?.click()
+  await nextTick()
+  if (disposed || imagePicker.value !== picker || !imageInput.value) return
+  picker.input = imageInput.value
+  picker.input.click()
 }
 function togglePreview() { if (fileActions.value) fileActions.value.open = false; preview.value = !preview.value; editor.value?.blur() }
 async function openExport() {
@@ -269,9 +286,13 @@ async function openReviewedLink() {
   finally { if (dialog.value===active) active.busy=false }
 }
 async function imageSelected(event: Event) {
-  const input = event.target as HTMLInputElement, file = input.files?.[0], selected = imageSelection
-  input.value = ''; imageSelection = null
-  if (file && selected) await images.importFile(file, selected.selection, selected.key, selected.generation)
+  const selected = imagePicker.value
+  if (disposed || !selected?.input || selected.input !== event.currentTarget) return
+  imagePicker.value = undefined
+  if (event.type === 'cancel') return
+  const file = selected.input.files?.[0]
+  selected.input.value = ''
+  if (file) await images.importFile(file, selected.selection, selected.key, selected.generation)
 }
 function openNote(entry: Entry) { inspectionRevision++; notice.value = ''; return runEditor(() => session.openNote(entry.file_id)) }
 function openDraft(draft: DraftSummary) { inspectionRevision++; notice.value = ''; void runEditor(() => session.openDraft(draft.id)) }
@@ -462,7 +483,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
         <template #actions>
         <button class="button-secondary" :disabled="preview || session.state.composing || Boolean(dialog) || imageBlocked" @click="undo">{{ copy.undo }}</button>
         <button class="button-secondary" :disabled="preview || session.state.composing || Boolean(dialog) || imageBlocked" @click="redo">{{ copy.redo }}</button>
-        <input ref="imageInput" class="sr-only" type="file" accept="image/png,image/jpeg,image/gif,image/webp" :aria-label="copy.addImage" @change="imageSelected" />
+        <input v-if="imagePicker" :key="imagePicker.id" ref="imageInput" class="sr-only" type="file" accept="image/png,image/jpeg,image/gif,image/webp" :aria-label="copy.addImage" @change="imageSelected" @cancel="imageSelected" />
         <details ref="fileActions" class="file-actions"><summary>{{ copy.more }}</summary><div class="action-menu">
           <button v-if="!isCanvas" class="quiet" :disabled="session.state.composing" @click="togglePreview">{{ preview ? copy.editText : copy.preview }}</button>
           <button v-if="exportAllowed" class="quiet" :disabled="session.state.composing || session.state.saving || imageBlocked || canvasNavigationBlocked" @click="openExport">{{ copy.exportContent }}</button>
