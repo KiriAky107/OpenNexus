@@ -49,6 +49,8 @@ const canvasCopy = computed(() => canvasText(language.value))
 const images = createImageSession(session, () => isCanvas.value ? canvas.value : editor.value), imageInput = ref<HTMLInputElement>()
 const editorMode=ref<'source'|'wysiwyg'>('source')
 const preview = ref(false), fileActions = ref<HTMLDetailsElement>()
+const imageReview = ref<HTMLElement>()
+const imageReviewBusy = computed(() => session.state.loading || images.state.busy)
 const imageBlocked = computed(() => images.state.busy || Boolean(images.state.pending) || images.state.unknown)
 const canvasNavigationBlocked = computed(() => isCanvas.value && (canvasFieldsPending.value || session.state.composing || session.state.loading || images.state.busy))
 interface ImagePicker {
@@ -286,6 +288,12 @@ async function openReviewedLink() {
   } catch (error) { if (dialog.value===active) active.error=errorCode(error) }
   finally { if (dialog.value===active) active.busy=false }
 }
+function reviewImage(event: Event, action: 'check' | 'retry' | 'cancel') {
+  // A click from a previous checkout must never act on the new draft's image.
+  if (disposed || imageReviewBusy.value || !(event.currentTarget instanceof Node)
+    || !imageReview.value?.contains(event.currentTarget)) return
+  return images[action]()
+}
 async function imageSelected(event: Event) {
   const selected = imagePicker.value
   if (disposed || !selected?.input || selected.input !== event.currentTarget) return
@@ -496,13 +504,17 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
         </div></details>
         </template>
       </EditorToolbar>
-      <section v-if="images.state.busy || images.state.error || images.state.pending || images.state.unknown" class="feedback" :aria-busy="images.state.busy">
+      <section v-if="images.state.busy || images.state.error || images.state.pending || images.state.unknown" :key="'image-review-' + documentKey()" ref="imageReview" class="feedback" :aria-busy="imageReviewBusy">
         <p v-if="images.state.busy" role="status">{{ copy.importingImage }}</p>
         <p v-if="images.state.error" role="alert">{{ displayError(images.state.error) }} <small>{{ images.state.error }}</small></p>
         <template v-if="images.state.pending || images.state.unknown">
           <p>{{ copy.imagePending }}</p>
           <details v-if="images.state.pending"><summary>{{ copy.details }}</summary><code>{{ images.state.pending.operation_id }}</code><p>{{ images.state.pending.reference }}</p><code>{{ images.state.pending.hash }}</code><pre>{{ images.state.pending.content_after }}</pre></details>
-          <div class="button-row"><button class="quiet" :disabled="images.state.busy" @click="images.check">{{ copy.check }}</button><button v-if="images.state.pending" :disabled="images.state.busy" @click="images.retry">{{ copy.retryOriginal }}</button><button v-if="images.state.pending" class="quiet" :disabled="images.state.busy" @click="images.cancel">{{ copy.cancelOriginal }}</button></div>
+          <div class="button-row">
+            <button class="quiet" :disabled="imageReviewBusy" @click="reviewImage($event, 'check')">{{ copy.check }}</button>
+            <button v-if="images.state.pending" :disabled="imageReviewBusy" @click="reviewImage($event, 'retry')">{{ copy.retryOriginal }}</button>
+            <button v-if="images.state.pending" class="quiet" :disabled="imageReviewBusy" @click="reviewImage($event, 'cancel')">{{ copy.cancelOriginal }}</button>
+          </div>
         </template>
       </section>
       <section v-if="unavailableSaveTarget" class="feedback save-target-feedback" role="status">
