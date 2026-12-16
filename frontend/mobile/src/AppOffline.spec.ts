@@ -227,6 +227,14 @@ it.each(['width', 'composition'])('keeps unfinished %s input if a Canvas picker 
   expect(canvas.props('modelValue')).toBe(before.content)
   expect(draft).toEqual(before)
   expect(host.mobileRequest.mock.calls.some(([r]) => r.kind === 'prepare_canvas_image')).toBe(false)
+  if (kind === 'composition') {
+    expect(canvas.emitted('compositionEnd')).toBeUndefined()
+    field.element.value = '已确认'
+    await field.trigger('compositionend')
+    expect(canvas.emitted('compositionEnd')).toHaveLength(1)
+    expect(JSON.parse(String(canvas.props('modelValue'))).nodes[0].text).toBe('已确认')
+    expect(canvas.emitted('update:modelValue')).toHaveLength(1)
+  }
 })
 
 it('retains the selected node and later Canvas text across cancellation and a status recheck', async () => {

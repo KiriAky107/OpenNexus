@@ -215,6 +215,25 @@ it.each(['retry', 'cancel'] as const)('keeps the original operation on a foreign
   expect(h.image.state.pending).toBeNull()
 })
 
+it.each(['composition', 'invalid field', 'empty file'])('rejects a late picker without locking the Canvas for %s', async reason => {
+  const h = harness('normal', true)
+  await h.notes.openDraft('a')
+  h.image.bind()
+  if (reason === 'composition') h.notes.compositionStart()
+  h.replies.canInsertImage = () => reason !== 'invalid field'
+  const file = reason === 'empty file' ? new File([], 'empty.png') : h.file
+  const importing = h.image.importFile(file, { x: 10, y: 20 }, h.key, 1)
+  // A transient busy state makes the editor read-only before the rejection settles.
+  expect(h.image.state.busy).toBe(false)
+  await importing
+  expect(h.image.state.error).toBe(reason === 'empty file' ? 'MOBILE_IMAGE_TOO_LARGE'
+    : reason === 'composition' ? 'INPUT_COMPOSITION_ACTIVE' : 'CANVAS_EDITOR_CONTENT_CHANGED')
+  expect(h.notes.state.composing).toBe(reason === 'composition')
+  expect(h.calls.map(call => call.kind)).toEqual(['open_draft'])
+  expect(h.image.state.pending).toBeNull()
+  expect(h.image.state.unknown).toBe(false)
+})
+
 it.each(['selection', 'file read', 'prepare reply'])('guards pending Canvas fields during %s', async phase => {
   const h = harness('normal', true)
   await h.notes.openDraft('a'); h.image.bind()

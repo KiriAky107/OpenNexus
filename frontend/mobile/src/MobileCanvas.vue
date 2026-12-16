@@ -122,7 +122,12 @@ const nodeFieldKey=(key:string)=>key==='value'?activeNode.value?.type==='text'?'
 function propertyInput(key:string,event:Event,edge=false){field(event,edge?key:nodeFieldKey(key),edge,['x','y','width','height'].includes(key))}
 function propertyEnd(key:string,event:CompositionEvent,edge=false){endComposition(event,edge?key:nodeFieldKey(key),edge)}
 function locateNode(id:string){keyboardSelect(id);if(selected.value[0]!==id||composing.value||invalidFields.value.size||!gestures)return;const node=nodes.value.find(node=>node.id===id);if(node)gestures.viewport={zoom:Math.min(1.5,view.value.zoom),x:dimensions.value.width/2-(node.x+node.width/2)*Math.min(1.5,view.value.zoom),y:dimensions.value.height/2-(node.y+node.height/2)*Math.min(1.5,view.value.zoom)};revision.value++}
-function discardFields() { rawFields.value = Object.create(null); invalidFields.value.clear(); localError.value = '' }
+function discardFields() {
+  if (disposed || props.readOnly || composing.value) return
+  rawFields.value = Object.create(null)
+  invalidFields.value.clear()
+  localError.value = ''
+}
 const view = computed(() => { revision.value; return gestures?.viewport ?? { x: 0, y: 0, zoom: 1 } })
 const bounds = computed(() => ({ left: -view.value.x / view.value.zoom - 80, top: -view.value.y / view.value.zoom - 80,
   right: (dimensions.value.width - view.value.x) / view.value.zoom + 80, bottom: (dimensions.value.height - view.value.y) / view.value.zoom + 80 }))
@@ -258,7 +263,16 @@ function closeReference() {
 function confirmReference() {
   if (addType.value && addValue.value && add(addType.value, addValue.value)) closeReference()
 }
-function property() { cancel(); if (invalidFields.value.size) return; closeToolbar(); panel.value = !panel.value; batch = crypto.randomUUID() }
+function property() {
+  if (propertyEditPending.value || addType.value) return
+  cancel()
+  closeToolbar()
+  panel.value = !panel.value
+  batch = crypto.randomUUID()
+}
+function closeProperties() {
+  if (!propertyEditPending.value && !addType.value) panel.value = false
+}
 function keyboardSelect(id: string) {
   if (composing.value || invalidFields.value.size) return
   cancel(); selected.value = [id]; edgeId.value = ''; panel.value = true; batch = crypto.randomUUID()
@@ -453,10 +467,10 @@ defineExpose({ undo, redo, cancel, canInsertImage, source: () => model?.source ?
       </CanvasToolbar>
       </div>
       <p class="canvas-hint" role="status">{{ connecting ? copy.connectHelp : copy.hint }} <span v-if="hasSelection">{{ copy.selected }}: {{ selected.length || 1 }}</span></p>
-      <p v-if="feedback" role="alert">{{ feedback }} <button v-if="invalidFields.size" class="quiet" @click="discardFields">{{ copy.discardFields }}</button></p>
+      <p v-if="feedback" role="alert">{{ feedback }} <button v-if="invalidFields.size" class="quiet" :disabled="readOnly || composing" @click="discardFields">{{ copy.discardFields }}</button></p>
       <CanvasScene ref="scene" :nodes="visibleNodes" :node-lookup="sceneNodeLookup" :node-count="nodes.length" :edges="edges" :order="sceneOrder" :pan="{x:view.x,y:view.y}" :zoom="view.zoom" :selected="selected" :selected-edge="edgeId" :previews="scenePreviews" :read-only="Boolean(readOnly)" :label="copy.canvas" :empty-label="copy.empty" touch
         @pointerdown="down" @pointermove="move" @pointerup="up" @pointercancel="cancel" @lostpointercapture="lost" @node-pointer="down" @resize-pointer="down" @edge-pointer="down" @locate="keyboardSelect" @open="requestOpen" @select-edge="selectEdge" @image-error="imageError" />
-      <CanvasInspector v-if="panel" class="canvas-properties" :nodes="nodes" :edges="model?.document.edges ?? []" :selected="selected" :blocked="propertyEditPending || !!addType" :language="language" touch @close="panel=false" @locate="locateNode" @select-edge="selectEdge">
+      <CanvasInspector v-if="panel" class="canvas-properties" :nodes="nodes" :edges="model?.document.edges ?? []" :selected="selected" :blocked="propertyEditPending || !!addType" :language="language" touch @close="closeProperties" @locate="locateNode" @select-edge="selectEdge">
         <template #hint>{{ copy.hint }}</template>
         <CanvasProperties ref="propertyForm" :key="propertyOwner" :data-property-owner="propertyOwner"
           @input.capture="guardPropertyEvent" @change.capture="guardPropertyEvent"

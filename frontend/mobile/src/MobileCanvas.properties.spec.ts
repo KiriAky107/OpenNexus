@@ -187,6 +187,25 @@ it.each(['text', 'file'])('keeps a pending %s edit when a different field sends 
   } finally { wrapper.unmount() }
 })
 
+it('keeps the panel mounted if close arrives before composition has rendered', async () => {
+  const { wrapper, open, field, source } = multilineCanvas('text')
+  try {
+    await open()
+    const content = field()
+    const close = wrapper.get<HTMLButtonElement>('button[aria-label="Collapse right sidebar"]')
+    const started = content.trigger('compositionstart')
+    close.element.click()
+    await started
+    expect(field().element).toBe(content.element)
+    await content.setValue('输入中')
+    expect(wrapper.vm.source()).toBe(source)
+    await content.trigger('compositionend')
+    expect(JSON.parse(wrapper.vm.source()).nodes[0].text).toBe('输入中')
+    await close.trigger('click')
+    expect(wrapper.find('.canvas-properties').exists()).toBe(false)
+  } finally { wrapper.unmount() }
+})
+
 it('retains an independent label edit while node content is composing', async () => {
   const { wrapper, open, field, node, source } = multilineCanvas('text')
   try {

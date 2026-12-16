@@ -450,6 +450,51 @@ it.each(['success', 'failure'])('ignores a late Canvas reference request during 
   } finally { wrapper.unmount() }
 })
 
+it.each(['undo', 'discard'])('protects unfinished Canvas fields from %s during composition and persists only confirmed edits', async action => {
+  const navigation = canvasFiles()
+  const wrapper = mount(App)
+  try {
+    const url = await openCanvasField(wrapper)
+    const width = wrapper.get<HTMLInputElement>('input[aria-label="width"]')
+    const other = wrapper.get('.tree-node[aria-label="b.canvas"]')
+    const discard = () => button(wrapper, 'Discard unapplied property values')
+    const apply = () => action === 'undo'
+      ? wrapper.getComponent({ name: 'CanvasToolbar' }).vm.$emit('undo')
+      : discard().trigger('click')
+    await width.setValue('')
+    await url.trigger('compositionstart')
+    await url.setValue('https://example.org/预览')
+    await apply()
+    await flushPromises()
+    expect(width.element.value).toBe('')
+    expect(discard().element).toHaveProperty('disabled', true)
+    await wrapper.get('button[aria-label="Collapse right sidebar"]').trigger('click')
+    await other.trigger('click')
+    await flushPromises()
+    expect(url.element.value).toBe('https://example.org/预览')
+    expect(wrapper.find('.canvas-properties').exists()).toBe(true)
+    expect(host.mobileRequest.mock.calls.some(([r]) => r.kind === 'persist_draft')).toBe(false)
+    url.element.value = 'https://example.org/确认'
+    await url.trigger('compositionend')
+    await other.trigger('click')
+    await flushPromises()
+    expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'open_note')).toHaveLength(1)
+    await apply()
+    await flushPromises()
+    expect(width.element.value).toBe('180')
+    await wrapper.get('button[aria-label="Collapse right sidebar"]').trigger('click')
+    expect(wrapper.find('.canvas-properties').exists()).toBe(false)
+    await other.trigger('click')
+    await flushPromises()
+    const writes = host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'persist_draft')
+    expect(writes).toHaveLength(1)
+    expect(writes[0]![0]).toMatchObject({ draft_id: 'draft-a', edit_session: 'session-a', generation: 2 })
+    expect(JSON.parse(writes[0]![0].content).nodes[0]).toMatchObject({ width: 180, url: 'https://example.org/确认' })
+    navigation.complete()
+    await flushPromises()
+  } finally { wrapper.unmount() }
+})
+
 it('keeps unfinished Canvas properties when switching files from the sidebar', async () => {
   const navigation = canvasFiles()
   const wrapper = mount(App)

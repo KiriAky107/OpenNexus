@@ -167,14 +167,19 @@ export function createImageSession(notes: ReturnType<typeof createNoteSession>, 
   async function importFile(file: File, placement: ImageSelection, selectedKey: string, generation: number) {
     if (selectedKey !== key() || generation !== notes.state.generation) { state.error = 'MOBILE_EDITOR_CONTENT_CHANGED'; return }
     if (state.pending || state.unknown) { state.error = 'PENDING_IMAGE_REQUIRES_REVIEW'; return }
-    return perform(async active => {
+    if (state.busy) return
+    // A busy image session locks the editor and cancels any active IME preview.
+    // Reject stale picker results before acquiring that lock.
+    try {
       if (!file.size || file.size > 5 * 1024 * 1024) throw Error('MOBILE_IMAGE_TOO_LARGE')
+      requireReadyEditor()
+    } catch (error) { state.error = errorCode(error); return }
+    return perform(async active => {
       const stillSelected = () => {
         if (!active() || generation !== notes.state.generation) return false
         requireReadyEditor()
         return true
       }
-      requireReadyEditor()
       const selection = { ...placement }
       await notes.flush()
       if (!stillSelected()) return
