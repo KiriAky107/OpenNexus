@@ -203,6 +203,55 @@ describe('mobile editor persistence and request ownership', () => {
     expect(s.state.view?.draft.id).toBe('latest'); expect(s.state.content).toBe('current note'); expect(s.state.error).toBe('')
   })
 
+  it.each(['save', 'checkResult', 'retryOriginal', 'cancelOriginal'] as const)(
+    'does not queue %s behind save navigation or leave the next draft busy', async action => {
+      const target = deferred<DraftView>(), a = view(), b = view('b')
+      if (action !== 'save') a.pending_save = intent(a.draft, a.draft.content, 1)
+      const { s, rpc } = session(async request => {
+        if (request.kind === 'open_draft') return a
+        if (request.kind === 'open_note') return target.promise
+        throw Error('Unexpected request')
+      })
+      await s.openDraft('a')
+      const opening = s.openNote('b'); await tick()
+      const late = s[action]()
+      target.resolve(b)
+      await Promise.all([opening, late])
+      expect(rpc.mock.calls.map(([r]) => r.kind)).toEqual(['open_draft', 'open_note'])
+      expect(s.state.view?.draft.id).toBe('b')
+      expect(s.state.saving).toBe(false)
+      expect(s.state.error).toBe('')
+    },
+  )
+
+  it('finishes a delayed original save before save navigation and leaves the new receipt untouched', async () => {
+    const observed = deferred<SaveIntent>(), a = view(), b = view('b', 'second')
+    const first = intent(a.draft, a.draft.content, 1)
+    a.pending_save = first
+    b.pending_save = { ...intent(b.draft, b.draft.content, 1), operation_id: 'second-save' }
+    const { s, rpc } = session(async request => {
+      if (request.kind === 'open_draft') return a
+      if (request.kind === 'observe_save') return observed.promise
+      if (request.kind === 'cancel_save') return { ...first, state: 'cancelled' }
+      if (request.kind === 'draft_status') return { ...a, pending_save: null }
+      if (request.kind === 'open_note') return b
+      throw Error('Unexpected request')
+    })
+    await s.openDraft('a')
+    const cancelling = s.cancelOriginal(); await tick()
+    const opening = s.openNote('b'); await tick()
+    expect(rpc.mock.calls.map(([r]) => r.kind)).toEqual(['open_draft', 'observe_save'])
+    observed.resolve(first)
+    await Promise.all([cancelling, opening])
+    expect(rpc.mock.calls.slice(2).map(([r]) => r)).toEqual([
+      { kind: 'cancel_save', operation_id: first.operation_id },
+      { kind: 'draft_status', draft_id: 'a' }, { kind: 'open_note', file_id: 'b' },
+    ])
+    expect(s.state.pendingSave).toEqual(b.pending_save)
+    expect(s.state.content).toBe('second')
+    expect(s.state.saving).toBe(false)
+  })
+
   it('waits for the previous document draft acknowledgement before leaving it', async () => {
     const saved = deferred<Draft>(), a = view('a', 'a original')
     const { s, rpc } = session(async request => {

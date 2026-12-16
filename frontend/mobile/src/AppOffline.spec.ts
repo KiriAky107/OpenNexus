@@ -202,20 +202,35 @@ function pendingBoardImage(id: string): ImageIntent {
   }
 }
 
-async function startBoardSwitch(withImage: boolean) {
+function prepareBoardSave(id: string) {
+  draft = { ...draft, generation: 1, content: board(id) }
+  pending = {
+    operation_id: id, draft_id: draft.id, file_id: draft.file_id, generation: draft.generation,
+    path: draft.path, expected: draft.base_hash, content: draft.content, state: 'prepared', error: null,
+  }
+}
+
+async function startBoardSwitch(review: 'image' | 'save' | null) {
   doc.path = draft.path = 'board.canvas'
   doc.content = draft.content = board('first')
-  if (withImage) image = pendingBoardImage('first-image')
+  if (review === 'image') image = pendingBoardImage('first-image')
+  if (review === 'save') prepareBoardSave('first-save')
   const other = { ...doc, file_id: 'file-b', path: 'other.canvas', content: board('second') }
   let finish!: (success: boolean) => void
   const gate = new Promise<boolean>(resolve => { finish = resolve })
   host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
     if (request.kind === 'list_notes') return { items: [clone(doc), other], total: 2, directories: [], unsearched_large_notes: 0 }
+    if (request.kind === 'cancel_save') {
+      const result = { ...pending!, state: 'cancelled' }
+      pending = null
+      return result
+    }
     if (request.kind === 'open_note' && request.file_id === other.file_id) {
       if (!await gate) throw Error('FILE_NOT_FOUND')
       doc = other
       draft = { ...draft, id: 'draft-b', file_id: other.file_id, path: other.path, content: other.content, edit_session: 'lease-b' }
-      image = withImage ? pendingBoardImage('second-image') : null
+      image = review === 'image' ? pendingBoardImage('second-image') : null
+      if (review === 'save') prepareBoardSave('second-save')
       return snapshot()
     }
     return api(request)
@@ -229,7 +244,7 @@ async function startBoardSwitch(withImage: boolean) {
 }
 
 it('retains confirmed input and undo after a failed repeated Canvas switch', async () => {
-  const { switchToOther, finish } = await startBoardSwitch(false)
+  const { switchToOther, finish } = await startBoardSwitch(null)
   const field = await selectBoardText()
   await field.setValue('confirmed')
   await switchToOther(); await switchToOther()
@@ -247,7 +262,7 @@ it('retains confirmed input and undo after a failed repeated Canvas switch', asy
 
 it.each(['Check original result', 'Retry original content', 'Cancel original intent'])(
   'holds %s during a Canvas switch and restores review on failure', async label => {
-    const { switchToOther, finish } = await startBoardSwitch(true)
+    const { switchToOther, finish } = await startBoardSwitch('image')
     await switchToOther()
     const action = button(label)
     action.element.dispatchEvent(new MouseEvent('click', { bubbles: true }))
@@ -264,7 +279,7 @@ it.each(['Check original result', 'Retry original content', 'Cancel original int
 )
 
 it('ignores the old image review controls after a successful Canvas switch', async () => {
-  const { switchToOther, finish } = await startBoardSwitch(true)
+  const { switchToOther, finish } = await startBoardSwitch('image')
   const old = button('Cancel original intent')
   await switchToOther()
   finish(true); await flushPromises()
@@ -277,6 +292,47 @@ it('ignores the old image review controls after a successful Canvas switch', asy
   expect(host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind === 'cancel_image'))
     .toEqual([{ kind: 'cancel_image', operation_id: 'second-image' }])
 })
+
+it.each(['Check original result', 'Retry original content', 'Cancel original intent'])(
+  'holds %s during save navigation and restores the first Canvas on failure', async label => {
+    const { switchToOther, finish } = await startBoardSwitch('save')
+    const original = clone(draft)
+    await switchToOther()
+    const action = button(label)
+    action.element.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushPromises()
+    const disabled = action.attributes('disabled')
+    finish(false); await flushPromises()
+    expect(host.mobileRequest.mock.calls.some(([r]) => r.kind.endsWith('_save') || r.kind === 'draft_status')).toBe(false)
+    expect(disabled).toBeDefined()
+    expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(original.content)
+    expect(button(label).attributes('disabled')).toBeUndefined()
+    await button('Cancel original intent').trigger('click'); await flushPromises()
+    expect(host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind.endsWith('_save'))).toEqual([
+      { kind: 'observe_save', operation_id: 'first-save' }, { kind: 'cancel_save', operation_id: 'first-save' },
+    ])
+    expect(draft).toEqual(original)
+  },
+)
+
+it.each(['Retry original content', 'Cancel original intent'])(
+  'rejects a stale %s click after save navigation to another Canvas', async label => {
+    const { switchToOther, finish } = await startBoardSwitch('save')
+    const old = button(label)
+    await switchToOther()
+    finish(true); await flushPromises()
+    expect(wrapper!.text()).toContain('second-save')
+    old.element.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushPromises()
+    expect(host.mobileRequest.mock.calls.some(([r]) => r.kind.endsWith('_save'))).toBe(false)
+    expect(old.element).not.toBe(button(label).element)
+    await button('Retry original content').trigger('click'); await flushPromises()
+    expect(host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind.endsWith('_save'))).toEqual([
+      { kind: 'observe_save', operation_id: 'second-save' }, { kind: 'apply_save', operation_id: 'second-save' },
+    ])
+    expect(doc.content).toBe(board('second-save'))
+  },
+)
 
 it.each(['same', 'rotated'])('loads the new Canvas checkout with %s edit session keys and preserves its extensions', async lease => {
   doc.path = draft.path = 'board.canvas'

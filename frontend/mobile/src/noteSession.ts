@@ -195,7 +195,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   async function save() {
     if (state.composing) throw new Error('INPUT_COMPOSITION_ACTIVE')
     const c = capture()
-    if (!c || state.saving || state.saveRefreshError) return
+    if (!c || state.loading || state.saving || state.saveRefreshError) return
     if (state.pendingSave || state.unknownSave) throw new Error('PENDING_SAVE_REQUIRES_REVIEW')
     if (state.generation === state.savedGeneration && state.view?.draft.file_id) return
     stopTimer(); state.saving = true; clearError()
@@ -238,7 +238,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     })
   }
   async function checkResult() {
-    const c = capture(); if (!c) return
+    const c = capture(); if (!c || state.loading || state.saving) return
     const owner = feedback
     return enqueue(async () => {
       const recoveringSavedView = Boolean(state.saveRefreshError)
@@ -269,7 +269,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   }
   async function original(action: 'apply_save' | 'cancel_save') {
     const c = capture(), pending = state.pendingSave
-    if (!c || !pending || state.saving) return
+    if (!c || !pending || state.loading || state.saving) return
     const frozen = { ...pending }, id = frozen.operation_id
     state.saving = true; clearError()
     const owner = feedback

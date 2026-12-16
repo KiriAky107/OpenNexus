@@ -134,6 +134,8 @@ async function openTreeNode(node: FileNode) {
     if (revision === inspectionRevision && !session.state.error && session.state.view?.draft.file_id === entry.file_id) closePanels()
   }
 }
+const saveReview = ref<HTMLElement>(), saveRefresh = ref<HTMLElement>()
+const saveBusy = computed(() => session.state.loading || session.state.saving)
 const saveNeedsReview = computed(() => Boolean(session.state.pendingSave || session.state.unknownSave))
 const pendingSaveError = computed(() => session.state.pendingSave?.error)
 const displayError = (code: string) => errorText(code, language.value)
@@ -240,7 +242,7 @@ async function changeEditorMode(mode: string) {
   preview.value=false;editorMode.value=mode as 'source'|'wysiwyg'
 }
 async function save() {
-  if (unavailableSaveTarget.value) return
+  if (saveBusy.value || unavailableSaveTarget.value) return
   await runEditor(async () => { await session.save(); await load() })
 }
 function undo() { if (isCanvas.value) canvas.value?.undo(); else editor.value?.undo() }
@@ -288,10 +290,16 @@ async function openReviewedLink() {
   } catch (error) { if (dialog.value===active) active.error=errorCode(error) }
   finally { if (dialog.value===active) active.busy=false }
 }
+// Only the controls that displayed this receipt can act on it.
+function currentReview(event: Event, panel?: HTMLElement) {
+  return !disposed && event.currentTarget instanceof Node && panel?.contains(event.currentTarget)
+}
+function reviewSave(event: Event, action: 'checkResult' | 'retryOriginal' | 'cancelOriginal') {
+  if (saveBusy.value || !currentReview(event, saveReview.value)) return
+  return runEditor(session[action])
+}
 function reviewImage(event: Event, action: 'check' | 'retry' | 'cancel') {
-  // A click from a previous checkout must never act on the new draft's image.
-  if (disposed || imageReviewBusy.value || !(event.currentTarget instanceof Node)
-    || !imageReview.value?.contains(event.currentTarget)) return
+  if (imageReviewBusy.value || !currentReview(event, imageReview.value)) return
   return images[action]()
 }
 async function imageSelected(event: Event) {
@@ -488,7 +496,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
     </main>
 
     <main v-else-if="session.state.view" class="editor-page" :aria-busy="session.state.loading">
-      <EditorToolbar touch :modes="isCanvas ? [] : [{id:'wysiwyg',label:t('写作','Writing')},{id:'source',label:t('源码','Source')}]" :mode="editorMode" @mode="changeEditorMode" :status-text="status" :status-kind="session.state.unknownSave ? 'conflict' : dirty ? 'dirty' : 'saved'" :save-label="session.state.saving ? copy.saving : copy.save" :can-save="!navigationBusy && !unavailableSaveTarget && dirty && !session.state.saving && !session.state.composing && !saveNeedsReview && !session.state.saveRefreshError && !imageBlocked && !canvasFieldsPending" @save="save">
+      <EditorToolbar touch :modes="isCanvas ? [] : [{id:'wysiwyg',label:t('写作','Writing')},{id:'source',label:t('源码','Source')}]" :mode="editorMode" @mode="changeEditorMode" :status-text="status" :status-kind="session.state.unknownSave ? 'conflict' : dirty ? 'dirty' : 'saved'" :save-label="session.state.saving ? copy.saving : copy.save" :can-save="!navigationBusy && !unavailableSaveTarget && dirty && !saveBusy && !session.state.composing && !saveNeedsReview && !session.state.saveRefreshError && !imageBlocked && !canvasFieldsPending" @save="save">
         <template #actions>
         <button class="button-secondary" :disabled="preview || session.state.composing || Boolean(dialog) || imageBlocked" @click="undo">{{ copy.undo }}</button>
         <button class="button-secondary" :disabled="preview || session.state.composing || Boolean(dialog) || imageBlocked" @click="redo">{{ copy.redo }}</button>
@@ -525,20 +533,21 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
         <p>{{ displayError(session.state.error) }}</p><small>{{ session.state.error }}</small>
         <div class="button-row"><button class="quiet" @click="runEditor(session.flush)">{{ copy.retryDraft }}</button><button v-if="!unavailableSaveTarget" class="quiet" @click="openPath('copy')">{{ copy.copy }}</button></div>
       </section>
-      <section v-if="session.state.saveRefreshError" class="feedback" role="alert">
+      <section v-if="session.state.saveRefreshError" :key="'save-refresh-' + documentKey()" ref="saveRefresh" class="feedback" role="alert">
         <p>{{ copy.savedRefreshFailed }} <small>{{ session.state.saveRefreshError }}</small></p>
-        <button class="quiet" @click="runEditor(session.checkResult)">{{ copy.refreshSavedNote }}</button>
+        <button class="quiet" :disabled="saveBusy" @click="currentReview($event, saveRefresh) && runEditor(session.checkResult)">{{ copy.refreshSavedNote }}</button>
       </section>
-      <section v-if="saveNeedsReview" class="feedback">
+      <section v-if="saveNeedsReview" :key="'save-review-' + documentKey() + '-' + (session.state.pendingSave?.operation_id ?? '')"
+        ref="saveReview" class="feedback" :aria-busy="saveBusy">
         <p>{{ copy.resultPending }}</p>
         <p v-if="pendingSaveError && pendingSaveError !== session.state.error" role="alert">
           {{ displayError(pendingSaveError) }} <small>{{ pendingSaveError }}</small>
         </p>
         <details v-if="session.state.pendingSave"><summary>{{ copy.details }}</summary><code>{{ session.state.pendingSave.operation_id }}</code><pre>{{ session.state.pendingSave.content }}</pre></details>
         <div class="button-row">
-          <button class="quiet" :disabled="session.state.saving" @click="runEditor(session.checkResult)">{{ copy.check }}</button>
-          <button v-if="session.state.pendingSave" :disabled="session.state.saving" @click="runEditor(session.retryOriginal)">{{ copy.retryOriginal }}</button>
-          <button v-if="session.state.pendingSave" class="quiet" :disabled="session.state.saving" @click="runEditor(session.cancelOriginal)">{{ copy.cancelOriginal }}</button>
+          <button class="quiet" :disabled="saveBusy" @click="reviewSave($event, 'checkResult')">{{ copy.check }}</button>
+          <button v-if="session.state.pendingSave" :disabled="saveBusy" @click="reviewSave($event, 'retryOriginal')">{{ copy.retryOriginal }}</button>
+          <button v-if="session.state.pendingSave" class="quiet" :disabled="saveBusy" @click="reviewSave($event, 'cancelOriginal')">{{ copy.cancelOriginal }}</button>
         </div>
       </section>
       <details v-if="session.state.error === 'REVISION_CONFLICT' && current" class="feedback"><summary>{{ copy.currentVersion }}</summary><pre>{{ current.content }}</pre><button class="quiet" @click="openPath('copy')">{{ copy.copy }}</button></details>
