@@ -175,6 +175,76 @@ it('checks and discards only the local draft while leaving saved note bytes unch
   expect(actions.includes('apply_save')).toBe(false)
 })
 
+async function openBoard() {
+  await wrapper!.get('.tree-node[aria-label="board.canvas"]').trigger('click')
+  await flushPromises()
+}
+
+async function selectBoardText() {
+  await wrapper!.get('[data-node-id="a"]').trigger('keydown', { key: 'Enter' })
+  return wrapper!.get<HTMLTextAreaElement>('.canvas-properties textarea')
+}
+
+function board(text: string) {
+  return JSON.stringify({
+    nodes: [{ id: 'a', type: 'text', x: 0, y: 0, width: 150, height: 100, text, vendor: { label: text } }],
+    edges: [], vendorRoot: [text],
+  })
+}
+
+it.each(['same', 'rotated'])('loads the new Canvas checkout with %s edit session keys and preserves its extensions', async lease => {
+  doc.path = draft.path = 'board.canvas'
+  doc.content = draft.content = board('before')
+  await start(); await openBoard()
+  const old = await selectBoardText()
+  if (lease === 'rotated') draft.edit_session = 'lease-b'
+  const fresh = board('new\r\ntext')
+  doc.content = draft.content = fresh
+  await openBoard()
+  expect(wrapper!.find('.canvas-properties textarea').exists()).toBe(false)
+  await old.setValue('late')
+  const current = await selectBoardText()
+  expect(current.element.value.replace(/\r\n/g, '\n')).toBe('new\ntext')
+  expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(fresh)
+  await current.setValue('updated')
+  const expected = JSON.parse(fresh)
+  expected.nodes[0].text = 'updated'
+  expect(JSON.parse(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue'))).toEqual(expected)
+})
+
+it('keeps flushed edits but drops the previous undo stack on Canvas checkout', async () => {
+  doc.path = draft.path = 'board.canvas'
+  doc.content = draft.content = board('before')
+  await start(); await openBoard()
+  const text = await selectBoardText()
+  await text.setValue('kept')
+  await openBoard()
+  expect(JSON.parse(draft.content).nodes[0].text).toBe('kept')
+  await button('Undo').trigger('click'); await flushPromises()
+  expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(draft.content)
+  expect(doc.content).toBe(board('before'))
+})
+
+it('binds the pending image from a second Canvas checkout even with identical draft keys', async () => {
+  doc.path = draft.path = 'board.canvas'
+  doc.content = draft.content = '{"nodes":[],"edges":[]}'
+  await start(); await openBoard()
+  image = {
+    operation_id: 'reopened', draft_id: draft.id, path: draft.path, generation: draft.generation,
+    asset_path: imagePath, reference: imagePath, hash: imageHash, size: 9, state: 'prepared', error: null,
+    content_before: draft.content, content_after: JSON.stringify({
+      nodes: [{ id: 'img', type: 'file', file: imagePath, x: 10, y: 20, width: 320, height: 240 }], edges: [],
+    }),
+  }
+  await openBoard()
+  expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('readOnly')).toBe(true)
+  expect(wrapper!.text()).toContain('reopened')
+  await button('Cancel original intent').trigger('click'); await flushPromises()
+  expect(host.mobileRequest.mock.calls.map(([r]) => r).filter(r => ['apply_image', 'cancel_image', 'persist_draft'].includes(r.kind)))
+    .toEqual([{ kind: 'cancel_image', operation_id: 'reopened' }])
+  expect(draft.content).toBe(doc.content)
+})
+
 it('applies one reviewed Canvas image after reopening with no unfinished fields', async () => {
   doc.path = draft.path = 'board.canvas'
   doc.content = draft.content = '{"nodes":[],"edges":[]}'

@@ -86,7 +86,8 @@ const unavailableSaveTarget = computed(() => {
   const target = view.current
   return target !== null && (target.file_id !== view.draft.file_id || target.path !== view.draft.path)
 })
-const documentKey = () => session.state.view ? `${session.state.view.draft.id}:${session.state.view.draft.edit_session}` : ''
+const documentKey = () => session.state.view ? session.viewEpoch : 0
+const draftKey = () => session.state.view ? `${session.state.view.draft.id}:${session.state.view.draft.edit_session}` : ''
 watch(documentKey, () => { images.bind(); imagePicker.value = undefined; preview.value = false; canvasFieldsPending.value = false })
 // Reopening a draft can return the same ID, session and generation.
 watch(() => session.state.loading || navigationBusy.value, busy => {
@@ -247,7 +248,7 @@ async function selectImage() {
   const selection = isCanvas.value ? canvas.value?.imagePosition() : editor.value?.selection()
   if (!selection) return
   // Each request gets a separate file input. A late change must not consume a newer selection.
-  const picker: ImagePicker = { id: Symbol(), key: documentKey(), generation: session.state.generation, selection }
+  const picker: ImagePicker = { id: Symbol(), key: draftKey(), generation: session.state.generation, selection }
   imagePicker.value = picker
   if (fileActions.value) fileActions.value.open = false
   editor.value?.blur()

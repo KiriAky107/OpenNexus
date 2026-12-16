@@ -1,4 +1,4 @@
-import { reactive } from 'vue'
+import { reactive, ref } from 'vue'
 import { rebaseImportedImages } from './mobileMarkdown'
 import { mobileRequest } from './native'
 import type { Draft, DraftView, ImageIntent, NativeRequest, SaveIntent } from './types'
@@ -33,7 +33,9 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     loading: false, saving: false, persisting: false, composing: false, error: '',
     pendingSave: null as SaveIntent | null, unknownSave: false, saveRefreshError: '',
   })
-  let epoch = 0, navigation = 0, disposed = false
+  // A new checkout owns a fresh editor even if the host reuses its draft keys.
+  const epoch = ref(0)
+  let navigation = 0, disposed = false
   let feedback = 0
   // Keep the clicked version until a lost prepare response is reconciled, even after later edits.
   let unconfirmedPrepare: SavePayload | null = null
@@ -52,11 +54,11 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   }
   function capture(): Capture | null {
     const draft = state.view?.draft
-    return draft ? { epoch, id: draft.id, session: draft.edit_session, path: draft.path, generation: state.generation, content: state.content } : null
+    return draft ? { epoch: epoch.value, id: draft.id, session: draft.edit_session, path: draft.path, generation: state.generation, content: state.content } : null
   }
   function current(c: Capture): boolean {
     const view = state.view
-    return !disposed && Boolean(view && c.epoch === epoch && c.id === view.draft.id && c.session === view.draft.edit_session)
+    return !disposed && Boolean(view && c.epoch === epoch.value && c.id === view.draft.id && c.session === view.draft.edit_session)
   }
   // A draft receipt confirms the captured edit only. Navigation can outlive that edit.
   function requireUnchanged(c: Capture | null) {
@@ -71,7 +73,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   function fail(c: Capture, error: unknown) { if (current(c)) reportError(errorCode(error)) }
   function stopTimer() { if (timer) { clearTimeout(timer); timer = undefined } }
   function applyView(view: DraftView) {
-    epoch++
+    epoch.value++
     unconfirmedPrepare = null
     state.view = view; state.content = view.draft.content; state.generation = view.draft.generation
     rememberDraft(view.draft.generation, view.draft.content)
@@ -319,7 +321,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   function clearView() {
     stopTimer()
     unconfirmedPrepare = null
-    navigation++; epoch++; state.loading = false; state.view = null; state.content = ''; persistedContent = ''; clearError()
+    navigation++; epoch.value++; state.loading = false; state.view = null; state.content = ''; persistedContent = ''; clearError()
   }
   function reviewDiscard() {
     const c = capture(), draft = state.view?.draft
@@ -386,8 +388,9 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     } catch (error) { fail(c, error); throw error }
     finally { if (!disposed && request === navigation) state.loading = false }
   }
-  function dispose() { disposed = true; navigation++; epoch++; stopTimer() }
+  function dispose() { disposed = true; navigation++; epoch.value++; stopTimer() }
   return {
+    get viewEpoch() { return epoch.value },
     state, edit, flush, save, checkResult, acceptImage, close, reviewDiscard, copy, dispose, clearError, reportError,
     openNote: (file_id: string) => open(() => rpc<DraftView>({ kind: 'open_note', file_id })),
     openDraft: (draft_id: string) => open(() => rpc<DraftView>({ kind: 'open_draft', draft_id })),
