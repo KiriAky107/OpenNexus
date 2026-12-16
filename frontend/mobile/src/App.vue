@@ -135,7 +135,7 @@ async function openTreeNode(node: FileNode) {
   }
 }
 const saveReview = ref<HTMLElement>(), saveRefresh = ref<HTMLElement>()
-const saveBusy = computed(() => session.state.loading || session.state.saving)
+const saveBusy = computed(session.saveBusy)
 const saveNeedsReview = computed(() => Boolean(session.state.pendingSave || session.state.unknownSave))
 const pendingSaveError = computed(() => session.state.pendingSave?.error)
 const displayError = (code: string) => errorText(code, language.value)
@@ -431,7 +431,7 @@ async function inspect(operation: PendingOperation) {
     }
   } catch (error) { if (active()) listError.value = errorCode(error) }
 }
-const discardBlocked = computed(() => session.state.saving || session.state.loading || session.state.composing
+const discardBlocked = computed(() => saveBusy.value || session.state.composing
   || Boolean(session.state.saveRefreshError) || saveNeedsReview.value || canvasFieldsPending.value
   || imageBlocked.value || actionBusy.value || navigationBusy.value)
 function reviewDiscard() {

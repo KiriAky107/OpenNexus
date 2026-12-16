@@ -211,6 +211,40 @@ it.each([
   } finally { session.dispose() }
 })
 
+it.each(['checkResult', 'retryOriginal', 'cancelOriginal'] as const)(
+  'does not queue %s behind a pending Canvas status check that returns another ID', async action => {
+    const { session, calls, started, complete } = await checkingCanvas()
+    try {
+      const checking = session.checkResult()
+      const overlap = session[action]()
+      await started
+      session.edit(latest)
+      complete({ ...pendingView, pending_save: { ...original, operation_id: 'other' } })
+      const results = await Promise.allSettled([checking, overlap])
+      expect(calls.map(r => r.kind)).toEqual(['open_draft', 'draft_status'])
+      expect(results.map(r => r.status)).toEqual(['rejected', 'fulfilled'])
+      expect(session.state).toMatchObject({
+        error: 'MOBILE_EDITOR_CONTENT_CHANGED', pendingSave: original, unknownSave: true, content: latest,
+      })
+      await session.flush()
+      expect(calls.at(-1)).toMatchObject({ kind: 'persist_draft', content: latest, generation: 3 })
+    } finally { session.dispose() }
+  },
+)
+
+it('does not start a fresh save behind a pending Canvas status check', async () => {
+  const { session, calls, started, complete } = await checkingCanvas({ ...pendingView, pending_save: null })
+  try {
+    const checking = session.checkResult()
+    await started
+    const saving = session.save()
+    complete({ ...pendingView, pending_save: null })
+    await Promise.all([checking, saving])
+    expect(calls.map(r => r.kind)).toEqual(['open_draft', 'draft_status'])
+    expect(session.state.savedGeneration).toBe(1)
+  } finally { session.dispose() }
+})
+
 it('keeps the unknown save ID when Canvas status omits it without confirming the generation', async () => {
   const { session, complete } = await checkingCanvas()
   try {

@@ -30,7 +30,7 @@ function requireSaveReceipt(result: SaveIntent, frozen: SavePayload, states: Sav
 export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   const state = reactive({
     view: null as DraftView | null, content: '', generation: 0, persistedGeneration: 0, savedGeneration: 0,
-    loading: false, saving: false, persisting: false, composing: false, error: '',
+    loading: false, saving: false, checkingSave: false, persisting: false, composing: false, error: '',
     pendingSave: null as SaveIntent | null, unknownSave: false, saveRefreshError: '',
   })
   // A new checkout owns a fresh editor even if the host reuses its draft keys.
@@ -192,10 +192,11 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       if (current(c)) state.saveRefreshError = errorCode(error)
     }
   }
+  function saveBusy() { return state.loading || state.saving || state.checkingSave }
   async function save() {
     if (state.composing) throw new Error('INPUT_COMPOSITION_ACTIVE')
     const c = capture()
-    if (!c || state.loading || state.saving || state.saveRefreshError) return
+    if (!c || saveBusy() || state.saveRefreshError) return
     if (state.pendingSave || state.unknownSave) throw new Error('PENDING_SAVE_REQUIRES_REVIEW')
     if (state.generation === state.savedGeneration && state.view?.draft.file_id) return
     stopTimer(); state.saving = true; clearError()
@@ -238,18 +239,21 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     })
   }
   async function checkResult() {
-    const c = capture(); if (!c || state.loading || state.saving) return
+    const c = capture(); if (!c || saveBusy()) return
+    // Block overlapping decisions before enqueueing the read, without blocking typing or draft writes.
+    state.checkingSave = true
     const owner = feedback
     return enqueue(async () => {
       const recoveringSavedView = Boolean(state.saveRefreshError)
       try {
+        if (!current(c)) return
         await refresh(c)
         if (current(c) && feedback === owner && !recoveringSavedView) clearError()
       } catch (error) {
         if (current(c) && recoveringSavedView) state.saveRefreshError = errorCode(error)
         else if (feedback === owner || !state.error) fail(c, error)
         throw error
-      }
+      } finally { state.checkingSave = false }
     })
   }
   async function acceptImage(intent: ImageIntent, updateEditor: () => boolean) {
@@ -269,7 +273,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   }
   async function original(action: 'apply_save' | 'cancel_save') {
     const c = capture(), pending = state.pendingSave
-    if (!c || !pending || state.loading || state.saving) return
+    if (!c || !pending || saveBusy()) return
     const frozen = { ...pending }, id = frozen.operation_id
     state.saving = true; clearError()
     const owner = feedback
@@ -333,7 +337,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       consumed = true
       function checkReview() {
         requireUnchanged(c)
-        if (!active() || navigation !== revision || state.loading || state.saving || state.saveRefreshError
+        if (!active() || navigation !== revision || saveBusy() || state.saveRefreshError
           || state.savedGeneration !== saved || state.view?.draft.base_hash !== base || state.view?.draft.file_id !== file) {
           throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
         }
@@ -391,7 +395,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   function dispose() { disposed = true; navigation++; epoch.value++; stopTimer() }
   return {
     get viewEpoch() { return epoch.value },
-    state, edit, flush, save, checkResult, acceptImage, close, reviewDiscard, copy, dispose, clearError, reportError,
+    state, edit, flush, save, saveBusy, checkResult, acceptImage, close, reviewDiscard, copy, dispose, clearError, reportError,
     openNote: (file_id: string) => open(() => rpc<DraftView>({ kind: 'open_note', file_id })),
     openDraft: (draft_id: string) => open(() => rpc<DraftView>({ kind: 'open_draft', draft_id })),
     create: (path: string) => open(() => rpc<DraftView>({ kind: 'create_draft', path })),

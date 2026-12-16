@@ -334,6 +334,62 @@ it.each(['Retry original content', 'Cancel original intent'])(
   },
 )
 
+it.each(['prepared', 'committed', 'rejected', 'interrupted'])(
+  'protects later edits and ignores overlapping clicks during a pending Canvas status check (%s)', async outcome => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = draft.content = board('saved')
+    prepareBoardSave('review-save')
+    await start(); await openBoard()
+    let finish!: () => void
+    const gate = new Promise<void>(resolve => { finish = resolve })
+    let firstCheck = true
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'draft_status' && firstCheck) {
+        firstCheck = false
+        await gate
+        if (outcome === 'interrupted') throw Error('MOBILE_HOST_INTERRUPTED')
+      }
+      if (request.kind === 'observe_save' && outcome === 'rejected') {
+        const result = { ...pending!, state: 'rejected', error: 'REVISION_CONFLICT' }
+        pending = null
+        return result
+      }
+      return api(request)
+    })
+    await button('Check original result').trigger('click'); await flushPromises()
+    const controls = ['Check original result', 'Retry original content', 'Cancel original intent'].map(button)
+    const disabled = controls.map(control => control.attributes('disabled') !== undefined)
+    const text = await selectBoardText()
+    await text.setValue('later edit')
+    for (const control of controls) control.element.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    if (outcome === 'committed') {
+      doc = { ...doc, content: draft.content, hash: 'b'.repeat(64), revision: 2 }
+      draft = { ...draft, saved_generation: draft.generation, base_hash: doc.hash }
+      pending = null
+    }
+    finish(); await flushPromises()
+    const requests = () => host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind.endsWith('_save') || r.kind === 'draft_status')
+    expect(requests()).toEqual([{ kind: 'draft_status', draft_id: 'draft-a' }])
+    expect(disabled).toEqual([true, true, true])
+    if (outcome === 'committed') {
+      expect(wrapper!.text()).not.toContain('Retry original content')
+      expect(button('Save').attributes('disabled')).toBeUndefined()
+    } else {
+      if (outcome === 'interrupted') expect(wrapper!.text()).toContain('MOBILE_HOST_INTERRUPTED')
+      expect(button('Retry original content').attributes('disabled')).toBeUndefined()
+      await button('Retry original content').trigger('click'); await flushPromises()
+      expect(requests().slice(1)).toEqual([
+        { kind: 'observe_save', operation_id: 'review-save' },
+        ...(outcome === 'rejected' ? [] : [{ kind: 'apply_save', operation_id: 'review-save' }]),
+        { kind: 'draft_status', draft_id: 'draft-a' },
+      ])
+      if (outcome === 'rejected') expect(wrapper!.text()).toContain('REVISION_CONFLICT')
+    }
+    expect(doc.content).toBe(board(outcome === 'rejected' ? 'saved' : 'review-save'))
+    expect(wrapper!.get<HTMLTextAreaElement>('.canvas-properties textarea').element.value).toBe('later edit')
+  },
+)
+
 it.each(['same', 'rotated'])('loads the new Canvas checkout with %s edit session keys and preserves its extensions', async lease => {
   doc.path = draft.path = 'board.canvas'
   doc.content = draft.content = board('before')
