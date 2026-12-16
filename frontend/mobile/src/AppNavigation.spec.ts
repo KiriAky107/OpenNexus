@@ -475,6 +475,42 @@ it('keeps unfinished Canvas properties when switching files from the sidebar', a
   } finally { wrapper.unmount() }
 })
 
+it.each([true, false])('waits for both Canvas fields before switching files (URL first %s)', async urlFirst => {
+  const navigation = canvasFiles()
+  const wrapper = mount(App)
+  try {
+    const url = await openCanvasField(wrapper)
+    const label = wrapper.get<HTMLInputElement>('.canvas-properties input[aria-label="Label"]')
+    const canvas = wrapper.getComponent({ name: 'MobileCanvas' })
+    const other = wrapper.get('.tree-node[aria-label="b.canvas"]')
+    await url.trigger('compositionstart')
+    await url.setValue('https://example.org/文档')
+    await url.trigger('blur')
+    await label.trigger('focus')
+    await label.trigger('compositionstart')
+    await label.setValue('新标签')
+    const first = urlFirst ? url : label
+    const last = urlFirst ? label : url
+    await first.trigger('compositionend')
+    await other.trigger('click')
+    await flushPromises()
+    expect(canvas.emitted('compositionEnd')).toBeUndefined()
+    expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'open_note')).toHaveLength(1)
+    expect(host.mobileRequest.mock.calls.some(([r]) => r.kind === 'persist_draft')).toBe(false)
+    await last.trigger('compositionend')
+    await other.trigger('click')
+    await flushPromises()
+    expect(canvas.emitted('compositionStart')).toHaveLength(1)
+    expect(canvas.emitted('compositionEnd')).toHaveLength(1)
+    const writes = host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'persist_draft')
+    expect(writes).toHaveLength(1)
+    expect(writes[0]![0]).toMatchObject({ draft_id: 'draft-a', edit_session: 'session-a', generation: 3 })
+    expect(JSON.parse(writes[0]![0].content).nodes[0]).toMatchObject({ label: '新标签', url: 'https://example.org/文档' })
+    navigation.complete()
+    await flushPromises()
+  } finally { wrapper.unmount() }
+})
+
 it('keeps the same Canvas during composition when switching files from the sidebar', async () => {
   const navigation = canvasFiles()
   const wrapper = mount(App)

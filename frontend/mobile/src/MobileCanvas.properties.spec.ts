@@ -163,6 +163,83 @@ it.each(['text', 'group'])('keeps multiline node %s endings through local edits,
   } finally { wrapper.unmount() }
 })
 
+it.each(['text', 'file'])('keeps a pending %s edit when a different field sends a late end', async type => {
+  const wrapper = mount(MobileCanvas, { props: { modelValue: original, language: 'en' } })
+  try {
+    await wrapper.get('[data-node="text"]').trigger('keydown.enter')
+    if (type === 'file') await wrapper.get('[data-list-node-id="file"]').trigger('click')
+    const other = wrapper.get<HTMLTextAreaElement>('.node-properties textarea')
+    const before = other.element.value
+    const field = wrapper.get<HTMLInputElement>(type === 'text' ? 'input[aria-label="Label"]' : 'input[placeholder="#heading"]')
+    await field.trigger('compositionstart')
+    await field.setValue('#中文')
+    other.element.value = 'stale.md'
+    await other.trigger('compositionend')
+    expect(other.element.value).toBe(before)
+    expect(wrapper.emitted('compositionEnd')).toBeUndefined()
+    expect(wrapper.vm.source()).toBe(original)
+    await field.trigger('compositionend')
+    expect(wrapper.emitted('compositionEnd')).toHaveLength(1)
+    const data = JSON.parse(original)
+    if (type === 'text') data.nodes[1].label = '#中文'
+    else data.nodes[2].subpath = '#中文'
+    expect(JSON.parse(wrapper.vm.source())).toEqual(data)
+  } finally { wrapper.unmount() }
+})
+
+it('retains an independent label edit while node content is composing', async () => {
+  const { wrapper, open, field, node, source } = multilineCanvas('text')
+  try {
+    await open()
+    const content = field()
+    const label = wrapper.get<HTMLInputElement>('input[aria-label="Label"]')
+    await content.trigger('compositionstart')
+    await content.setValue('待确认')
+    await content.trigger('blur')
+    await label.trigger('focus')
+    await label.setValue('Label B')
+    await wrapper.setProps({ language: 'zh-CN' })
+    expect(content.element.value).toBe('待确认')
+    expect(label.element.value).toBe('Label B')
+    expect(JSON.parse(wrapper.vm.source()).nodes[0]).toEqual({ ...node, label: 'Label B' })
+    await content.trigger('compositionend')
+    expect(JSON.parse(wrapper.vm.source()).nodes[0]).toEqual({ ...node, label: 'Label B', text: '待确认' })
+    wrapper.vm.undo()
+    expect(wrapper.vm.source()).toBe(source)
+  } finally { wrapper.unmount() }
+})
+
+it('drops pending previews across a lock without losing committed or invalid fields', async () => {
+  const { wrapper, open, field, node } = multilineCanvas('text')
+  try {
+    await open()
+    const content = field()
+    const label = wrapper.get<HTMLInputElement>('input[aria-label="Label"]')
+    const width = wrapper.get<HTMLInputElement>('input[aria-label="width"]')
+    await label.setValue('accepted')
+    await width.setValue('')
+    await label.trigger('compositionstart')
+    await label.setValue('未确认')
+    await content.trigger('compositionstart')
+    await content.setValue('未完成')
+    await wrapper.setProps({ readOnly: true })
+    await wrapper.setProps({ readOnly: false })
+    label.element.value = 'late label'
+    label.element.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true }))
+    expect(label.element.value).toBe('accepted')
+    await label.trigger('compositionend')
+    content.element.value = 'late text'
+    await content.trigger('compositionend')
+    expect(label.element.value).toBe('accepted')
+    expect(content.element.value).toBe(multiline.replace(/\r\n?/g, '\n'))
+    expect(width.element.value).toBe('')
+    expect(wrapper.vm.canInsertImage()).toBe(false)
+    expect(JSON.parse(wrapper.vm.source()).nodes[0]).toEqual({ ...node, label: 'accepted' })
+    expect(wrapper.emitted('compositionEnd')).toHaveLength(1)
+    expect(wrapper.emitted('update:modelValue')).toHaveLength(1)
+  } finally { wrapper.unmount() }
+})
+
 it('ignores late composition events from a previous selection during Chinese input', async () => {
   const wrapper = mount(MobileCanvas, { props: { modelValue: original, language: 'en' } })
   try {

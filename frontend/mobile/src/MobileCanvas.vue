@@ -26,7 +26,9 @@ const repairText = computed(() => textareaDisplay(repairValue.value))
 const repairPanel = ref<HTMLElement>(), repairComposition = ref<string>()
 let repairSequence = 0
 const copy = computed(() => canvasText(props.language))
-const propertyPreview = ref<{ owner: string; value: string }>()
+// Focus can move to another field before the first IME sends its final event.
+const composingControls = new Set<EventTarget>()
+const propertyPreviews = ref(new Map<string, string>())
 const rawFields = ref<Record<string, string>>(Object.create(null)), invalidFields = ref(new Set<string>())
 const feedback = computed(() => localError.value || invalidFields.value.size ? copy.value.invalidValue : '')
 let model: CanvasModel | undefined, gestures: CanvasGestures | undefined, geometry: CanvasGeometry | undefined
@@ -71,7 +73,7 @@ const activeNode = computed(() => selected.value.length === 1 ? nodes.value.find
 const activeEdge = computed(() => { revision.value; return model?.document.edges.find(edge => edge.id === edgeId.value) })
 const propertyForm = ref<InstanceType<typeof CanvasProperties>>()
 const propertyOwner = computed(() => JSON.stringify([activeNode.value?.id, activeEdge.value?.id]))
-watch(propertyOwner, () => { propertyPreview.value = undefined; rawFields.value = Object.create(null); invalidFields.value.clear(); batch = crypto.randomUUID() })
+watch(propertyOwner, () => { cancelPropertyCompositions(); rawFields.value = Object.create(null); invalidFields.value.clear(); batch = crypto.randomUUID() })
 
 function guardPropertyEvent(event: Event) {
   // The old form can still be mounted before Vue patches the selection. Detached
@@ -79,7 +81,22 @@ function guardPropertyEvent(event: Event) {
   const form = event.currentTarget as HTMLElement
   if (addType.value || !panel.value || form !== propertyForm.value?.$el || form.dataset.propertyOwner !== propertyOwner.value) {
     event.stopPropagation()
+    return
   }
+  if (event.type === 'compositionstart' && !disposed && !props.readOnly) {
+    const target = event.target
+    // Only controls with a matching compositionend handler can own a preview.
+    if (target instanceof HTMLTextAreaElement || (target instanceof HTMLInputElement && target.type === 'text')) {
+      composingControls.add(target)
+      if (!composing.value) startComposition()
+    }
+  }
+}
+function cancelPropertyCompositions() {
+  if (!composingControls.size) return
+  composingControls.clear()
+  propertyPreviews.value.clear()
+  finishComposition()
 }
 watch(() => invalidFields.value.size > 0 || addType.value !== null,
   pending => emit('validation', pending), { immediate: true, flush: 'sync' })
@@ -91,7 +108,8 @@ function multilineSource(key: string) {
 }
 function fieldValue(key: string, edge = false) {
   const owner = fieldKey(key, edge)
-  if (propertyPreview.value?.owner === owner) return propertyPreview.value.value
+  const preview = propertyPreviews.value.get(owner)
+  if (preview !== undefined) return preview
   const raw = rawFields.value[owner]
   if (raw !== undefined) return raw
   if (edge) return activeEdge.value?.[key] ?? ''
@@ -126,7 +144,7 @@ const title = (node: CanvasNode) => node.type === 'text' ? node.text ?? '' : nod
 function guarded(action: () => unknown, operation?: 'field' | CanvasNode['type']) {
   if (addType.value && addType.value !== operation) return false
   const fieldInput = operation === 'field'
-  if (!model || props.readOnly || composing.value || disposed || (!fieldInput && invalidFields.value.size)) return false
+  if (!model || props.readOnly || disposed || (!fieldInput && propertyEditPending.value)) return false
   localError.value = ''
   try { const before = model.source; action(); if (model.source !== before) { if (!fieldInput) rawFields.value = Object.create(null); notify() }; toolsMenu.value?.closeMenu(); closeToolbar(); return true }
   catch { localError.value = copy.value.invalidValue; return false }
@@ -250,7 +268,8 @@ function edgeField(key: keyof CanvasEdge, value: unknown) { const edge = activeE
 function field(event: Event, key: string, edge = false, numeric = false) {
   const control = event.target as HTMLInputElement | HTMLTextAreaElement
   if (disposed) return
-  if (props.readOnly) {
+  const previewing = composingControls.has(control)
+  if (props.readOnly || (!previewing && event instanceof InputEvent && event.isComposing)) {
     control.value = String(fieldValue(key, edge))
     return
   }
@@ -258,7 +277,7 @@ function field(event: Event, key: string, edge = false, numeric = false) {
   if (gestures?.pointers.size) cancel()
   const raw = control.value, owner = fieldKey(key, edge)
   // Keep the last committed or invalid value available if editing locks during composition.
-  if (composing.value) { propertyPreview.value = { owner, value: raw }; return }
+  if (previewing) { propertyPreviews.value.set(owner, raw); return }
   rawFields.value[owner] = raw
   // The textarea shows LF. The model retains the original breaks.
   const source = edge ? undefined : multilineSource(key)
@@ -317,15 +336,14 @@ function finishRepairComposition(event: Event) {
 }
 function endComposition(event: CompositionEvent, key: string, edge = false) {
   if (disposed) return
-  if (!composing.value) {
-    const control = event.target as HTMLInputElement
+  const control = event.target as HTMLInputElement | HTMLTextAreaElement
+  if (!composingControls.delete(control)) {
     control.value = String(fieldValue(key, edge))
     return
   }
-  propertyPreview.value = undefined
-  composing.value = false
+  propertyPreviews.value.delete(fieldKey(key, edge))
   field(event, key, edge)
-  emit('compositionEnd')
+  if (!composingControls.size) finishComposition()
 }
 function reconcileSelection(canvas: CanvasModel) {
   // A pending pointer-up belongs to the previous document, even if its node survives.
@@ -368,7 +386,9 @@ function applyRepair() {
   if (model) repairOpen.value = false
 }
 function visibility() { if (document.visibilityState === 'hidden') { cancel(); closeToolbar() } }
-watch(() => props.readOnly, value => { if (value) cancel() })
+watch(() => props.readOnly, value => {
+  if (value) { cancel(); cancelPropertyCompositions() }
+})
 watch(() => props.modelValue, source => { if (model && source !== model.source) { cancel(); emit('error', 'CANVAS_EDITOR_CONTENT_CHANGED') } })
 // A damaged canvas mounts its viewport only after the user applies a repair.
 watch(host, (element, _, onCleanup) => {
@@ -441,8 +461,8 @@ defineExpose({ undo, redo, cancel, canInsertImage, source: () => model?.source ?
         <CanvasProperties ref="propertyForm" :key="propertyOwner" :data-property-owner="propertyOwner"
           @input.capture="guardPropertyEvent" @change.capture="guardPropertyEvent"
           @compositionstart.capture="guardPropertyEvent" @compositionend.capture="guardPropertyEvent"
-          :node="activeNode" :edge="activeEdge" :node-values="nodePropertyValues" :edge-values="edgePropertyValues" :selection-count="selected.length" :read-only="Boolean(readOnly)" :language="language" touch immediate @node-input="propertyInput" @edge-input="(key,event)=>propertyInput(key,event,true)" @composition-start="startComposition" @node-composition-end="propertyEnd" @edge-composition-end="(key,event)=>propertyEnd(key,event,true)">
-          <template #nodeExtra><label v-if="activeNode?.type!=='group'">{{ copy.label }}<input class="input" :aria-label="copy.label" :value="fieldValue('label')" :readonly="readOnly" @input="field($event,'label')" @compositionstart="startComposition" @compositionend="endComposition($event,'label')" /></label><label v-if="activeNode?.type==='group'">{{ copy.background }}<input class="input" :aria-label="copy.background" :value="fieldValue('background')" :readonly="readOnly" @input="field($event,'background')" @compositionstart="startComposition" @compositionend="endComposition($event,'background')" /></label></template>
+          :node="activeNode" :edge="activeEdge" :node-values="nodePropertyValues" :edge-values="edgePropertyValues" :selection-count="selected.length" :read-only="Boolean(readOnly)" :language="language" touch immediate @node-input="propertyInput" @edge-input="(key,event)=>propertyInput(key,event,true)" @node-composition-end="propertyEnd" @edge-composition-end="(key,event)=>propertyEnd(key,event,true)">
+          <template #nodeExtra><label v-if="activeNode?.type!=='group'">{{ copy.label }}<input class="input" :aria-label="copy.label" :value="fieldValue('label')" :readonly="readOnly" @input="field($event,'label')" @compositionend="endComposition($event,'label')" /></label><label v-if="activeNode?.type==='group'">{{ copy.background }}<input class="input" :aria-label="copy.background" :value="fieldValue('background')" :readonly="readOnly" @input="field($event,'background')" @compositionend="endComposition($event,'background')" /></label></template>
           <template #nodeActions><button v-if="activeNode?.type==='file'||activeNode?.type==='link'" type="button" class="button-secondary" :disabled="readOnly || composing || Boolean(invalidFields.size)" @click="openReference">{{ copy.openReference }}</button></template>
           <template #edgeExtra><label v-for="key in (['fromNode','toNode'] as const)" :key="key">{{ key==='fromNode'?copy.from:copy.to }}<select class="select" :aria-label="key==='fromNode'?copy.from:copy.to" :value="fieldValue(key,true)" :disabled="readOnly" @change="field($event,key,true)"><option v-for="node in nodes" :key="node.id" :value="node.id">{{ title(node).slice(0,80)||node.id }}</option></select></label></template>
           <template #edgeActions><label>{{ copy.color }}<select class="select" :aria-label="copy.color" :value="fieldValue('color',true)" :disabled="readOnly" @change="field($event,'color',true)"><option value="">{{ copy.noColor }}</option><option v-for="value in ['1','2','3','4','5','6']" :key="value" :value="value">{{ value }}</option><option v-if="activeEdge?.color?.startsWith('#')" :value="activeEdge.color">{{ activeEdge.color }}</option></select></label></template>
