@@ -860,6 +860,108 @@ it.each(['exact', 'omitted', 'changed'])('checks the %s Markdown image replaceme
   }
 })
 
+it.each(['before submit', 'during prepare'])('retires the rename file dialog on identical Canvas checkout %s', async when => {
+  doc.path = draft.path = 'board.canvas'
+  doc.content = draft.content = board('first')
+  let finish!: () => void
+  const gate = new Promise<void>(resolve => { finish = resolve })
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    if (request.kind === 'prepare_mutation') await gate
+    return api(request)
+  })
+  await start(); await openBoard()
+  await button('Rename').trigger('click'); await flushPromises()
+  await wrapper!.get('.mobile-dialog input').setValue('moved')
+  const form = wrapper!.get('.mobile-dialog form')
+  if (when === 'during prepare') { await form.trigger('submit'); await flushPromises() }
+  await openBoard()
+  if (when === 'before submit') await form.trigger('submit')
+  finish(); await flushPromises()
+  expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'open_note')).toHaveLength(2)
+  expect(mutationCalls()).toHaveLength(when === 'during prepare' ? 1 : 0)
+  expect(wrapper!.find('.mobile-dialog').exists()).toBe(false)
+  expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(board('first'))
+})
+
+it.each(['Apply reviewed action', 'Cancel', 'Check original result'])(
+  'ignores detached file dialog controls even for a repeated operation ID (%s)', async label => {
+    await reviewBoardDelete()
+    const prior = button(label)
+    await button('Cancel').trigger('click'); await flushPromises()
+    await button('Delete').trigger('click'); await flushPromises()
+    const count = mutationCalls().length
+    prior.element.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushPromises()
+    expect(mutationCalls()).toHaveLength(count)
+    expect(wrapper!.get('.mobile-dialog').text()).toContain('Apply reviewed action')
+  },
+)
+
+it('ignores input, submit and cancel events from an old rename file dialog', async () => {
+  doc.path = draft.path = 'board.canvas'
+  doc.content = draft.content = board('first')
+  await start(); await openBoard()
+  await button('Rename').trigger('click'); await flushPromises()
+  const oldInput = wrapper!.get('.mobile-dialog input'), oldForm = wrapper!.get('.mobile-dialog form')
+  const oldCancel = button('Cancel')
+  await oldCancel.trigger('click'); await flushPromises()
+  await button('Rename').trigger('click'); await flushPromises()
+  await wrapper!.get('.mobile-dialog input').setValue('second')
+  await oldInput.setValue('wrong')
+  await oldForm.trigger('submit'); await flushPromises()
+  await oldCancel.trigger('click'); await flushPromises()
+  expect(mutationCalls()).toEqual([])
+  expect(wrapper!.get<HTMLInputElement>('.mobile-dialog input').element.value).toBe('second')
+  await button('Review action').trigger('click'); await flushPromises()
+  expect(mutation?.destination).toBe('second.canvas')
+})
+
+it.each(['observe_mutation', 'apply_mutation', 'cancel_mutation'])(
+  'lets a failed file dialog close locally then checks the original ID after a lost %s response', async lost => {
+    await reviewBoardDelete()
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      const reply = await api(request)
+      if (request.kind === lost) throw Error('MOBILE_HOST_INTERRUPTED')
+      return reply
+    })
+    await button(lost === 'cancel_mutation' ? 'Cancel' : 'Apply reviewed action').trigger('click'); await flushPromises()
+    expect(wrapper!.get('.mobile-dialog').text()).toContain('MOBILE_HOST_INTERRUPTED')
+    const sent = mutationCalls()
+    await wrapper!.get('.mobile-dialog .button-row button').trigger('click'); await flushPromises()
+    expect(mutationCalls()).toEqual(sent)
+    expect(wrapper!.find('.mobile-dialog').exists()).toBe(false)
+    expect(wrapper!.text()).toContain('original-native-file-action')
+    host.mobileRequest.mockImplementation(api)
+    await button('Check original result').trigger('click'); await flushPromises()
+    expect(mutationCalls().slice(sent.length)).toEqual([{ kind: 'observe_mutation', operation_id: 'original-native-file-action' }])
+    const message = lost === 'observe_mutation' ? 'Awaiting confirmation' : lost === 'apply_mutation' ? 'Completed' : 'Cancelled'
+    expect(wrapper!.get('.mobile-dialog').text()).toContain(message)
+    expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(board('saved'))
+  },
+)
+
+it.each(['prepared', 'committed'])('shows a read-only %s file dialog if input changed after a missing reply', async outcome => {
+  await reviewBoardDelete()
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    if (request.kind === 'observe_mutation') throw Error('MOBILE_HOST_INTERRUPTED')
+    return api(request)
+  })
+  await button('Check original result').trigger('click'); await flushPromises()
+  await wrapper!.get('.mobile-dialog .button-row button').trigger('click'); await flushPromises()
+  const field = await selectBoardText()
+  await field.setValue('retained edit')
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => request.kind === 'observe_mutation'
+    ? { ...mutation!, state: outcome } : api(request))
+  await button('Check original result').trigger('click'); await flushPromises()
+  const panel = wrapper!.get('.mobile-dialog')
+  expect(panel.text()).toContain(outcome === 'committed' ? 'Completed' : 'Awaiting confirmation')
+  expect(panel.text()).not.toContain('Apply reviewed action')
+  await panel.get('.button-row button').trigger('click'); await flushPromises()
+  expect(wrapper!.find('.mobile-dialog').exists()).toBe(false)
+  expect(wrapper!.get<HTMLTextAreaElement>('.canvas-properties textarea').element.value).toBe('retained edit')
+  expect(mutationCalls().map(r => r.kind)).toEqual(['prepare_mutation', 'observe_mutation', 'observe_mutation'])
+})
+
 it('preserves a frozen deletion across an accessible dialog language switch', async () => {
   await start(); await open(); await wrapper!.get('.file-actions summary').trigger('click')
   await button('Delete').trigger('click'); await flushPromises()
