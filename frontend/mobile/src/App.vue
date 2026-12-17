@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowReactive, shallowRef, watch } from 'vue'
 import { Brush, CircleCheck, Document, FolderOpened, Search } from '@element-plus/icons-vue'
 import WorkspaceFrame from '../../src/components/common/WorkspaceFrame.vue'
 import TitleBarFrame from '../../src/components/common/TitleBarFrame.vue'
@@ -29,7 +29,7 @@ import { canvasText } from './canvasLocale'
 import { useMobileTheme } from './theme'
 import { resolveCanvasFile } from '../../src/services/workspaceDocuments'
 import { rebaseImportedImages } from './mobileMarkdown'
-import type { DraftSummary, Entry, MutationIntent, NoteDocument, NotePage, Page, PendingOperation, SaveIntent } from './types'
+import type { DraftSummary, DraftView, Entry, MutationIntent, NoteDocument, NotePage, Page, PendingOperation, SaveIntent } from './types'
 
 const language = ref<Language>(savedLanguage()), copy = computed(() => text(language.value))
 const appearanceEnabled = ref(false)
@@ -158,11 +158,24 @@ interface LinkDialog { kind: 'link'; href: string; busy: boolean; error: string 
 const dialog = ref<PathDialog | MutationDialog | DiscardDialog | LinkDialog | null>(null), pathInput = ref<HTMLInputElement>()
 const dialogRevision = ref(0)
 const pausedMutation = shallowRef<MutationDialog>()
+// Pending-list reviews can outlive their row. Retain receipts, never their document previews.
+const pausedFiles = shallowReactive(new Map<string, MutationIntent>())
+type FileRequest = Omit<MutationIntent, 'operation_id' | 'state' | 'error'>
+const interruptedPrepare = shallowRef<{ request: FileRequest; generation: number }>()
+const prepareButton = ref<HTMLButtonElement>()
+const hasPausedFile = computed(() => {
+  const file = session.state.view?.draft.file_id
+  return file && Array.from(pausedFiles.values()).some(intent => intent.file_id === file)
+})
+const needsFileCheck = computed(() => Boolean(pausedMutation.value || interruptedPrepare.value || hasPausedFile.value))
 const resumeButton = ref<HTMLButtonElement>()
 watch(dialog, () => { dialogRevision.value++ }, { flush: 'sync' })
 watch(documentKey, () => {
   // An identical file reopened under a new checkout needs a new review.
+  const receipt = pausedMutation.value?.intent
+  if (receipt) pausedFiles.set(receipt.operation_id, { ...receipt })
   pausedMutation.value = undefined
+  interruptedPrepare.value = undefined
   const active = dialog.value
   if (active?.kind === 'path' && active.action === 'rename') dialog.value = null
 }, { flush: 'sync' })
@@ -362,9 +375,48 @@ function requireCurrentFile(doc: NoteDocument) {
     throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
   }
 }
+async function prepareFile(request: FileRequest, replacement?: string) {
+  const owner = documentKey(), generation = session.state.generation
+  try {
+    const result = await mobileRequest<MutationIntent>({
+      kind: 'prepare_mutation', action: request.kind, file_id: request.file_id, expected: request.expected,
+      destination: request.destination, ...(replacement === undefined ? {} : { replacement }),
+    })
+    return matchMutation(result, request, ['prepared'])
+  } catch (error) {
+    // An interrupted prepare may already have allocated a native ID. Do not send it again.
+    if (!disposed && owner === documentKey()) interruptedPrepare.value = { request, generation }
+    throw error
+  }
+}
+
+async function checkPreparation(event: Event) {
+  const review = interruptedPrepare.value, draft = session.state.view?.draft
+  if (!review || !draft || disposed || dialog.value || event.currentTarget !== prepareButton.value
+    || actionBusy.value || fileReviewBlocked.value || review.generation !== session.state.generation) return
+  const { id, edit_session } = draft, { request, generation } = review
+  const active = () => !disposed && interruptedPrepare.value === review && !dialog.value
+    && !fileReviewBlocked.value && generation === session.state.generation
+  actionBusy.value = true
+  try {
+    const status = await mobileRequest<DraftView>({ kind: 'draft_status', draft_id: id })
+    if (!active()) return
+    const stored = status?.draft
+    if (!stored || stored.id !== id || stored.edit_session !== edit_session || stored.file_id !== request.file_id
+      || stored.path !== request.path || stored.base_hash !== request.expected || stored.generation !== generation
+      || stored.saved_generation !== generation || stored.content !== session.state.content
+      || status.pending_save !== null || status.pending_image != null) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+    const intent = status.pending_mutation === null ? null : matchMutation(status.pending_mutation, request, ['prepared'])
+    interruptedPrepare.value = undefined
+    session.clearError()
+    if (intent) showMutation(intent, status.current && matchesPreview(status.current, intent) ? status.current : null)
+  } catch (error) { if (active()) session.reportError(errorCode(error)) }
+  finally { if (!disposed) actionBusy.value = false }
+}
+
 async function reviewFile(action: 'rename' | 'delete') {
   const key = documentKey(), generation = session.state.generation, file = session.state.view?.draft.file_id
-  if (!key || !file || pausedMutation.value || fileReviewBlocked.value || actionBusy.value || dialog.value) return
+  if (!key || !file || needsFileCheck.value || fileReviewBlocked.value || actionBusy.value || dialog.value) return
   const active = () => !disposed && key === documentKey() && generation === session.state.generation && !dialog.value
   actionBusy.value = true
   try {
@@ -378,8 +430,8 @@ async function reviewFile(action: 'rename' | 'delete') {
       await nextTick(); pathInput.value?.focus()
     } else {
       const frozen = { kind: action, file_id: doc.file_id, path: doc.path, expected: doc.hash, destination: '' } as const
-      const result = await mobileRequest<MutationIntent>({ kind: 'prepare_mutation', action, file_id: doc.file_id, expected: doc.hash, destination: '' })
-      if (active() && !fileReviewBlocked.value) showMutation(matchMutation(result, frozen, ['prepared']), doc)
+      const result = await prepareFile(frozen)
+      if (active() && !fileReviewBlocked.value) showMutation(result, doc)
     }
   } catch (error) { if (!disposed && key === documentKey()) session.reportError(errorCode(error)) }
   finally { if (!disposed) actionBusy.value = false }
@@ -387,6 +439,7 @@ async function reviewFile(action: 'rename' | 'delete') {
 async function submitPath() {
   const active = dialog.value
   if (!active || active.kind !== 'path' || !active.path.trim() || active.busy) return
+  if (active.action === 'rename' && needsFileCheck.value) return
   const path = notePath(active.path, active.format); active.busy = true; active.error = ''
   try {
     if (active.action === 'create') await session.create(path)
@@ -400,13 +453,10 @@ async function submitPath() {
         destination: path, replacement_hash: await replacementHash(replacement, doc.hash) }
       if (disposed || dialog.value !== active) return
       requireCurrentFile(doc)
-      const result = await mobileRequest<MutationIntent>({
-        kind: 'prepare_mutation', action: 'rename', file_id: doc.file_id, expected: doc.hash, destination: path,
-        ...(replacement === undefined ? {} : { replacement }),
-      })
+      const result = await prepareFile(frozen, replacement)
       if (disposed || dialog.value !== active) return
       requireCurrentFile(doc)
-      showMutation(matchMutation(result, frozen, ['prepared']), doc)
+      showMutation(result, doc)
       return
     }
     if (dialog.value === active) dialog.value = null
@@ -471,7 +521,10 @@ async function cancelDialog() {
   if (active.kind !== 'mutation') { dialog.value = null; return }
   // Closing after a lost reply must never send another mutation.
   if (active.snapshotOnly || (active.error && active.intent.state === 'prepared')) {
-    if (active.intent.state === 'prepared' && active.owner === documentKey()) pausedMutation.value = active
+    if (active.intent.state === 'prepared' && active.owner === documentKey()) {
+      if (active.owner) pausedMutation.value = active
+      else pausedFiles.set(active.intent.operation_id, { ...active.intent })
+    }
     dialog.value = null
     return
   }
@@ -499,14 +552,15 @@ async function resumeMutation(event: Event) {
     if (!disposed && pausedMutation.value === review) review.error = errorCode(error)
   } finally { if (!disposed) actionBusy.value = false }
 }
-async function inspect(operation: PendingOperation) {
-  if (loading.value || actionBusy.value) return
-  if (pausedMutation.value && (operation.kind === 'rename' || operation.kind === 'delete')) {
-    listError.value = 'OPERATION_RECOVERY_REQUIRED'
-    return
-  }
-  const revision = ++inspectionRevision, key = documentKey()
-  const active = () => !disposed && revision === inspectionRevision && key === documentKey()
+async function inspect(event: Event, operation: PendingOperation | MutationIntent) {
+  const available = () => !disposed && tab.value === 'pending' && !session.state.view && !session.state.loading
+    && !navigationBusy.value && !loading.value && !actionBusy.value && !dialog.value
+  if (!available() || !(event.currentTarget instanceof HTMLElement) || !event.currentTarget.isConnected) return
+  const revision = ++inspectionRevision, page = listRevision
+  const active = () => available() && revision === inspectionRevision && page === listRevision
+  const paused = pausedFiles.get(operation.operation_id)
+  if ('file_id' in operation ? paused !== operation : !pendingPage.value.items.includes(operation)) return
+  if (paused && paused.kind !== operation.kind) { listError.value = 'MOBILE_MUTATION_NOT_CONFIRMED'; return }
   listError.value = ''
   try {
     if (operation.kind === 'save' || operation.kind === 'image') {
@@ -516,10 +570,11 @@ async function inspect(operation: PendingOperation) {
       if (operation.draft_id) await session.openDraft(operation.draft_id)
       await load()
     } else {
-      const row = { ...operation }
-      const observed = await mobileRequest<MutationIntent>({ kind: 'observe_mutation', operation_id: row.operation_id })
-      if (!active() || dialog.value) return
-      const intent = recoverMutation(observed, row)
+      const row = 'file_id' in operation ? null : { ...operation }
+      const observed = await mobileRequest<MutationIntent>({ kind: 'observe_mutation', operation_id: operation.operation_id })
+      if (!active()) return
+      const result = row ? recoverMutation(observed, row) : observed
+      const intent = paused ? matchMutation(result, paused, ['prepared', 'committed', 'cancelled', 'rejected']) : result
       let doc: NoteDocument | null = null
       if (intent.state === 'prepared') {
         try {
@@ -527,7 +582,10 @@ async function inspect(operation: PendingOperation) {
           if (matchesPreview(preview, intent)) doc = preview
         } catch { /* The original operation can still be checked after a move or delete. */ }
       }
-      if (active() && !dialog.value) showMutation(intent, doc)
+      if (active()) {
+        pausedFiles.delete(intent.operation_id)
+        showMutation(intent, doc)
+      }
     }
   } catch (error) { if (active()) listError.value = errorCode(error) }
 }
@@ -605,12 +663,20 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
           <button v-if="exportAllowed" class="quiet" :disabled="session.state.composing || session.state.saving || imageBlocked || canvasNavigationBlocked" @click="openExport">{{ copy.exportContent }}</button>
           <button v-if="!isCanvas" class="quiet" :disabled="preview || session.state.composing || saveUnsettled || imageBlocked" @click="selectImage">{{ copy.addImage }}</button>
           <button class="quiet" :disabled="session.state.composing || canvasFieldsPending" @click="openPath('copy')">{{ copy.copy }}</button>
-          <button class="quiet" :disabled="fileReviewBlocked || actionBusy || Boolean(pausedMutation)" @click="reviewFile('rename')">{{ copy.rename }}</button>
-          <button class="quiet danger" :disabled="fileReviewBlocked || actionBusy || Boolean(pausedMutation)" @click="reviewFile('delete')">{{ copy.delete }}</button>
+          <button class="quiet" :disabled="fileReviewBlocked || actionBusy || needsFileCheck" @click="reviewFile('rename')">{{ copy.rename }}</button>
+          <button class="quiet danger" :disabled="fileReviewBlocked || actionBusy || needsFileCheck" @click="reviewFile('delete')">{{ copy.delete }}</button>
           <button class="quiet" :disabled="discardBlocked" @click="reviewDiscard">{{ copy.discard }}</button>
         </div></details>
         </template>
       </EditorToolbar>
+      <section v-if="interruptedPrepare && interruptedPrepare.generation === session.state.generation && !dialog" :key="'prepare-' + documentKey()" class="feedback" role="alert">
+        <p>{{ displayError('MOBILE_MUTATION_NOT_CONFIRMED') }}</p>
+        <button ref="prepareButton" class="quiet" :disabled="actionBusy || fileReviewBlocked" @click="checkPreparation">{{ copy.check }}</button>
+      </section>
+      <section v-if="hasPausedFile || (interruptedPrepare && interruptedPrepare.generation !== session.state.generation)" class="feedback" role="alert">
+        <p>{{ displayError('OPERATION_RECOVERY_REQUIRED') }}</p>
+        <button class="quiet" :disabled="navigationBusy || actionBusy || canvasFieldsPending || session.state.composing || imageBlocked" @click="navigateSection('pending')">{{ copy.pending }}</button>
+      </section>
       <section v-if="pausedMutation" class="feedback" role="alert">
         <p>{{ displayError(pausedMutation.error) }} <code>{{ pausedMutation.intent.operation_id }}</code></p>
         <button ref="resumeButton" class="quiet" :disabled="actionBusy || saveUnsettled || navigationBusy || session.state.composing || canvasFieldsPending || imageBlocked" @click="resumeMutation">{{ copy.check }}</button>
@@ -673,10 +739,12 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
       <template #actions><button class="button-primary" @click="openPath('create', 'markdown')">{{ copy.newNote }}</button><button class="button-secondary" @click="openPath('create', 'canvas')">{{ canvasCopy.newCanvas }}</button><button class="button-secondary" @click="secondaryOpen = true">{{ t('文件', 'Files') }}</button><button v-if="exportAllowed" class="button-secondary" :disabled="actionBusy || navigationBusy" @click="openExport">{{ copy.exportContent }}</button></template>
     </WorkspaceLanding>
     <main v-else class="notes-page">
-      <section v-if="pausedMutation" class="feedback" role="alert">
-        <p>{{ displayError(pausedMutation.error) }} <code>{{ pausedMutation.intent.operation_id }}</code></p>
-        <button ref="resumeButton" class="quiet" :disabled="actionBusy || saveUnsettled || navigationBusy" @click="resumeMutation">{{ copy.check }}</button>
-      </section>
+      <template v-if="tab === 'pending'">
+        <section v-for="receipt in pausedFiles.values()" :key="receipt.operation_id" class="feedback" role="alert">
+          <p>{{ displayError('MOBILE_MUTATION_NOT_CONFIRMED') }} {{ receipt.path }} <code>{{ receipt.operation_id }}</code></p>
+          <button class="quiet" :disabled="loading || actionBusy || navigationBusy" @click="inspect($event, receipt)">{{ copy.check }}</button>
+        </section>
+      </template>
       <p class="vault-status">{{ copy.ready }}</p>
       <div class="library-actions"><button @click="openPath('create', 'markdown')">{{ copy.newNote }}</button><button class="quiet" @click="openPath('create', 'canvas')">{{ canvasCopy.newCanvas }}</button><button class="quiet" :disabled="loading" @click="load">{{ copy.refresh }}</button><button v-if="exportAllowed" class="quiet" @click="openExport">{{ copy.exportContent }}</button></div>
       <nav class="library-tabs" :aria-label="copy.notes">
@@ -701,8 +769,8 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
         <p v-if="!loading && !draftPage.items.length" class="empty-message">{{ copy.noDrafts }}</p>
       </template>
       <template v-else>
-        <button v-for="operation in pendingPage.items" :key="operation.operation_id" class="note-row" @click="inspect(operation)"><strong>{{ operation.path }}</strong><span>{{ copy.check }} · {{ operation.kind }}</span><code>{{ operation.operation_id }}</code></button>
-        <p v-if="!loading && !pendingPage.items.length" class="empty-message">{{ copy.noPending }}</p>
+        <button v-for="operation in pendingPage.items" :key="listRevision + '-' + operation.operation_id" class="note-row" @click="inspect($event, operation)"><strong>{{ operation.path }}</strong><span>{{ copy.check }} · {{ operation.kind }}</span><code>{{ operation.operation_id }}</code></button>
+        <p v-if="!loading && !pendingPage.items.length && !pausedFiles.size" class="empty-message">{{ copy.noPending }}</p>
       </template>
       <p v-if="loading" role="status">{{ copy.loading }}</p>
       <nav v-if="showNoteResults && total > size" class="pagination" :aria-label="copy.notes"><button class="quiet" :disabled="offset === 0 || loading" @click="turnPage(-1)">{{ copy.previous }}</button><span>{{ number(offset + 1) }}–{{ number(Math.min(offset + size, total)) }} / {{ number(total) }}</span><button class="quiet" :disabled="offset + size >= total || loading" @click="turnPage(1)">{{ copy.next }}</button></nav>
@@ -719,7 +787,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
           <p>{{ dialog.format === 'canvas' ? (language === 'zh-CN' ? '使用相对路径，例如 画布/想法.canvas。未填写 .canvas 时会自动添加。' : 'Use a relative path such as Canvas/ideas.canvas. The .canvas extension is added when omitted.') : copy.pathHelp }}</p><p v-if="dialog.action !== 'rename'">{{ copy.draftHelp }}</p>
           <details v-if="dialog.doc"><summary>{{ copy.currentVersion }}</summary><pre>{{ dialog.doc.content }}</pre></details>
           <p v-if="dialog.error" role="alert">{{ displayError(dialog.error) }}</p>
-          <div class="button-row"><button type="button" class="quiet" :disabled="dialog.busy" @click="cancelDialog">{{ copy.cancel }}</button><button :disabled="dialog.busy || !dialog.path.trim()">{{ dialog.action === 'rename' ? copy.review : copy.create }}</button></div>
+          <div class="button-row"><button type="button" class="quiet" :disabled="dialog.busy" @click="cancelDialog">{{ copy.cancel }}</button><button :disabled="dialog.busy || !dialog.path.trim() || (dialog.action === 'rename' && needsFileCheck)">{{ dialog.action === 'rename' ? copy.review : copy.create }}</button></div>
         </form>
         <template v-else-if="dialog.kind === 'mutation'">
           <h2 id="dialog-title">{{ dialog.intent.kind === 'delete' ? copy.deleteTitle : copy.renameTitle }}</h2>

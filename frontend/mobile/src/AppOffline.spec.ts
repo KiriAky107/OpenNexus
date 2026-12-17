@@ -800,6 +800,170 @@ it('rejects a recovered mutation receipt that differs from the selected pending 
   expect(wrapper!.text()).toContain('Could not confirm this file action')
 })
 
+async function openPendingBoards() {
+  const rows = ['first', 'second'].map(id => ({
+    operation_id: id, kind: 'delete', path: id + '.canvas', destination: '', state: 'prepared', draft_id: null, error: null,
+  }))
+  doc.path = draft.path = 'board.canvas'
+  doc.content = draft.content = board('saved')
+  const observe = async (request: MobileRequest) => {
+    if (request.kind === 'list_pending') return { items: clone(rows), total: rows.length }
+    if (request.kind === 'observe_mutation') return {
+      ...rows.find(row => row.operation_id === request.operation_id), file_id: request.operation_id, expected: doc.hash,
+    }
+    if (request.kind === 'read_note') return { ...doc, file_id: request.file_id, path: request.file_id + '.canvas' }
+    return api(request)
+  }
+  host.mobileRequest.mockImplementation(observe)
+  await start()
+  await wrapper!.get('button[title="Check operations"]').trigger('click'); await flushPromises()
+  return { rows, observe }
+}
+
+const pendingButtons = () => wrapper!.findAll('.notes-page .note-row')
+async function pausePendingBoard(index: number) {
+  await pendingButtons()[index].trigger('click'); await flushPromises()
+  host.mobileRequest.mockRejectedValueOnce(Error('MOBILE_HOST_INTERRUPTED'))
+  await button('Apply reviewed action').trigger('click'); await flushPromises()
+  await wrapper!.get('.mobile-dialog .button-row button').trigger('click'); await flushPromises()
+}
+
+it('keeps two interrupted pending file reviews independent even after their rows disappear', async () => {
+  const { rows, observe } = await openPendingBoards()
+  await pausePendingBoard(0)
+  await pausePendingBoard(1)
+  rows.length = 0
+  await button('Refresh').trigger('click'); await flushPromises()
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => request.kind === 'observe_mutation'
+    ? { operation_id: request.operation_id, file_id: request.operation_id, path: request.operation_id + '.canvas',
+      expected: doc.hash, destination: '', kind: 'delete', state: 'committed', error: null } : observe(request))
+  for (const id of ['second', 'first']) {
+    const panel = wrapper!.findAll('.notes-page .feedback').find(node => node.text().includes(id))!
+    await panel.get('button').trigger('click'); await flushPromises()
+    expect(wrapper!.get('.mobile-dialog').text()).toContain(id + '.canvas')
+    expect(wrapper!.get('.mobile-dialog').text()).toContain('Completed')
+    expect(mutationCalls().at(-1)).toEqual({ kind: 'observe_mutation', operation_id: id })
+    await wrapper!.get('.mobile-dialog .button-row button').trigger('click'); await flushPromises()
+  }
+  expect(mutationCalls().every(request => request.kind === 'observe_mutation')).toBe(true)
+})
+
+it('matches a paused pending file review by its full receipt after opening another document', async () => {
+  const { observe } = await openPendingBoards()
+  await pausePendingBoard(0)
+  await openBoard()
+  await wrapper!.get('button[title="Check operations"]').trigger('click'); await flushPromises()
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => request.kind === 'observe_mutation'
+    ? { ...await observe(request) as MutationIntent, file_id: 'other' } : observe(request))
+  host.mobileRequest.mockClear()
+  await pendingButtons()[0].trigger('click'); await flushPromises()
+  expect(wrapper!.text()).toContain('Could not confirm this file action')
+  expect(wrapper!.find('.mobile-dialog').exists()).toBe(false)
+  expect(host.mobileRequest.mock.calls.map(([r]) => r.kind)).toEqual(['observe_mutation'])
+})
+
+it.each(['detached', 'refresh', 'reopen'])('ignores a stale pending file review on %s', async mode => {
+  const { observe } = await openPendingBoards()
+  const old = pendingButtons()[0]
+  let finish!: () => void
+  const gate = new Promise<void>(resolve => { finish = resolve })
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    if (request.kind === 'observe_mutation') await gate
+    return observe(request)
+  })
+  if (mode !== 'detached') await old.trigger('click')
+  if (mode === 'refresh') { await button('Refresh').trigger('click'); await flushPromises() }
+  else await openBoard()
+  if (mode === 'detached') await old.trigger('click')
+  finish(); await flushPromises()
+  expect(mutationCalls()).toHaveLength(mode === 'detached' ? 0 : 1)
+  expect(host.mobileRequest.mock.calls.some(([r]) => r.kind === 'read_note')).toBe(false)
+  expect(wrapper!.find('.mobile-dialog').exists()).toBe(false)
+  if (mode !== 'refresh') expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(board('saved'))
+})
+
+it('retains the pending file review after leaving the editor with a lost commit reply', async () => {
+  await reviewBoardDelete()
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    const result = await api(request)
+    if (request.kind === 'apply_mutation') throw Error('MOBILE_HOST_INTERRUPTED')
+    return result
+  })
+  await button('Apply reviewed action').trigger('click'); await flushPromises()
+  await wrapper!.get('.mobile-dialog .button-row button').trigger('click'); await flushPromises()
+  await wrapper!.get('button[title="Check operations"]').trigger('click'); await flushPromises()
+  expect(pendingButtons()).toHaveLength(0)
+  await button('Check original result').trigger('click'); await flushPromises()
+  expect(wrapper!.get('.mobile-dialog').text()).toContain('Completed')
+  expect(mutationCalls().map(r => r.kind)).toEqual(['prepare_mutation', 'observe_mutation', 'apply_mutation', 'observe_mutation'])
+})
+
+it('discards a pending file review preview when a different row wins', async () => {
+  const { observe } = await openPendingBoards()
+  let finish!: () => void
+  const gate = new Promise<void>(resolve => { finish = resolve })
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    if (request.kind === 'read_note' && request.file_id === 'first') await gate
+    return observe(request)
+  })
+  await pendingButtons()[0].trigger('click'); await flushPromises()
+  await pendingButtons()[1].trigger('click'); await flushPromises()
+  finish(); await flushPromises()
+  expect(wrapper!.get('.mobile-dialog').text()).toContain('second.canvas')
+  expect(wrapper!.get('.mobile-dialog').text()).not.toContain('first.canvas')
+  expect(mutationCalls().every(request => request.kind === 'observe_mutation')).toBe(true)
+})
+
+it('rejects a pending file review from a detached row even when the refreshed ID is identical', async () => {
+  await openPendingBoards()
+  const stale = pendingButtons()[0]
+  await button('Refresh').trigger('click'); await flushPromises()
+  await stale.trigger('click'); await flushPromises()
+  expect(mutationCalls()).toEqual([])
+  expect(wrapper!.find('.mobile-dialog').exists()).toBe(false)
+})
+
+it.each(['delete', 'rename', 'wrong receipt', 'changed lease', 'reopened', 'missing'])(
+  'checks an interrupted file prepare without repeating the write (%s)', async mode => {
+    let finish!: () => void
+    const gate = new Promise<void>(resolve => { finish = resolve })
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      const reply = await api(request)
+      if (request.kind === 'prepare_mutation') throw Error('MOBILE_HOST_INTERRUPTED')
+      if (request.kind !== 'draft_status') return reply
+      if (mode === 'reopened') await gate
+      const status = reply as DraftView
+      if (mode === 'wrong receipt') status.pending_mutation!.expected = 'b'.repeat(64)
+      if (mode === 'changed lease') status.draft.edit_session = 'other'
+      if (mode === 'missing') status.pending_mutation = null
+      return status
+    })
+    if (mode === 'rename') {
+      doc.path = draft.path = 'board.canvas'
+      doc.content = draft.content = board('saved')
+      await start(); await openBoard()
+      await button('Rename').trigger('click'); await flushPromises()
+      await wrapper!.get('.mobile-dialog input').setValue('new-name')
+      await button('Review action').trigger('click'); await flushPromises()
+      expect(button('Review action').attributes('disabled')).toBeDefined()
+      await button('Cancel').trigger('click'); await flushPromises()
+    } else await reviewBoardDelete()
+    expect(button('Delete').attributes('disabled')).toBeDefined()
+    expect(button('Rename').attributes('disabled')).toBeDefined()
+    await button('Check original result').trigger('click')
+    if (mode === 'reopened') await openBoard()
+    finish(); await flushPromises()
+    expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'draft_status')).toHaveLength(1)
+    expect(mutationCalls().map(r => r.kind)).toEqual(['prepare_mutation'])
+    if (mode === 'delete' || mode === 'rename') {
+      expect(wrapper!.get('.mobile-dialog').text()).toContain('original-native-file-action')
+      expect(wrapper!.get('.mobile-dialog').text()).toContain('Awaiting confirmation')
+      if (mode === 'rename') expect(wrapper!.get('.mobile-dialog').text()).toContain('new-name.canvas')
+    } else expect(wrapper!.find('.mobile-dialog').exists()).toBe(false)
+    expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(board('saved'))
+  },
+)
+
 it.each(['same', 'changed'])('checks the reviewed Canvas rename destination on the %s mutation receipt', async mode => {
   doc.path = draft.path = 'board.canvas'
   doc.content = draft.content = board('saved')
