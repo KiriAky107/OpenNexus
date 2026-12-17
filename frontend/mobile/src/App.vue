@@ -137,6 +137,14 @@ async function openTreeNode(node: FileNode) {
 const saveReview = ref<HTMLElement>(), saveRefresh = ref<HTMLElement>()
 const saveBusy = computed(session.saveBusy)
 const saveNeedsReview = computed(() => Boolean(session.state.pendingSave || session.state.unknownSave))
+const refreshMessage = computed(() => {
+  switch (session.state.saveRefreshError?.outcome) {
+    case 'committed': return copy.value.savedRefreshFailed
+    case 'cancelled': return copy.value.cancelledRefreshFailed
+    case 'rejected': return copy.value.rejectedRefreshFailed
+    default: return copy.value.reviewRefreshFailed
+  }
+})
 const pendingSaveError = computed(() => session.state.pendingSave?.error)
 const displayError = (code: string) => errorText(code, language.value)
 const number = (value: number) => new Intl.NumberFormat(language.value).format(value)
@@ -534,10 +542,13 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
         <div class="button-row"><button class="quiet" @click="runEditor(session.flush)">{{ copy.retryDraft }}</button><button v-if="!unavailableSaveTarget" class="quiet" @click="openPath('copy')">{{ copy.copy }}</button></div>
       </section>
       <section v-if="session.state.saveRefreshError" :key="'save-refresh-' + documentKey()" ref="saveRefresh" class="feedback" role="alert">
-        <p>{{ copy.savedRefreshFailed }} <small>{{ session.state.saveRefreshError }}</small></p>
+        <p>{{ refreshMessage }} <small>{{ session.state.saveRefreshError.code }}</small></p>
+        <p v-if="session.state.saveRefreshError.reason && session.state.saveRefreshError.reason !== session.state.error">
+          {{ displayError(session.state.saveRefreshError.reason) }} <small>{{ session.state.saveRefreshError.reason }}</small>
+        </p>
         <button class="quiet" :disabled="saveBusy" @click="currentReview($event, saveRefresh) && runEditor(session.checkResult)">{{ copy.refreshSavedNote }}</button>
       </section>
-      <section v-if="saveNeedsReview" :key="'save-review-' + documentKey() + '-' + (session.state.pendingSave?.operation_id ?? '')"
+      <section v-if="saveNeedsReview && !session.state.saveRefreshError" :key="'save-review-' + documentKey() + '-' + (session.state.pendingSave?.operation_id ?? '')"
         ref="saveReview" class="feedback" :aria-busy="saveBusy">
         <p>{{ copy.resultPending }}</p>
         <p v-if="pendingSaveError && pendingSaveError !== session.state.error" role="alert">
@@ -550,7 +561,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
           <button v-if="session.state.pendingSave" class="quiet" :disabled="saveBusy" @click="reviewSave($event, 'cancelOriginal')">{{ copy.cancelOriginal }}</button>
         </div>
       </section>
-      <details v-if="session.state.error === 'REVISION_CONFLICT' && current" class="feedback"><summary>{{ copy.currentVersion }}</summary><pre>{{ current.content }}</pre><button class="quiet" @click="openPath('copy')">{{ copy.copy }}</button></details>
+      <details v-if="session.state.error === 'REVISION_CONFLICT' && current && !session.state.saveRefreshError && !saveBusy" class="feedback"><summary>{{ copy.currentVersion }}</summary><pre>{{ current.content }}</pre><button class="quiet" @click="openPath('copy')">{{ copy.copy }}</button></details>
       <p v-if="session.state.view.current_error && !unavailableSaveTarget" class="feedback">{{ copy.missing }}</p>
       <MobileCanvas v-if="isCanvas" :key="documentKey()" ref="canvas" :model-value="session.state.content" :language="language"
         :read-only="session.state.loading || Boolean(dialog) || exportOpen || actionBusy || imageBlocked || navigationBusy" @update:model-value="session.edit" @composition-start="session.compositionStart"

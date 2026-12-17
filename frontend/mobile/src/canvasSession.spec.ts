@@ -317,6 +317,42 @@ const savedView = {
   draft: { ...pendingView.draft, saved_generation: 2, base_hash: 'updated' },
 }
 
+it('guards Canvas receipt refresh across repeated status failures and a newer draft write failure', async () => {
+  const calls: MobileRequest[] = []
+  let reads = 0, writes = 0
+  const session = createNoteSession((async (request: MobileRequest) => {
+    calls.push(request)
+    if (request.kind === 'open_draft') return initial
+    if (request.kind === 'persist_draft') {
+      if (++writes === 2) throw Error('FILESYSTEM_ERROR')
+      return { ...initial.draft, generation: request.generation, content: request.content }
+    }
+    if (request.kind === 'prepare_save') return original
+    if (request.kind === 'apply_save') throw Error('REVISION_CONFLICT')
+    if (request.kind === 'draft_status') {
+      if (++reads < 3) throw Error('STATUS_INTERRUPTED_' + reads)
+      return { ...pendingView, pending_save: null }
+    }
+    throw Error('Unexpected ' + request.kind)
+  }) as NativeRequest)
+  try {
+    await session.openDraft('board')
+    session.edit(first)
+    await expect(session.save()).rejects.toThrow('REVISION_CONFLICT')
+    await session.retryOriginal(); await session.cancelOriginal()
+    session.edit(latest)
+    await expect(session.flush()).rejects.toThrow('FILESYSTEM_ERROR')
+    await expect(session.checkResult()).rejects.toThrow('STATUS_INTERRUPTED_2')
+    expect(session.state.error).toBe('FILESYSTEM_ERROR')
+    await session.checkResult()
+    expect(session.state).toMatchObject({ error: 'FILESYSTEM_ERROR', pendingSave: null, savedGeneration: 1,
+      content: latest, persistedGeneration: 2, generation: 3 })
+    await session.flush()
+    expect(session.state.persistedGeneration).toBe(3)
+    expect(calls.filter(r => r.kind.endsWith('_save')).map(r => r.kind)).toEqual(['prepare_save', 'apply_save'])
+  } finally { session.dispose() }
+})
+
 async function saveCanvasWith(replies: Partial<Record<MobileRequest['kind'], unknown>>, recovering = false) {
   const calls: MobileRequest[] = []
   const session = createNoteSession((async (request: MobileRequest) => {

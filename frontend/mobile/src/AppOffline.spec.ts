@@ -721,6 +721,57 @@ it('preserves a frozen deletion across an accessible dialog language switch', as
   expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'apply_mutation').map(([r]) => r)).toEqual([{ kind: 'apply_mutation', operation_id: 'original-native-file-action' }])
 })
 
+it.each(['committed', 'rejected', 'cancelled', 'interrupted'])(
+  'keeps Canvas receipt refresh read-only after %s and preserves later typing', async outcome => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = draft.content = board('saved')
+    prepareBoardSave('review-save')
+    await start(); await openBoard()
+    let finish!: () => void
+    const gate = new Promise<void>(resolve => { finish = resolve })
+    let reads = 0
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'observe_save' && (outcome === 'rejected' || outcome === 'cancelled')) {
+        const result = { ...pending!, state: outcome, error: outcome === 'rejected' ? 'REVISION_CONFLICT' : null }
+        pending = null
+        return result
+      }
+      if (request.kind === 'apply_save' && outcome === 'interrupted') {
+        pending = null
+        throw Error('REVISION_CONFLICT')
+      }
+      if (request.kind === 'draft_status' && ++reads === 1) {
+        await gate
+        throw Error('MOBILE_HOST_INTERRUPTED')
+      }
+      return api(request)
+    })
+    await button('Retry original content').trigger('click'); await flushPromises()
+    const conflict = outcome === 'rejected' || outcome === 'interrupted'
+    if (conflict) doc = { ...doc, content: board('external'), revision: 2, hash: 'c'.repeat(64) }
+    const field = await selectBoardText()
+    await field.setValue('during read')
+    finish(); await flushPromises()
+    await field.setValue('later edit')
+    expect(wrapper!.text()).toContain('MOBILE_HOST_INTERRUPTED')
+    expect(wrapper!.text().includes('The note was saved')).toBe(outcome === 'committed')
+    if (outcome === 'cancelled') expect(wrapper!.text()).toContain('The save was cancelled')
+    if (conflict) expect(wrapper!.text()).toContain('REVISION_CONFLICT')
+    expect(wrapper!.text()).not.toContain('Current saved content')
+    expect(wrapper!.text()).not.toContain('Retry original content')
+    for (const label of ['Save', 'Discard draft']) expect(button(label).attributes('disabled')).toBeDefined()
+    await button('Refresh note status').trigger('click'); await flushPromises()
+    expect(wrapper!.text()).not.toContain('MOBILE_HOST_INTERRUPTED')
+    if (conflict) expect(wrapper!.get('details.feedback pre').text()).toBe(board('external'))
+    expect(button('Save').attributes('disabled')).toBeUndefined()
+    expect(wrapper!.get<HTMLTextAreaElement>('.canvas-properties textarea').element.value).toBe('later edit')
+    expect(doc.content).toBe(board(conflict ? 'external' : outcome === 'committed' ? 'review-save' : 'saved'))
+    expect(reads).toBe(2)
+    expect(host.mobileRequest.mock.calls.map(([r]) => r.kind).filter(k => k.endsWith('_save') || k === 'discard_draft'))
+      .toEqual(outcome === 'committed' || outcome === 'interrupted' ? ['observe_save', 'apply_save'] : ['observe_save'])
+  },
+)
+
 it('keeps the first save confirmed when reading back the new note fails', async () => {
   let failedRead = false
   host.mobileRequest.mockImplementation(async (request: MobileRequest) => {

@@ -10,6 +10,12 @@ export function errorCode(error: unknown): string {
 interface Capture { epoch: number; id: string; session: string; path: string; generation: number; content: string }
 const knownRejection = new Set(['REVISION_CONFLICT', 'INVALID_OPERATION', 'UNSAFE_PATH', 'FILE_IDENTITY_CHANGED', 'SAVE_REQUIRES_REVIEW', 'DRAFT_SESSION_CHANGED', 'DRAFT_GENERATION_CONFLICT', 'PENDING_SAVE_REQUIRES_REVIEW', 'CANVAS_INVALID', 'CANVAS_TOO_LARGE', 'CANVAS_TOO_COMPLEX'])
 
+interface SaveRefreshFailure {
+  outcome: 'committed' | 'rejected' | 'cancelled' | 'unconfirmed'
+  reason: string
+  code: string
+}
+
 type SavePayload = Pick<SaveIntent, 'draft_id' | 'file_id' | 'path' | 'expected' | 'generation' | 'content'>
 
 function matchesSave(result: SaveIntent, frozen: SavePayload) {
@@ -31,7 +37,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   const state = reactive({
     view: null as DraftView | null, content: '', generation: 0, persistedGeneration: 0, savedGeneration: 0,
     loading: false, saving: false, checkingSave: false, persisting: false, composing: false, error: '',
-    pendingSave: null as SaveIntent | null, unknownSave: false, saveRefreshError: '',
+    pendingSave: null as SaveIntent | null, unknownSave: false, saveRefreshError: null as SaveRefreshFailure | null,
   })
   // A new checkout owns a fresh editor even if the host reuses its draft keys.
   const epoch = ref(0)
@@ -79,7 +85,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     rememberDraft(view.draft.generation, view.draft.content)
     state.savedGeneration = view.draft.saved_generation
     state.pendingSave = view.pending_save; state.unknownSave = Boolean(view.pending_save)
-    state.saveRefreshError = ''
+    state.saveRefreshError = null
     clearError(); state.composing = false
   }
   async function persist(c: Capture, owner: number) {
@@ -183,13 +189,16 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     unconfirmedPrepare = null
     state.savedGeneration = result.draft.saved_generation
     state.pendingSave = result.pending_save; state.unknownSave = Boolean(result.pending_save)
-    state.saveRefreshError = ''
+    state.saveRefreshError = null
   }
-  async function refreshAfterSave(c: Capture) {
+  // The operation and the subsequent status read have independent outcomes.
+  // An RPC error alone cannot tell us whether the host retained a prepared intent.
+  async function refreshAfterSave(c: Capture, outcome: SaveRefreshFailure['outcome'], reason = '') {
     try {
       await refresh(c)
     } catch (error) {
-      if (current(c)) state.saveRefreshError = errorCode(error)
+      if (current(c)) state.saveRefreshError = { outcome, reason, code: errorCode(error) }
+      if (outcome === 'rejected' || outcome === 'cancelled') throw error
     }
   }
   function saveBusy() { return state.loading || state.saving || state.checkingSave }
@@ -225,7 +234,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
           if (!current(c)) return
         }
         state.savedGeneration = c.generation; state.pendingSave = null; state.unknownSave = false
-        await refreshAfterSave(c)
+        await refreshAfterSave(c, 'committed')
       } catch (error) {
         if (current(c) && phase !== 'persist') {
           const code = errorCode(error)
@@ -233,7 +242,9 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
           state.unknownSave = !knownRejection.has(code)
           if (!state.unknownSave) unconfirmedPrepare = null
         }
-        if (current(c) && phase === 'apply' && knownRejection.has(errorCode(error))) await refresh(c).catch(() => undefined)
+        if (current(c) && phase === 'apply' && knownRejection.has(errorCode(error))) {
+          await refreshAfterSave(c, 'unconfirmed', errorCode(error))
+        }
         throw error
       } finally { if (current(c)) state.saving = false }
     })
@@ -244,13 +255,16 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     state.checkingSave = true
     const owner = feedback
     return enqueue(async () => {
-      const recoveringSavedView = Boolean(state.saveRefreshError)
+      const recoveringSavedView = state.saveRefreshError
       try {
         if (!current(c)) return
         await refresh(c)
-        if (current(c) && feedback === owner && !recoveringSavedView) clearError()
+        if (!current(c)) return
+        if (recoveringSavedView) {
+          if (recoveringSavedView.reason && !state.error && !state.pendingSave) reportError(recoveringSavedView.reason)
+        } else if (feedback === owner) clearError()
       } catch (error) {
-        if (current(c) && recoveringSavedView) state.saveRefreshError = errorCode(error)
+        if (current(c) && recoveringSavedView) state.saveRefreshError = { ...recoveringSavedView, code: errorCode(error) }
         else if (feedback === owner || !state.error) fail(c, error)
         throw error
       } finally { state.checkingSave = false }
@@ -273,7 +287,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   }
   async function original(action: 'apply_save' | 'cancel_save') {
     const c = capture(), pending = state.pendingSave
-    if (!c || !pending || saveBusy()) return
+    if (!c || !pending || saveBusy() || state.saveRefreshError) return
     const frozen = { ...pending }, id = frozen.operation_id
     state.saving = true; clearError()
     const owner = feedback
@@ -301,15 +315,19 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         state.pendingSave = null
         state.unknownSave = false
         if (result.state === 'committed') state.savedGeneration = frozen.generation
-        if (result.state === 'rejected' && (feedback === owner || !state.error)) reportError(result.error ?? 'SAVE_REQUIRES_REVIEW')
-        if (result.state === 'committed') await refreshAfterSave(c)
-        else await refresh(c)
+        if (result.state === 'rejected') {
+          const reason = result.error ?? 'SAVE_REQUIRES_REVIEW'
+          await refreshAfterSave(c, 'rejected', reason)
+          if (current(c) && (feedback === owner || !state.error)) reportError(reason)
+        } else {
+          await refreshAfterSave(c, result.state === 'committed' ? 'committed' : 'cancelled')
+        }
       } catch (error) {
-        if (feedback === owner || !state.error) fail(c, error)
         if (!receivedResult) {
+          if (feedback === owner || !state.error) fail(c, error)
           const rejected = knownRejection.has(errorCode(error))
           if (current(c)) state.unknownSave = !rejected
-          if (current(c) && rejected) await refresh(c).catch(() => undefined)
+          if (current(c) && rejected) await refreshAfterSave(c, 'unconfirmed', errorCode(error))
         }
         throw error
       }
