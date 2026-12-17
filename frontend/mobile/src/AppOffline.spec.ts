@@ -772,6 +772,57 @@ it.each(['committed', 'rejected', 'cancelled', 'interrupted'])(
   },
 )
 
+it('guards the Canvas save boundary until refresh without locking typing or accepting late images', async () => {
+  doc.path = draft.path = 'board.canvas'
+  doc.content = draft.content = board('original')
+  await start(); await openBoard()
+  const field = await selectBoardText()
+  await field.setValue('reviewed')
+  const canvas = wrapper!.getComponent({ name: 'MobileCanvas' })
+  canvas.vm.$emit('image'); await flushPromises()
+  const picker = wrapper!.get('input[type="file"]')
+  const file = new File([new Uint8Array([1])], 'late.png', { type: 'image/png' })
+  const read = vi.spyOn(file, 'arrayBuffer')
+  Object.defineProperty(picker.element, 'files', { value: [file], configurable: true })
+  let fail = true
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    if (request.kind === 'draft_status' && fail) throw Error('STATUS_INTERRUPTED')
+    return api(request)
+  })
+  await button('Save').trigger('click'); await flushPromises()
+  expect(wrapper!.text()).toContain('STATUS_INTERRUPTED')
+  await picker.trigger('change'); await flushPromises()
+  expect(read).not.toHaveBeenCalled()
+  canvas.vm.$emit('image'); await flushPromises()
+  expect(wrapper!.find('input[type="file"]').exists()).toBe(false)
+  for (const label of ['Rename', 'Delete']) {
+    expect(button(label).attributes('disabled')).toBeDefined()
+    button(label).element.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushPromises()
+  }
+  expect(host.mobileRequest.mock.calls.some(([r]) => ['read_note', 'prepare_mutation', 'prepare_canvas_image'].includes(r.kind))).toBe(false)
+  expect(button('Keep as a new note').attributes('disabled')).toBeUndefined()
+  fail = false
+  await button('Refresh note status').trigger('click'); await flushPromises()
+  expect(button('Rename').attributes('disabled')).toBeUndefined()
+  expect(button('Delete').attributes('disabled')).toBeUndefined()
+  await field.setValue('new input')
+  expect(field.element.value).toBe('new input')
+  canvas.vm.$emit('image'); await flushPromises()
+  expect(wrapper!.find('input[type="file"]').exists()).toBe(true)
+})
+
+it.each(['file_id', 'path', 'hash'])('checks the Canvas save boundary before reviewing deletion after a changed %s', async field => {
+  doc.path = draft.path = 'board.canvas'
+  doc.content = draft.content = board('saved')
+  await start(); await openBoard()
+  doc = { ...doc, [field]: field === 'path' ? 'other.canvas' : 'b'.repeat(64) }
+  await button('Delete').trigger('click'); await flushPromises()
+  expect(host.mobileRequest.mock.calls.some(([r]) => r.kind === 'prepare_mutation')).toBe(false)
+  expect(wrapper!.text()).toContain('MOBILE_EDITOR_CONTENT_CHANGED')
+  expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(board('saved'))
+})
+
 it('keeps the first save confirmed when reading back the new note fails', async () => {
   let failedRead = false
   host.mobileRequest.mockImplementation(async (request: MobileRequest) => {

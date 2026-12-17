@@ -92,7 +92,8 @@ const documentKey = () => session.state.view ? session.viewEpoch : 0
 const draftKey = () => session.state.view ? `${session.state.view.draft.id}:${session.state.view.draft.edit_session}` : ''
 watch(documentKey, () => { images.bind(); imagePicker.value = undefined; preview.value = false; canvasFieldsPending.value = false })
 // Reopening a draft can return the same ID, session and generation.
-watch(() => session.state.loading || navigationBusy.value, busy => {
+const saveUnsettled = computed(session.saveUnsettled)
+watch(() => saveUnsettled.value || navigationBusy.value, busy => {
   if (busy) imagePicker.value = undefined
 }, { flush: 'sync' })
 const basename = (path: string) => path.split('/').at(-1) || path
@@ -256,7 +257,7 @@ async function save() {
 function undo() { if (isCanvas.value) canvas.value?.undo(); else editor.value?.undo() }
 function redo() { if (isCanvas.value) canvas.value?.redo(); else editor.value?.redo() }
 async function selectImage() {
-  if (disposed || session.state.loading || navigationBusy.value || imageBlocked.value || session.state.composing || session.state.pendingSave) return
+  if (disposed || saveUnsettled.value || navigationBusy.value || imageBlocked.value || session.state.composing) return
   const selection = isCanvas.value ? canvas.value?.imagePosition() : editor.value?.selection()
   if (!selection) return
   // Each request gets a separate file input. A late change must not consume a newer selection.
@@ -314,7 +315,7 @@ async function imageSelected(event: Event) {
   const selected = imagePicker.value
   if (disposed || !selected?.input || selected.input !== event.currentTarget) return
   imagePicker.value = undefined
-  if (event.type === 'cancel') return
+  if (event.type === 'cancel' || saveUnsettled.value) return
   const file = selected.input.files?.[0]
   selected.input.value = ''
   if (file) await images.importFile(file, selected.selection, selected.key, selected.generation)
@@ -333,20 +334,32 @@ function notePath(value: string, format: 'markdown' | 'canvas') {
   const [first, ...parts] = withExtension.split('/')
   return [first, ...parts.filter(part => part !== '' && part !== '.')].join('/')
 }
+const fileReviewBlocked = computed(() => dirty.value || saveUnsettled.value || unavailableSaveTarget.value
+  || session.state.composing || imageBlocked.value || canvasFieldsPending.value || navigationBusy.value)
+function requireCurrentFile(doc: NoteDocument) {
+  const draft = session.state.view?.draft
+  if (fileReviewBlocked.value || !draft?.file_id || doc.file_id !== draft.file_id || doc.path !== draft.path
+    || doc.hash !== draft.base_hash || doc.content !== session.state.content || doc.deleted || doc.is_folder) {
+    throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
+  }
+}
 async function reviewFile(action: 'rename' | 'delete') {
   const key = documentKey(), generation = session.state.generation, file = session.state.view?.draft.file_id
-  if (!key || !file || dirty.value || session.state.composing || actionBusy.value || canvasNavigationBlocked.value) return
+  if (!key || !file || fileReviewBlocked.value || actionBusy.value || dialog.value) return
+  const active = () => !disposed && key === documentKey() && generation === session.state.generation && !dialog.value
   actionBusy.value = true
   try {
     await session.flush()
+    if (!active() || fileReviewBlocked.value) return
     const doc = await mobileRequest<NoteDocument>({ kind: 'read_note', file_id: file })
-    if (disposed || key !== documentKey() || generation !== session.state.generation) return
+    if (!active()) return
+    requireCurrentFile(doc)
     if (action === 'rename') {
       dialog.value = { kind: 'path', action, path: doc.path, format: /\.canvas$/i.test(doc.path) ? 'canvas' : 'markdown', doc, busy: false, error: '' }
       await nextTick(); pathInput.value?.focus()
     } else {
       const intent = await mobileRequest<MutationIntent>({ kind: 'prepare_mutation', action, file_id: doc.file_id, expected: doc.hash, destination: '' })
-      if (!disposed && key === documentKey()) dialog.value = { kind: 'mutation', intent, doc, busy: false, error: '' }
+      if (active() && !fileReviewBlocked.value) dialog.value = { kind: 'mutation', intent, doc, busy: false, error: '' }
     }
   } catch (error) { if (!disposed && key === documentKey()) session.reportError(errorCode(error)) }
   finally { if (!disposed) actionBusy.value = false }
@@ -361,6 +374,7 @@ async function submitPath() {
     else {
       const doc = active.doc
       if (!doc) throw new Error('FILE_NOT_FOUND')
+      requireCurrentFile(doc)
       const replacement = active.format === 'markdown' ? rebaseImportedImages(doc.content, doc.path, path) : undefined
       const intent = await mobileRequest<MutationIntent>({
         kind: 'prepare_mutation', action: 'rename', file_id: doc.file_id, expected: doc.hash, destination: path,
@@ -439,8 +453,7 @@ async function inspect(operation: PendingOperation) {
     }
   } catch (error) { if (active()) listError.value = errorCode(error) }
 }
-const discardBlocked = computed(() => saveBusy.value || session.state.composing
-  || Boolean(session.state.saveRefreshError) || saveNeedsReview.value || canvasFieldsPending.value
+const discardBlocked = computed(() => saveUnsettled.value || session.state.composing || canvasFieldsPending.value
   || imageBlocked.value || actionBusy.value || navigationBusy.value)
 function reviewDiscard() {
   if (dialog.value || discardBlocked.value) return
@@ -504,7 +517,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
     </main>
 
     <main v-else-if="session.state.view" class="editor-page" :aria-busy="session.state.loading">
-      <EditorToolbar touch :modes="isCanvas ? [] : [{id:'wysiwyg',label:t('写作','Writing')},{id:'source',label:t('源码','Source')}]" :mode="editorMode" @mode="changeEditorMode" :status-text="status" :status-kind="session.state.unknownSave ? 'conflict' : dirty ? 'dirty' : 'saved'" :save-label="session.state.saving ? copy.saving : copy.save" :can-save="!navigationBusy && !unavailableSaveTarget && dirty && !saveBusy && !session.state.composing && !saveNeedsReview && !session.state.saveRefreshError && !imageBlocked && !canvasFieldsPending" @save="save">
+      <EditorToolbar touch :modes="isCanvas ? [] : [{id:'wysiwyg',label:t('写作','Writing')},{id:'source',label:t('源码','Source')}]" :mode="editorMode" @mode="changeEditorMode" :status-text="status" :status-kind="session.state.unknownSave ? 'conflict' : dirty ? 'dirty' : 'saved'" :save-label="session.state.saving ? copy.saving : copy.save" :can-save="!navigationBusy && !unavailableSaveTarget && dirty && !saveUnsettled && !session.state.composing && !imageBlocked && !canvasFieldsPending" @save="save">
         <template #actions>
         <button class="button-secondary" :disabled="preview || session.state.composing || Boolean(dialog) || imageBlocked" @click="undo">{{ copy.undo }}</button>
         <button class="button-secondary" :disabled="preview || session.state.composing || Boolean(dialog) || imageBlocked" @click="redo">{{ copy.redo }}</button>
@@ -512,10 +525,10 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
         <details ref="fileActions" class="file-actions"><summary>{{ copy.more }}</summary><div class="action-menu">
           <button v-if="!isCanvas" class="quiet" :disabled="session.state.composing" @click="togglePreview">{{ preview ? copy.editText : copy.preview }}</button>
           <button v-if="exportAllowed" class="quiet" :disabled="session.state.composing || session.state.saving || imageBlocked || canvasNavigationBlocked" @click="openExport">{{ copy.exportContent }}</button>
-          <button v-if="!isCanvas" class="quiet" :disabled="preview || session.state.composing || session.state.saving || Boolean(session.state.pendingSave) || imageBlocked" @click="selectImage">{{ copy.addImage }}</button>
+          <button v-if="!isCanvas" class="quiet" :disabled="preview || session.state.composing || saveUnsettled || imageBlocked" @click="selectImage">{{ copy.addImage }}</button>
           <button class="quiet" :disabled="session.state.composing || canvasFieldsPending" @click="openPath('copy')">{{ copy.copy }}</button>
-          <button class="quiet" :disabled="dirty || session.state.saving || actionBusy || imageBlocked || canvasNavigationBlocked" @click="reviewFile('rename')">{{ copy.rename }}</button>
-          <button class="quiet danger" :disabled="dirty || session.state.saving || actionBusy || imageBlocked || canvasNavigationBlocked" @click="reviewFile('delete')">{{ copy.delete }}</button>
+          <button class="quiet" :disabled="fileReviewBlocked || actionBusy" @click="reviewFile('rename')">{{ copy.rename }}</button>
+          <button class="quiet danger" :disabled="fileReviewBlocked || actionBusy" @click="reviewFile('delete')">{{ copy.delete }}</button>
           <button class="quiet" :disabled="discardBlocked" @click="reviewDiscard">{{ copy.discard }}</button>
         </div></details>
         </template>
@@ -563,7 +576,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
       </section>
       <details v-if="session.state.error === 'REVISION_CONFLICT' && current && !session.state.saveRefreshError && !saveBusy" class="feedback"><summary>{{ copy.currentVersion }}</summary><pre>{{ current.content }}</pre><button class="quiet" @click="openPath('copy')">{{ copy.copy }}</button></details>
       <p v-if="session.state.view.current_error && !unavailableSaveTarget" class="feedback">{{ copy.missing }}</p>
-      <MobileCanvas v-if="isCanvas" :key="documentKey()" ref="canvas" :model-value="session.state.content" :language="language"
+      <MobileCanvas v-if="isCanvas" :key="documentKey()" :image-import-blocked="saveUnsettled" ref="canvas" :model-value="session.state.content" :language="language"
         :read-only="session.state.loading || Boolean(dialog) || exportOpen || actionBusy || imageBlocked || navigationBusy" @update:model-value="session.edit" @composition-start="session.compositionStart"
         @composition-end="session.compositionEnd" @error="session.reportError" @image="selectImage" @validation="pending => canvasFieldsPending = pending" @link="href => dialog = { kind: 'link', href, busy: false, error: '' }" />
       <RichEditor v-else-if="editorMode==='wysiwyg'" v-show="!preview" :key="documentKey()" ref="editor" :model-value="session.state.content" :path="session.state.view.draft.path" :label="copy.body" :language="language" :theme="resolvedTheme" :read-only="Boolean(dialog) || exportOpen || actionBusy || imageBlocked || navigationBusy" @update:model-value="session.edit" @composition-start="session.compositionStart" @composition-end="session.compositionEnd" @error="session.reportError" @image="selectImage" @link="href => dialog = { kind: 'link', href, busy: false, error: '' }" />

@@ -353,6 +353,43 @@ it('guards Canvas receipt refresh across repeated status failures and a newer dr
   } finally { session.dispose() }
 })
 
+it.each(['content', 'id', 'edit_session', 'path', 'file_id', 'pending_save', 'ok'])(
+  'keeps the Canvas save boundary until an exact new copy receipt (%s)', async field => {
+    const calls: MobileRequest[] = []
+    const session = createNoteSession((async (request: MobileRequest) => {
+      calls.push(request)
+      if (request.kind === 'open_draft') return pendingView
+      if (request.kind === 'observe_save') return committed
+      if (request.kind === 'draft_status') throw Error('STATUS_INTERRUPTED')
+      if (request.kind === 'persist_draft') return { ...savedView.draft, generation: request.generation, content: request.content }
+      if (request.kind === 'create_draft') {
+        const draft = { id: 'copy', path: 'copy.canvas', edit_session: 'copy-session', generation: 1,
+          saved_generation: 0, content: latest, file_id: null, base_hash: '' }
+        return { ...initial, draft: field === 'ok' ? draft : { ...draft, [field]: savedView.draft[field as keyof typeof savedView.draft] },
+          pending_save: field === 'pending_save' ? original : null }
+      }
+      throw Error('Unexpected ' + request.kind)
+    }) as NativeRequest)
+    try {
+      await session.openDraft('board')
+      await session.retryOriginal()
+      session.edit(latest)
+      if (field === 'ok') {
+        await session.copy('copy.canvas')
+        expect(session.state.view?.draft.id).toBe('copy')
+        expect(session.state.saveRefreshError).toBeNull()
+      } else {
+        await expect(session.copy('copy.canvas')).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+        expect(session.state.view?.draft.id).toBe('board')
+        expect(session.state.saveRefreshError).toMatchObject({ outcome: 'committed', code: 'STATUS_INTERRUPTED' })
+      }
+      expect(session.state.content).toBe(latest)
+      expect(calls.map(r => r.kind)).toEqual(['open_draft', 'observe_save', 'draft_status', 'persist_draft', 'create_draft'])
+      expect(calls.at(-1)).toEqual({ kind: 'create_draft', path: 'copy.canvas', content: latest })
+    } finally { session.dispose() }
+  },
+)
+
 async function saveCanvasWith(replies: Partial<Record<MobileRequest['kind'], unknown>>, recovering = false) {
   const calls: MobileRequest[] = []
   const session = createNoteSession((async (request: MobileRequest) => {

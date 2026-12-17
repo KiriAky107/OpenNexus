@@ -202,6 +202,9 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     }
   }
   function saveBusy() { return state.loading || state.saving || state.checkingSave }
+  function saveUnsettled() {
+    return saveBusy() || state.unknownSave || Boolean(state.pendingSave || state.saveRefreshError)
+  }
   async function save() {
     if (state.composing) throw new Error('INPUT_COMPOSITION_ACTIVE')
     const c = capture()
@@ -405,6 +408,16 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       const view = await enqueue(() => rpc<DraftView>({ kind: 'create_draft', path, content }))
       if (current(c) && request === navigation) {
         requireUnchanged(c)
+        // A rescue copy must be a new, unsaved draft of the exact requested text.
+        // Switching to an unrelated checkout would also drop the original save feedback.
+        const draft = view?.draft
+        if (!draft || typeof draft.id !== 'string' || !draft.id.trim() || draft.id === c.id
+          || typeof draft.edit_session !== 'string' || !draft.edit_session.trim() || draft.edit_session === c.session
+          || draft.path !== path || draft.content !== content || draft.file_id !== null || draft.base_hash !== ''
+          || draft.generation !== 1 || draft.saved_generation !== 0 || view.current !== null || view.current_error !== null
+          || view.pending_save !== null || view.pending_mutation !== null || view.pending_image != null) {
+          throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
+        }
         applyView(view)
       }
     } catch (error) { fail(c, error); throw error }
@@ -413,7 +426,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   function dispose() { disposed = true; navigation++; epoch.value++; stopTimer() }
   return {
     get viewEpoch() { return epoch.value },
-    state, edit, flush, save, saveBusy, checkResult, acceptImage, close, reviewDiscard, copy, dispose, clearError, reportError,
+    state, edit, flush, save, saveBusy, saveUnsettled, checkResult, acceptImage, close, reviewDiscard, copy, dispose, clearError, reportError,
     openNote: (file_id: string) => open(() => rpc<DraftView>({ kind: 'open_note', file_id })),
     openDraft: (draft_id: string) => open(() => rpc<DraftView>({ kind: 'open_draft', draft_id })),
     create: (path: string) => open(() => rpc<DraftView>({ kind: 'create_draft', path })),

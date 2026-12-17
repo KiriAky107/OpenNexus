@@ -63,6 +63,18 @@ function harness(mode: 'normal' | 'lost-prepare' | 'lost-apply' = 'normal', canv
   return { notes, image, replies, calls, file, key: 'a:lease-a', inserted: () => inserted, draft: () => draft, setPending }
 }
 
+it.each(['unknownSave', 'checkingSave', 'saving', 'saveRefreshError'] as const)(
+  'blocks image reads at the save boundary during %s', async field => {
+    const h = harness(); await h.notes.openDraft('a'); h.image.bind()
+    if (field === 'saveRefreshError') h.notes.state.saveRefreshError = { outcome: 'committed', code: 'STATUS_INTERRUPTED', reason: '' }
+    else h.notes.state[field] = true
+    await h.image.importFile(h.file, { from: 4, to: 6 }, h.key, 1)
+    expect(h.calls.map(r => r.kind)).toEqual(['open_draft'])
+    expect(h.image.state.error).toBe('PENDING_SAVE_REQUIRES_REVIEW')
+    expect(h.inserted()).toBe(0)
+  },
+)
+
 it('freezes exact selected bytes and UTF-16 range before one insertion, keeping Markdown unsaved', async () => {
   const h = harness(); await h.notes.openDraft('a'); h.image.bind()
   await h.image.importFile(h.file, { from: 4, to: 6 }, h.key, 1)

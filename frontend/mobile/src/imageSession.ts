@@ -118,6 +118,7 @@ export function createImageSession(notes: ReturnType<typeof createNoteSession>, 
     }
   }
   function requireReadyEditor() {
+    if (notes.saveUnsettled()) throw Error('PENDING_SAVE_REQUIRES_REVIEW')
     if (notes.state.composing) throw Error('INPUT_COMPOSITION_ACTIVE')
     if (/\.canvas$/i.test(notes.state.view?.draft.path ?? '') && !editor()?.canInsertImage?.()) {
       throw Error('CANVAS_EDITOR_CONTENT_CHANGED')
