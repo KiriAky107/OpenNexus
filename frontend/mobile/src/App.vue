@@ -21,6 +21,7 @@ import MobilePreview from './MobilePreview.vue'
 import ExportPanel from './ExportPanel.vue'
 import { mobileBackground, mobileCapabilities, mobileOnBack, mobileOpenExternal, mobileRequest, mobileVault, type MobileBackListener } from './native'
 import { mobileVaultPath } from './mobileMarkdown'
+import { matchMutation, matchesPreview, recoverMutation, replacementHash } from './mutationReceipt'
 import { createNoteSession, errorCode } from './noteSession'
 import { createImageSession, type ImageSelection } from './imageSession'
 import { errorText, languageKey, savedLanguage, text, type Language } from './locale'
@@ -151,7 +152,7 @@ const displayError = (code: string) => errorText(code, language.value)
 const number = (value: number) => new Intl.NumberFormat(language.value).format(value)
 
 interface PathDialog { kind: 'path'; action: 'create' | 'copy' | 'rename'; path: string; format: 'markdown' | 'canvas'; doc: NoteDocument | null; busy: boolean; error: string }
-interface MutationDialog { kind: 'mutation'; intent: MutationIntent; doc: NoteDocument | null; busy: boolean; error: string }
+interface MutationDialog { kind: 'mutation'; owner: number; generation: number; intent: MutationIntent; doc: NoteDocument | null; busy: boolean; error: string }
 interface DiscardDialog { kind: 'discard'; confirm: (active: () => boolean) => Promise<void>; busy: boolean; error: string }
 interface LinkDialog { kind: 'link'; href: string; busy: boolean; error: string }
 const dialog = ref<PathDialog | MutationDialog | DiscardDialog | LinkDialog | null>(null), pathInput = ref<HTMLInputElement>()
@@ -358,8 +359,9 @@ async function reviewFile(action: 'rename' | 'delete') {
       dialog.value = { kind: 'path', action, path: doc.path, format: /\.canvas$/i.test(doc.path) ? 'canvas' : 'markdown', doc, busy: false, error: '' }
       await nextTick(); pathInput.value?.focus()
     } else {
-      const intent = await mobileRequest<MutationIntent>({ kind: 'prepare_mutation', action, file_id: doc.file_id, expected: doc.hash, destination: '' })
-      if (active() && !fileReviewBlocked.value) dialog.value = { kind: 'mutation', intent, doc, busy: false, error: '' }
+      const frozen = { kind: action, file_id: doc.file_id, path: doc.path, expected: doc.hash, destination: '' } as const
+      const result = await mobileRequest<MutationIntent>({ kind: 'prepare_mutation', action, file_id: doc.file_id, expected: doc.hash, destination: '' })
+      if (active() && !fileReviewBlocked.value) showMutation(matchMutation(result, frozen, ['prepared']), doc)
     }
   } catch (error) { if (!disposed && key === documentKey()) session.reportError(errorCode(error)) }
   finally { if (!disposed) actionBusy.value = false }
@@ -376,61 +378,79 @@ async function submitPath() {
       if (!doc) throw new Error('FILE_NOT_FOUND')
       requireCurrentFile(doc)
       const replacement = active.format === 'markdown' ? rebaseImportedImages(doc.content, doc.path, path) : undefined
-      const intent = await mobileRequest<MutationIntent>({
+      const frozen = { kind: 'rename' as const, file_id: doc.file_id, path: doc.path, expected: doc.hash,
+        destination: path, replacement_hash: await replacementHash(replacement, doc.hash) }
+      if (disposed || dialog.value !== active) return
+      requireCurrentFile(doc)
+      const result = await mobileRequest<MutationIntent>({
         kind: 'prepare_mutation', action: 'rename', file_id: doc.file_id, expected: doc.hash, destination: path,
         ...(replacement === undefined ? {} : { replacement }),
       })
-      if (dialog.value === active) dialog.value = { kind: 'mutation', intent, doc, busy: false, error: '' }
+      if (disposed || dialog.value !== active) return
+      requireCurrentFile(doc)
+      showMutation(matchMutation(result, frozen, ['prepared']), doc)
       return
     }
     if (dialog.value === active) dialog.value = null
   } catch (error) { if (dialog.value === active) active.error = errorCode(error) }
   finally { if (dialog.value === active) active.busy = false }
 }
-async function checkMutation() {
-  const active = dialog.value
-  if (!active || active.kind !== 'mutation' || active.busy) return
-  active.busy = true; active.error = ''
-  try {
-    const observed = await mobileRequest<MutationIntent>({ kind: 'observe_mutation', operation_id: active.intent.operation_id })
-    if (dialog.value === active) active.intent = observed
-  } catch (error) { if (dialog.value === active) active.error = errorCode(error) }
-  finally { if (dialog.value === active) active.busy = false }
+function showMutation(intent: MutationIntent, doc: NoteDocument | null) {
+  dialog.value = { kind: 'mutation', owner: documentKey(), generation: session.state.generation,
+    intent, doc, busy: false, error: '' }
 }
-async function finishMutation(intent: MutationIntent) {
+
+function currentMutation(active: MutationDialog) {
+  if (disposed || dialog.value !== active) return false
+  if (active.owner !== documentKey() || (active.owner && (active.generation !== session.state.generation || fileReviewBlocked.value))) {
+    // A late acknowledgement cannot close a new checkout or discard more recent input.
+    dialog.value = null
+    if (active.owner === documentKey()) session.reportError('MOBILE_EDITOR_CONTENT_CHANGED')
+    return false
+  }
+  return true
+}
+
+async function finishMutation(active: MutationDialog) {
+  if (!currentMutation(active)) return
+  if (active.owner) await session.close()
+  if (disposed || dialog.value !== active) return
   dialog.value = null
-  // File actions require a clean draft and freeze the editor until resolved.
-  if (session.state.view) await session.close()
-  if (intent.kind === 'rename') directory.value = parent(intent.destination)
+  if (active.intent.kind === 'rename') directory.value = parent(active.intent.destination)
   notice.value = copy.value.completed; await load()
 }
-async function applyMutation() {
+
+async function resolveMutation(action: 'check' | 'apply_mutation' | 'cancel_mutation') {
   const active = dialog.value
-  if (!active || active.kind !== 'mutation' || active.busy) return
+  if (!active || active.kind !== 'mutation' || active.busy || !currentMutation(active)) return
+  const frozen = active.intent
   active.busy = true; active.error = ''
   try {
-    const checked = await mobileRequest<MutationIntent>({ kind: 'observe_mutation', operation_id: active.intent.operation_id })
-    const result = checked.state === 'committed' ? checked : await mobileRequest<MutationIntent>({ kind: 'apply_mutation', operation_id: checked.operation_id })
-    if (dialog.value !== active) return
+    if (frozen.state !== 'prepared') {
+      if (frozen.state === 'committed') await finishMutation(active)
+      else dialog.value = null
+      return
+    }
+    const operation_id = frozen.operation_id
+    const observed = await mobileRequest<MutationIntent>({ kind: 'observe_mutation', operation_id })
+    if (!currentMutation(active)) return
+    let result = matchMutation(observed, frozen, ['prepared', 'committed', 'cancelled', 'rejected'])
+    if (result.state === 'prepared' && action !== 'check') {
+      const reply = await mobileRequest<MutationIntent>({ kind: action, operation_id })
+      if (!currentMutation(active)) return
+      result = matchMutation(reply, frozen, action === 'apply_mutation' ? ['committed'] : ['cancelled', 'committed'])
+    }
     active.intent = result
-    if (result.state === 'committed') await finishMutation(result)
-  } catch (error) { if (dialog.value === active) active.error = errorCode(error) }
+    if (action === 'apply_mutation' && result.state === 'committed') await finishMutation(active)
+    if (action === 'cancel_mutation' && result.state === 'cancelled') dialog.value = null
+  } catch (error) { if (!disposed && dialog.value === active) active.error = errorCode(error) }
   finally { if (dialog.value === active) active.busy = false }
 }
 async function cancelDialog() {
   const active = dialog.value
   if (!active || active.busy) return
   if (active.kind !== 'mutation') { dialog.value = null; return }
-  if (active.intent.state === 'committed') { await finishMutation(active.intent); return }
-  active.busy = true; active.error = ''
-  try {
-    const checked = await mobileRequest<MutationIntent>({ kind: 'observe_mutation', operation_id: active.intent.operation_id })
-    const result = checked.state === 'committed' ? checked : await mobileRequest<MutationIntent>({ kind: 'cancel_mutation', operation_id: checked.operation_id })
-    if (dialog.value !== active) return
-    active.intent = result
-    if (result.state === 'cancelled') dialog.value = null
-  } catch (error) { if (dialog.value === active) active.error = errorCode(error) }
-  finally { if (dialog.value === active) active.busy = false }
+  await resolveMutation('cancel_mutation')
 }
 async function inspect(operation: PendingOperation) {
   if (loading.value) return
@@ -445,11 +465,18 @@ async function inspect(operation: PendingOperation) {
       if (operation.draft_id) await session.openDraft(operation.draft_id)
       await load()
     } else {
-      const intent = await mobileRequest<MutationIntent>({ kind: 'observe_mutation', operation_id: operation.operation_id })
-      if (!active()) return
+      const row = { ...operation }
+      const observed = await mobileRequest<MutationIntent>({ kind: 'observe_mutation', operation_id: row.operation_id })
+      if (!active() || dialog.value) return
+      const intent = recoverMutation(observed, row)
       let doc: NoteDocument | null = null
-      if (intent.state !== 'committed') { try { doc = await mobileRequest<NoteDocument>({ kind: 'read_note', file_id: intent.file_id }) } catch { /* The original receipt is still readable. */ } }
-      if (active()) dialog.value = { kind: 'mutation', intent, doc, busy: false, error: '' }
+      if (intent.state === 'prepared') {
+        try {
+          const preview = await mobileRequest<NoteDocument>({ kind: 'read_note', file_id: intent.file_id })
+          if (matchesPreview(preview, intent)) doc = preview
+        } catch { /* The original operation can still be checked after a move or delete. */ }
+      }
+      if (active() && !dialog.value) showMutation(intent, doc)
     }
   } catch (error) { if (active()) listError.value = errorCode(error) }
 }
@@ -642,7 +669,11 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
           <p role="status">{{ dialog.intent.state === 'committed' ? copy.completed : dialog.intent.state === 'cancelled' ? copy.cancelled : dialog.intent.state === 'rejected' ? copy.rejected : copy.prepared }}</p>
           <details v-if="dialog.doc"><summary>{{ copy.currentVersion }}</summary><pre>{{ dialog.doc.content }}</pre></details>
           <p v-if="dialog.error" role="alert">{{ displayError(dialog.error) }} <small>{{ dialog.error }}</small></p>
-          <div class="button-row"><button class="quiet" :disabled="dialog.busy" @click="cancelDialog">{{ dialog.intent.state === 'committed' ? copy.close : copy.cancel }}</button><button class="quiet" :disabled="dialog.busy" @click="checkMutation">{{ copy.check }}</button><button v-if="dialog.intent.state === 'prepared'" :disabled="dialog.busy" @click="applyMutation">{{ copy.confirm }}</button></div>
+          <div class="button-row"><button class="quiet" :disabled="dialog.busy" @click="cancelDialog">{{ dialog.intent.state === 'prepared' ? copy.cancel : copy.close }}</button>
+            <template v-if="dialog.intent.state === 'prepared'">
+              <button class="quiet" :disabled="dialog.busy" @click="resolveMutation('check')">{{ copy.check }}</button>
+              <button :disabled="dialog.busy" @click="resolveMutation('apply_mutation')">{{ copy.confirm }}</button>
+            </template></div>
         </template>
         <template v-else-if="dialog.kind === 'link'">
           <h2 id="dialog-title">{{ copy.linkAddress }}</h2><pre>{{ dialog.href }}</pre>

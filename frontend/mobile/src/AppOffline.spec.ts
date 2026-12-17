@@ -708,6 +708,158 @@ it.each(['Recovered/Recovered', 'Recovered//./Recovered'])('preserves an importe
   expect(host.mobileRequest.mock.calls.some(([request]) => request.kind === 'apply_save')).toBe(false)
 })
 
+async function reviewBoardDelete() {
+  doc.path = draft.path = 'board.canvas'
+  doc.content = draft.content = board('saved')
+  await start(); await openBoard()
+  await button('Delete').trigger('click'); await flushPromises()
+}
+
+function mutationCalls() {
+  return host.mobileRequest.mock.calls.map(([request]) => request).filter(r => r.kind.endsWith('_mutation'))
+}
+
+it.each([
+  { operation_id: ' ' }, { kind: 'rename' }, { path: 'other.canvas' }, { file_id: 'other' },
+  { destination: 'other.canvas' }, { expected: 'b'.repeat(64) }, { replacement_hash: 'b'.repeat(64) }, { state: 'committed' },
+])('rejects a mismatched Canvas prepare mutation receipt %o', async change => {
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    const result = await api(request)
+    return request.kind === 'prepare_mutation' ? { ...mutation!, ...change } : result
+  })
+  await reviewBoardDelete()
+  expect(wrapper!.text()).toContain('MOBILE_MUTATION_NOT_CONFIRMED')
+  expect(wrapper!.text()).not.toContain('Apply reviewed action')
+  expect(mutationCalls()).toHaveLength(1)
+})
+
+it.each(['Check original result', 'Apply reviewed action', 'Cancel'])(
+  'retains the reviewed mutation receipt on a different observed operation during %s', async label => {
+    await reviewBoardDelete()
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => request.kind === 'observe_mutation'
+      ? { ...mutation!, operation_id: 'foreign-id' } : api(request))
+    await button(label).trigger('click'); await flushPromises()
+    expect(mutationCalls().slice(1)).toEqual([{ kind: 'observe_mutation', operation_id: 'original-native-file-action' }])
+    expect(wrapper!.get('.mobile-dialog').text()).toContain('MOBILE_MUTATION_NOT_CONFIRMED')
+    expect(wrapper!.get('.mobile-dialog').text()).toContain('original-native-file-action')
+    expect(wrapper!.text()).not.toContain('foreign-id')
+  },
+)
+
+it.each(['cancelled', 'rejected'])('does not apply a %s mutation receipt', async state => {
+  await reviewBoardDelete()
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => request.kind === 'observe_mutation'
+    ? { ...mutation!, state } : api(request))
+  await button('Apply reviewed action').trigger('click'); await flushPromises()
+  expect(wrapper!.text()).not.toContain('Apply reviewed action')
+  await wrapper!.get('.mobile-dialog .button-row button').trigger('click'); await flushPromises()
+  expect(mutationCalls().map(r => r.kind)).toEqual(['prepare_mutation', 'observe_mutation'])
+  expect(wrapper!.find('.mobile-dialog').exists()).toBe(false)
+  expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(board('saved'))
+})
+
+it.each(['apply_mutation', 'cancel_mutation'])('preserves Canvas after a mismatched %s mutation receipt', async kind => {
+  await reviewBoardDelete()
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => request.kind === kind
+    ? { ...mutation!, expected: 'b'.repeat(64), state: kind === 'apply_mutation' ? 'committed' : 'cancelled' } : api(request))
+  await button(kind === 'apply_mutation' ? 'Apply reviewed action' : 'Cancel').trigger('click'); await flushPromises()
+  expect(wrapper!.get('.mobile-dialog').text()).toContain('MOBILE_MUTATION_NOT_CONFIRMED')
+  expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(board('saved'))
+  expect(mutationCalls().map(r => r.kind)).toEqual(['prepare_mutation', 'observe_mutation', kind])
+})
+
+it.each(['observe_mutation', 'apply_mutation'])('keeps late Canvas edits during a delayed %s mutation receipt', async kind => {
+  await reviewBoardDelete()
+  let finish!: () => void
+  const gate = new Promise<void>(resolve => { finish = resolve })
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    if (request.kind === kind) await gate
+    return api(request)
+  })
+  await button('Apply reviewed action').trigger('click'); await flushPromises()
+  expect(mutationCalls().at(-1)?.kind).toBe(kind)
+  wrapper!.getComponent({ name: 'MobileCanvas' }).vm.$emit('update:modelValue', board('late'))
+  finish(); await flushPromises()
+  expect(mutationCalls().filter(r => r.kind === 'apply_mutation')).toHaveLength(kind === 'apply_mutation' ? 1 : 0)
+  expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(board('late'))
+  expect(wrapper!.text()).toContain('MOBILE_EDITOR_CONTENT_CHANGED')
+})
+
+it('rejects a recovered mutation receipt that differs from the selected pending row', async () => {
+  const row = { kind: 'delete', path: 'board.canvas', destination: '', state: 'prepared', operation_id: 'selected', draft_id: null, error: null }
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    if (request.kind === 'list_pending') return { items: [row], total: 1 }
+    if (request.kind === 'observe_mutation') return { ...row, path: 'different.canvas', file_id: doc.file_id, expected: doc.hash }
+    return api(request)
+  })
+  await start()
+  await wrapper!.get('button[title="Check operations"]').trigger('click'); await flushPromises()
+  await wrapper!.get('.notes-page .note-row').trigger('click'); await flushPromises()
+  expect(wrapper!.find('.mobile-dialog').exists()).toBe(false)
+  expect(host.mobileRequest.mock.calls.some(([r]) => r.kind === 'read_note')).toBe(false)
+  expect(wrapper!.text()).toContain('Could not confirm this file action')
+})
+
+it.each(['same', 'changed'])('checks the reviewed Canvas rename destination on the %s mutation receipt', async mode => {
+  doc.path = draft.path = 'board.canvas'
+  doc.content = draft.content = board('saved')
+  await start(); await openBoard()
+  await button('Rename').trigger('click'); await flushPromises()
+  await wrapper!.get('.mobile-dialog input').setValue('next')
+  await button('Review action').trigger('click'); await flushPromises()
+  expect(mutation?.destination).toBe('next.canvas')
+  if (mode === 'changed') mutation!.destination = 'wrong.canvas'
+  await button('Apply reviewed action').trigger('click'); await flushPromises()
+  if (mode === 'changed') {
+    expect(mutationCalls().at(-1)?.kind).toBe('observe_mutation')
+    expect(wrapper!.get('.mobile-dialog').text()).toContain('next.canvas')
+    expect(wrapper!.get('.mobile-dialog').text()).toContain('MOBILE_MUTATION_NOT_CONFIRMED')
+  } else {
+    expect(mutationCalls().at(-1)).toEqual({ kind: 'apply_mutation', operation_id: 'original-native-file-action' })
+    expect(wrapper!.find('.mobile-dialog').exists()).toBe(false)
+  }
+})
+
+it('accepts a matching cancellation mutation receipt without closing the Canvas', async () => {
+  await reviewBoardDelete()
+  await button('Cancel').trigger('click'); await flushPromises()
+  expect(mutationCalls().slice(1)).toEqual([
+    { kind: 'observe_mutation', operation_id: 'original-native-file-action' },
+    { kind: 'cancel_mutation', operation_id: 'original-native-file-action' },
+  ])
+  expect(wrapper!.find('.mobile-dialog').exists()).toBe(false)
+  expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(board('saved'))
+})
+
+it.each(['exact', 'omitted', 'changed'])('checks the %s Markdown image replacement hash in the mutation receipt', async mode => {
+  draft.content = doc.content = '![example](' + imagePath + ')'
+  const moved = '![example](../' + imagePath + ')'
+  const bytes = new TextEncoder().encode(moved)
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
+  const hash = Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('')
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    const reply = await api(request)
+    if (request.kind !== 'prepare_mutation' || mode === 'omitted') return reply
+    mutation!.replacement_hash = mode === 'exact' ? hash : 'b'.repeat(64)
+    return clone(mutation)
+  })
+  await start(); await open()
+  await button('Rename').trigger('click'); await flushPromises()
+  await wrapper!.get('.mobile-dialog input').setValue('notes/moved')
+  await button('Review action').trigger('click')
+  await vi.waitFor(() => expect(mutationCalls()).toHaveLength(1))
+  await flushPromises()
+  expect(mutationCalls()[0]).toMatchObject({ destination: 'notes/moved.md', replacement: moved })
+  if (mode === 'exact') {
+    expect(wrapper!.get('.mobile-dialog').text()).toContain('Apply reviewed action')
+    await button('Apply reviewed action').trigger('click'); await flushPromises()
+    expect(mutationCalls().at(-1)?.kind).toBe('apply_mutation')
+  } else {
+    expect(wrapper!.get('.mobile-dialog').text()).toContain('Could not confirm this file action')
+    expect(wrapper!.text()).not.toContain('Apply reviewed action')
+  }
+})
+
 it('preserves a frozen deletion across an accessible dialog language switch', async () => {
   await start(); await open(); await wrapper!.get('.file-actions summary').trigger('click')
   await button('Delete').trigger('click'); await flushPromises()
