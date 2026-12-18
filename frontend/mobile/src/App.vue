@@ -22,14 +22,14 @@ import ExportPanel from './ExportPanel.vue'
 import { mobileBackground, mobileCapabilities, mobileOnBack, mobileOpenExternal, mobileRequest, mobileVault, type MobileBackListener } from './native'
 import { mobileVaultPath } from './mobileMarkdown'
 import { matchMutation, matchesPreview, recoverMutation, replacementHash } from './mutationReceipt'
-import { createNoteSession, errorCode } from './noteSession'
-import { createImageSession, type ImageSelection } from './imageSession'
+import { createNoteSession, errorCode, reviewListedSave } from './noteSession'
+import { createImageSession, reviewListedImage, type ImageSelection } from './imageSession'
 import { errorText, languageKey, savedLanguage, text, type Language } from './locale'
 import { canvasText } from './canvasLocale'
 import { useMobileTheme } from './theme'
 import { resolveCanvasFile } from '../../src/services/workspaceDocuments'
 import { rebaseImportedImages } from './mobileMarkdown'
-import type { DraftSummary, DraftView, Entry, MutationIntent, NoteDocument, NotePage, Page, PendingOperation, SaveIntent } from './types'
+import type { DraftSummary, DraftView, Entry, ImageIntent, MutationIntent, NoteDocument, NotePage, Page, PendingOperation, SaveIntent } from './types'
 
 const language = ref<Language>(savedLanguage()), copy = computed(() => text(language.value))
 const appearanceEnabled = ref(false)
@@ -580,23 +580,51 @@ async function resumeMutation(event: Event) {
     if (!disposed && pausedMutation.value === review) review.error = errorCode(error)
   } finally { if (!disposed) actionBusy.value = false }
 }
+async function inspectDraft(row: PendingOperation, current: () => boolean) {
+  const { operation_id, draft_id, path, destination } = row
+  const save = row.kind === 'save'
+  const invalid = save ? 'MOBILE_SAVE_NOT_CONFIRMED' : 'MOBILE_IMAGE_NOT_CONFIRMED'
+  if (row.state !== 'prepared' || typeof draft_id !== 'string' || !draft_id.trim()
+    || typeof operation_id !== 'string' || !operation_id.trim() || typeof path !== 'string' || !path.trim()
+    || (save ? destination !== '' : typeof destination !== 'string' || !destination.trim())) throw Error(invalid)
+  const result = await mobileRequest<SaveIntent | ImageIntent>({ kind: save ? 'observe_save' : 'observe_image', operation_id })
+  if (!current() || session.state.loading || session.state.view) return
+  if (!result || result.operation_id !== operation_id || result.draft_id !== draft_id || result.path !== path
+    || (save ? 'asset_path' in result : !('asset_path' in result) || 'content' in result)) throw Error(invalid)
+  const validate = 'asset_path' in result ? reviewListedImage(result, destination) : reviewListedSave(result)
+  const { generation, state } = result
+  await session.openDraft(draft_id, {
+    active: current,
+    validate(view) {
+      const draft = view.draft
+      if (!draft || draft.id !== draft_id || draft.path !== path || typeof draft.edit_session !== 'string'
+        || !draft.edit_session.trim() || typeof draft.content !== 'string' || !Number.isSafeInteger(draft.generation)
+        || draft.generation < generation || !Number.isSafeInteger(draft.saved_generation)
+        || draft.saved_generation < 0 || draft.saved_generation > draft.generation) throw Error(invalid)
+      validate(view)
+    },
+  })
+  if (!current()) return
+  if (state === 'committed') notice.value = copy.value.completed
+  await load()
+}
+
 async function inspect(event: Event, operation: PendingOperation | MutationIntent) {
   const available = () => !disposed && tab.value === 'pending' && !session.state.view && !session.state.loading
     && !navigationBusy.value && !loading.value && !actionBusy.value && !dialog.value
   if (!available() || !(event.currentTarget instanceof HTMLElement) || !event.currentTarget.isConnected) return
   const revision = ++inspectionRevision, page = listRevision
-  const active = () => available() && revision === inspectionRevision && page === listRevision
+  const current = () => !disposed && revision === inspectionRevision && page === listRevision
+    && tab.value === 'pending' && !navigationBusy.value && !dialog.value
+  const active = () => available() && current()
   const paused = pausedFiles.get(operation.operation_id)
   if ('file_id' in operation ? paused !== operation : !pendingPage.value.items.includes(operation)) return
   if (paused && paused.kind !== operation.kind) { listError.value = 'MOBILE_MUTATION_NOT_CONFIRMED'; return }
   listError.value = ''
   try {
     if (operation.kind === 'save' || operation.kind === 'image') {
-      const result = await mobileRequest<SaveIntent>({ kind: operation.kind === 'save' ? 'observe_save' : 'observe_image', operation_id: operation.operation_id })
-      if (!active()) return
-      if (result.state === 'committed') notice.value = copy.value.completed
-      if (operation.draft_id) await session.openDraft(operation.draft_id)
-      await load()
+      notice.value = ''
+      await inspectDraft({ ...operation }, current)
     } else {
       const row = 'file_id' in operation ? null : { ...operation }
       const observed = await mobileRequest<MutationIntent>({ kind: 'observe_mutation', operation_id: operation.operation_id })

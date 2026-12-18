@@ -821,6 +821,122 @@ async function openPendingBoards() {
 }
 
 const pendingButtons = () => wrapper!.findAll('.notes-page .note-row')
+async function openPendingDraft(kind: 'save' | 'image', scenario: string) {
+  doc.path = draft.path = 'board.canvas'
+  draft.content = doc.content = board('saved')
+  if (kind === 'save') prepareBoardSave('selected')
+  else image = pendingBoardImage('selected')
+  const row = { operation_id: 'selected', kind, draft_id: draft.id, path: draft.path,
+    destination: kind === 'image' ? imagePath : '', state: 'prepared', error: null }
+  const original = clone((kind === 'save' ? pending : image)!)
+  if (scenario === 'later edits') { draft.generation++; draft.content = board('later') }
+  if (scenario === 'wrong destination') row.destination = 'other'
+  if (scenario === 'invalid draft') row.draft_id = ' '
+  let finish!: () => void
+  const gate = new Promise<void>(resolve => { finish = resolve })
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    if (request.kind === 'list_pending') return { items: [clone(row)], total: 1 }
+    if (request.kind === 'observe_save' || request.kind === 'observe_image') {
+      if (scenario === 'late observation') await gate
+      if (scenario === 'foreign operation') return { ...original, operation_id: 'other', state: 'committed' }
+      if (scenario === 'foreign draft') return { ...original, draft_id: 'other' }
+      if (scenario === 'wrong path') return { ...original, path: 'other.canvas' }
+      if (scenario === 'unknown') return { ...original, state: 'unknown' }
+      if (scenario === 'false success') return { ...original, state: 'committed', error: 'DISK_FULL' }
+      if (scenario === 'committed' || scenario === 'unconfirmed commit') return { ...original, state: 'committed' }
+      if (scenario === 'wrong payload') return { ...original, expected: 'invalid', hash: 'invalid' }
+      return original
+    }
+    if (request.kind === 'open_draft') {
+      if (scenario === 'late checkout') await gate
+      if (scenario === 'committed') {
+        if (kind === 'save') { draft.saved_generation = draft.generation; pending = null }
+        else { draft.generation++; draft.content = image!.content_after; image = null }
+      }
+      const view = snapshot()
+      if (scenario === 'wrong checkout') view.draft.id = 'other'
+      if (scenario === 'changed receipt') {
+        if (view.pending_save) view.pending_save.content = board('unreviewed')
+        if (view.pending_image) view.pending_image.content_after = board('unreviewed')
+      }
+      if (scenario === 'mutated ID') {
+        original.operation_id = 'other'
+        if (view.pending_save) view.pending_save.operation_id = 'other'
+        if (view.pending_image) view.pending_image.operation_id = 'other'
+      }
+      return view
+    }
+    return api(request)
+  })
+  await start()
+  await wrapper!.get('button[title="Check operations"]').trigger('click'); await flushPromises()
+  host.mobileRequest.mockClear()
+  await pendingButtons()[0].trigger('click'); await flushPromises()
+  return finish
+}
+
+for (const kind of ['save', 'image'] as const) {
+  it.each(['foreign operation', 'foreign draft', 'wrong path', 'unknown', 'false success', 'invalid draft', 'wrong destination', 'wrong payload'])(
+    'rejects the ' + kind + ' pending draft row before checkout (%s)', async scenario => {
+      await openPendingDraft(kind, scenario)
+      const requests = host.mobileRequest.mock.calls.map(([r]) => r.kind)
+      expect(requests).not.toContain('open_draft')
+      expect(wrapper!.find('.editor-page').exists()).toBe(false)
+      expect(wrapper!.text()).not.toContain('Completed')
+      expect(wrapper!.text()).toContain('Could not confirm')
+    },
+  )
+
+  it.each(['wrong checkout', 'changed receipt', 'mutated ID', 'unconfirmed commit', 'late observation', 'late checkout'])(
+    'does not replace the list with an unrelated ' + kind + ' pending draft row (%s)', async scenario => {
+      const finish = await openPendingDraft(kind, scenario)
+      if (scenario.startsWith('late')) { await button('Refresh').trigger('click'); await flushPromises() }
+      finish(); await flushPromises()
+      expect(wrapper!.find('.notes-page').exists()).toBe(true)
+      expect(wrapper!.find('.editor-page').exists()).toBe(false)
+      if (!scenario.startsWith('late')) expect(wrapper!.text()).toContain('Could not confirm')
+      else expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'list_pending')).toHaveLength(1)
+    },
+  )
+
+  it.each(['prepared', 'later edits', 'committed'])(
+    'opens the matching ' + kind + ' pending draft row without replaying it (%s)', async scenario => {
+      await openPendingDraft(kind, scenario)
+      expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(draft.content)
+      const requests = host.mobileRequest.mock.calls.map(([r]) => r)
+      expect(requests.slice(0, 2)).toEqual([{ kind: 'observe_' + kind, operation_id: 'selected' }, { kind: 'open_draft', draft_id: draft.id }])
+      expect(requests.some(r => /^(prepare|apply|cancel|persist)_/.test(r.kind))).toBe(false)
+      if (scenario !== 'committed') expect(wrapper!.text()).toContain('selected')
+    },
+  )
+}
+
+it.each(['disk full', 'late edit'])('keeps input before leaving for a pending draft row (%s)', async scenario => {
+  doc.path = draft.path = 'board.canvas'
+  draft.content = doc.content = board('saved')
+  let finish!: () => void
+  const gate = new Promise<void>(resolve => { finish = resolve })
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    if (request.kind === 'persist_draft') {
+      if (scenario === 'disk full') throw Error('DISK_FULL')
+      await gate
+    }
+    return api(request)
+  })
+  await start(); await openBoard()
+  const editor = wrapper!.getComponent({ name: 'MobileCanvas' })
+  editor.vm.$emit('update:modelValue', board('first'))
+  await flushPromises()
+  host.mobileRequest.mockClear()
+  await wrapper!.get('button[title="Check operations"]').trigger('click'); await flushPromises()
+  if (scenario === 'late edit') editor.vm.$emit('update:modelValue', board('later'))
+  finish(); await flushPromises()
+  expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(board(scenario === 'late edit' ? 'later' : 'first'))
+  expect(host.mobileRequest.mock.calls.map(([r]) => r.kind)).toEqual(['persist_draft'])
+  expect(doc.content).toBe(board('saved'))
+  if (scenario === 'disk full') expect(wrapper!.text()).toContain('DISK_FULL')
+})
+
 async function pausePendingBoard(index: number) {
   await pendingButtons()[index].trigger('click'); await flushPromises()
   host.mobileRequest.mockRejectedValueOnce(Error('MOBILE_HOST_INTERRUPTED'))

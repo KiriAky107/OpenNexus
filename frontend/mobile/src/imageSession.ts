@@ -66,17 +66,21 @@ function matchesSelection(intent: ImageIntent, selected: SelectedImage) {
   return intent.content_after === intent.content_before.slice(0, selection.from) + link + intent.content_before.slice(selection.to)
 }
 
-function requirePrepared(intent: ImageIntent, draft: Draft, selected?: SelectedImage) {
-  // A reopened draft may have later edits. The older operation can still be reviewed and cancelled.
-  if (!intent || intent.state !== 'prepared' || intent.error !== null
-    || typeof intent.operation_id !== 'string' || !intent.operation_id.trim()
-    || intent.draft_id !== draft.id || intent.path !== draft.path
-    || !Number.isSafeInteger(intent.generation) || intent.generation < 0 || intent.generation > draft.generation
-    || (intent.generation === draft.generation && intent.content_before !== draft.content)
+function requireImagePayload(intent: ImageIntent) {
+  if (!intent || intent.error !== null || typeof intent.operation_id !== 'string' || !intent.operation_id.trim()
+    || typeof intent.path !== 'string' || !Number.isSafeInteger(intent.generation) || intent.generation < 0
     || !Number.isSafeInteger(intent.size) || intent.size < 1 || intent.size > 5 * 1024 * 1024
     || typeof intent.content_before !== 'string' || typeof intent.content_after !== 'string' || !intent.content_after
     || ![intent.asset_path, intent.reference, intent.hash].every(value => typeof value === 'string' && value.trim())
-    || !matchesAsset(intent)
+    || !matchesAsset(intent)) throw Error(invalidReceipt)
+}
+
+function requirePrepared(intent: ImageIntent, draft: Draft, selected?: SelectedImage) {
+  // A reopened draft may have later edits. The older operation can still be reviewed and cancelled.
+  requireImagePayload(intent)
+  if (intent.state !== 'prepared' || intent.draft_id !== draft.id || intent.path !== draft.path
+    || intent.generation > draft.generation
+    || (intent.generation === draft.generation && intent.content_before !== draft.content)
     || (selected && (intent.generation !== draft.generation || !matchesSelection(intent, selected)))) {
     throw Error(invalidReceipt)
   }
@@ -90,6 +94,27 @@ function requireReceipt(reply: ImageIntent, original: ImageIntent, states: Image
     || reply.content_before !== original.content_before || reply.content_after !== original.content_after
     || reply.asset_path !== original.asset_path || reply.reference !== original.reference
     || reply.hash !== original.hash || reply.size !== original.size) throw Error(invalidReceipt)
+}
+
+export function reviewListedImage(result: ImageIntent, destination: string) {
+  requireImagePayload(result)
+  if (result.asset_path !== destination || !['prepared', 'committed', 'cancelled'].includes(result.state)) throw Error(invalidReceipt)
+  const original = { ...result }
+  return (view: DraftView) => {
+    if (view.pending_save !== null) throw Error(invalidReceipt)
+    if (original.state === 'prepared') {
+      requirePrepared(original, view.draft)
+      if (!view.pending_image) throw Error(invalidReceipt)
+      requireReceipt(view.pending_image, original, ['prepared'])
+      return
+    }
+    if (view.pending_image !== null) throw Error(invalidReceipt)
+    if (original.state === 'committed') {
+      requireInsertion(original)
+      if (view.draft.generation <= original.generation || (view.draft.generation === original.generation + 1
+        && view.draft.content !== original.content_after)) throw Error(invalidReceipt)
+    }
+  }
 }
 
 function requireStatus(view: DraftView, expected: Draft) {

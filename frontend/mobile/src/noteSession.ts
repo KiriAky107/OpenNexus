@@ -24,14 +24,49 @@ function matchesSave(result: SaveIntent, frozen: SavePayload) {
     && result.generation === frozen.generation && result.content === frozen.content
 }
 
-function requireSaveReceipt(result: SaveIntent, frozen: SavePayload, states: SaveIntent['state'][], id?: string) {
+function requireSaveState(result: SaveIntent, states: SaveIntent['state'][]) {
   if (!result || typeof result.operation_id !== 'string' || !result.operation_id.trim()
-    || (id !== undefined && result.operation_id !== id) || !matchesSave(result, frozen)
     || !states.includes(result.state)
     || (result.error !== null && (result.state === 'committed' || typeof result.error !== 'string'))) {
     throw new Error('MOBILE_SAVE_NOT_CONFIRMED')
   }
 }
+
+function requireSaveReceipt(result: SaveIntent, frozen: SavePayload, states: SaveIntent['state'][], id?: string) {
+  requireSaveState(result, states)
+  if ((id !== undefined && result.operation_id !== id) || !matchesSave(result, frozen)) {
+    throw Error('MOBILE_SAVE_NOT_CONFIRMED')
+  }
+}
+
+// The pending list has no text, generation or file identity. Bind the checkout to
+// the observed receipt before installing its draft or enabling recovery controls.
+export function reviewListedSave(result: SaveIntent) {
+  const invalid = 'MOBILE_SAVE_NOT_CONFIRMED'
+  if (!result || !Number.isSafeInteger(result.generation) || result.generation < 1
+    || typeof result.content !== 'string' || typeof result.expected !== 'string'
+    || (result.file_id === null ? result.expected !== ''
+      : typeof result.file_id !== 'string' || !result.file_id.trim() || !/^[a-f0-9]{64}$/.test(result.expected))) {
+    throw Error(invalid)
+  }
+  requireSaveState(result, ['prepared', 'committed', 'cancelled', 'rejected'])
+  const original = { ...result }
+  return (view: DraftView) => {
+    const draft = view.draft
+    if (view.pending_image != null || (original.file_id !== null && draft.file_id !== original.file_id)
+      || (draft.generation === original.generation && draft.content !== original.content)) throw Error(invalid)
+    if (original.state !== 'prepared') {
+      if (view.pending_save !== null || (original.state === 'committed'
+        && (!draft.file_id || draft.saved_generation < original.generation))) throw Error(invalid)
+      return
+    }
+    if (!view.pending_save || draft.file_id !== original.file_id || draft.base_hash !== original.expected
+      || draft.saved_generation >= original.generation) throw Error(invalid)
+    requireSaveReceipt(view.pending_save, original, ['prepared'], original.operation_id)
+  }
+}
+
+interface DraftReview { active: () => boolean; validate: (view: DraftView) => void }
 
 export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   const state = reactive({
@@ -126,21 +161,25 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       await persist(c, owner)
     })
   }
-  async function open(action: () => Promise<DraftView>) {
+  async function open(action: () => Promise<DraftView>, review?: DraftReview) {
     const request = ++navigation, previous = capture(), owner = feedback
+    const currentRequest = () => !disposed && request === navigation && (!review || review.active())
     state.loading = true
     try {
       await flush()
-      const view = await enqueue(() => {
+      const view = await enqueue(async () => {
+        if (review && !currentRequest()) return
         requireUnchanged(previous)
         return action()
       })
-      if (!disposed && request === navigation) {
+      if (currentRequest()) {
+        if (!view) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
         requireUnchanged(previous)
+        review?.validate(view)
         applyView(view)
       }
     } catch (error) {
-      if (!disposed && request === navigation && (feedback === owner || !state.error)) reportError(errorCode(error))
+      if (currentRequest() && (feedback === owner || !state.error)) reportError(errorCode(error))
       throw error
     } finally { if (!disposed && request === navigation) state.loading = false }
   }
@@ -428,7 +467,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     get viewEpoch() { return epoch.value },
     state, edit, flush, save, saveBusy, saveUnsettled, checkResult, acceptImage, close, reviewDiscard, copy, dispose, clearError, reportError,
     openNote: (file_id: string) => open(() => rpc<DraftView>({ kind: 'open_note', file_id })),
-    openDraft: (draft_id: string) => open(() => rpc<DraftView>({ kind: 'open_draft', draft_id })),
+    openDraft: (draft_id: string, review?: DraftReview) => open(() => rpc<DraftView>({ kind: 'open_draft', draft_id }), review),
     create: (path: string) => open(() => rpc<DraftView>({ kind: 'create_draft', path })),
     retryOriginal: () => original('apply_save'), cancelOriginal: () => original('cancel_save'),
     compositionStart: () => { state.composing = true; stopTimer() },
