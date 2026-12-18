@@ -13,7 +13,7 @@ const unregister = vi.fn()
 let back: () => void
 let persist: ((request: { generation: number; content: string }) => Promise<unknown>) | undefined
 let format = 'markdown'
-const draft = () => ({ id: 'owned', file_id: null, path: format === 'canvas' ? 'owned.canvas' : 'owned.md', base_hash: '', generation: 1, saved_generation: 0, content: format === 'canvas' ? '{"nodes":[],"edges":[]}' : '', edit_session: 'lease' })
+const draft = () => ({ id: 'owned', file_id: null, path: format === 'canvas' ? 'owned.canvas' : 'owned.md', base_hash: '', generation: 1, saved_generation: 0, content: format === 'canvas' ? '{\n  "nodes": [],\n  "edges": []\n}\n' : '', edit_session: 'lease' })
 const button = (wrapper: ReturnType<typeof mount>, label: string) => { const found = wrapper.findAll('button').find(item => item.text() === label); if (!found) throw Error(`Missing ${label}`); return found }
 
 beforeEach(() => {

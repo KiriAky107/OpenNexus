@@ -281,6 +281,35 @@ it.each(['wrong draft', 'wrong file', 'wrong path', 'older draft', 'late refresh
   },
 )
 
+it.each(['create', 'copy'])('keeps Canvas input and undo after a mismatched fresh draft response (%s)', async action => {
+  doc.path = draft.path = 'board.canvas'
+  doc.content = draft.content = board('original')
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    if (request.kind !== 'create_draft') return api(request)
+    return { ...snapshot(), current: null, draft: { ...draft, id: 'new', file_id: null, path: request.path,
+      edit_session: 'new-session', generation: 1, base_hash: '', content: 'unrelated' } }
+  })
+  await start(); await openBoard()
+  await (await selectBoardText()).setValue('retained')
+  if (action === 'create') await wrapper!.get('.mobile-files button[aria-label="New note"]').trigger('click')
+  else {
+    await wrapper!.get('.file-actions summary').trigger('click')
+    await button('Keep as a new note').trigger('click')
+  }
+  await wrapper!.get('.mobile-dialog input').setValue(' Folder//./target ')
+  await wrapper!.get('.mobile-dialog form').trigger('submit'); await flushPromises()
+  expect(wrapper!.get('.mobile-dialog [role="alert"]').text()).toContain('Current input was kept')
+  const requests = host.mobileRequest.mock.calls.map(([r]) => r)
+  expect(requests.filter(r => r.kind === 'create_draft')).toEqual([action === 'create'
+    ? { kind: 'create_draft', path: 'Folder/target.md' }
+    : { kind: 'create_draft', path: 'Folder/target.canvas', content: draft.content }])
+  expect(requests.some(r => /^(prepare|apply|cancel)_/.test(r.kind))).toBe(false)
+  await wrapper!.get('.mobile-dialog button[type="button"].quiet').trigger('click'); await flushPromises()
+  expect(wrapper!.get<HTMLTextAreaElement>('.canvas-properties textarea').element.value).toBe('retained')
+  await button('Undo').trigger('click'); await flushPromises()
+  expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(board('original'))
+})
+
 async function startBoardSwitch(review: 'image' | 'save' | null) {
   doc.path = draft.path = 'board.canvas'
   doc.content = draft.content = board('first')

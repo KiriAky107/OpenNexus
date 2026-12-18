@@ -210,6 +210,63 @@ describe('mobile editor persistence and request ownership', () => {
     expect(s.state.view?.pending_save?.operation_id).toBe('original-save-id')
   })
 
+  it.each(['id', 'session', 'path', 'content', 'file', 'hash', 'generation', 'saved', 'current', 'error', 'save', 'image', 'mutation'])(
+    'requires a fresh draft before switching to a new Canvas (%s)', async field => {
+      const source = fileView('original')
+      const created = view('target', '{\n  "nodes": [],\n  "edges": []\n}\n')
+      const d = created.draft
+      d.path = 'nested/target.CANVAS'
+      if (field === 'id') d.id = source.draft.id
+      if (field === 'session') d.edit_session = source.draft.edit_session
+      if (field === 'path') d.path = 'unrelated.canvas'
+      if (field === 'content') d.content = '{"nodes":[],"edges":[],"old":1}'
+      if (field === 'file') d.file_id = 'existing'
+      if (field === 'hash') d.base_hash = 'a'.repeat(64)
+      if (field === 'generation') d.generation = 2
+      if (field === 'saved') d.saved_generation = 1
+      if (field === 'current') created.current = { file_id: 'existing', path: d.path, hash: 'a'.repeat(64),
+        revision: 1, content: d.content, deleted: false, is_folder: false }
+      if (field === 'error') created.current_error = 'FILE_NOT_FOUND'
+      if (field === 'save') created.pending_save = intent(d, d.content, 1)
+      if (field === 'image' || field === 'mutation') Object.assign(created, { ['pending_' + field]: { operation_id: 'old' } })
+      const { s, rpc } = session(async request => {
+        if (request.kind === 'open_note') return source
+        if (request.kind === 'create_draft') return created
+        throw Error('Unexpected request')
+      })
+      await s.openNote('original')
+      const epoch = s.viewEpoch
+      await expect(s.create('nested/target.CANVAS')).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+      expect(s.viewEpoch).toBe(epoch)
+      expect(s.state.view).toEqual(source)
+      expect(s.state.pendingSave).toBeNull()
+      expect(rpc.mock.calls.map(([r]) => r.kind)).toEqual(['open_note', 'create_draft'])
+    },
+  )
+
+  it('accepts the native empty Canvas and keeps vault image paths intact in a fresh draft copy', async () => {
+    const blank = view('empty', '{\n  "nodes": [],\n  "edges": []\n}\n')
+    blank.draft.path = 'empty.CANVAS'
+    const file = 'attachments/aa/' + 'a'.repeat(64) + '.png'
+    const content = JSON.stringify({ nodes: [{ id: 'a', type: 'file', file, x: 0, y: 0, width: 100, height: 100 }],
+      edges: [], extra: '![image](' + file + ')' }) + '\r\n'
+    const copy = view('copy', content)
+    copy.draft.path = 'nested/copy.canvas'
+    const { s, rpc } = session(async request => {
+      if (request.kind === 'create_draft') return request.path === blank.draft.path ? blank : copy
+      if (request.kind === 'persist_draft') return { ...blank.draft, generation: 2, content }
+      throw Error('Unexpected request')
+    })
+    await s.create(blank.draft.path)
+    expect(s.state.content).toBe(blank.draft.content)
+    s.edit(content)
+    await s.copy(copy.draft.path)
+    expect(rpc.mock.calls.at(-1)?.[0]).toEqual({ kind: 'create_draft', path: 'nested/copy.canvas', content })
+    copy.draft.path = 'unrelated.canvas'
+    expect(s.state.view?.draft.path).toBe('nested/copy.canvas')
+    expect(s.state.content).toBe(content)
+  })
+
   it('serializes opening requests and ignores an earlier failed navigation', async () => {
     const first = deferred<DraftView>()
     const { s, rpc } = session(async request => {

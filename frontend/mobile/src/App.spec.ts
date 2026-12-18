@@ -68,7 +68,7 @@ it('creates a Canvas through its own native format route and opens free editing 
 
 it('resolves a Canvas file reference from the Vault root even when the Canvas is in a nested folder', async () => {
   host.mobileRequest.mockImplementation(async request => {
-    if (request.kind === 'create_draft') return { draft: { id: 'nested', file_id: null, path: request.path, base_hash: '', generation: 1, saved_generation: 0, content: '{"nodes":[],"edges":[]}', edit_session: 'lease' }, current: null, current_error: null, pending_save: null, pending_mutation: null }
+    if (request.kind === 'create_draft') return { draft: { id: 'nested', file_id: null, path: request.path, base_hash: '', generation: 1, saved_generation: 0, content: '{\n  "nodes": [],\n  "edges": []\n}\n', edit_session: 'lease' }, current: null, current_error: null, pending_save: null, pending_mutation: null }
     if (request.kind === 'read_path') return { file_id: 'target', path: 'Notes/original.md', content: 'original', hash: 'hash', revision: 1 }
     if (request.kind === 'open_note') return { draft: { id: 'target-draft', file_id: 'target', path: 'Notes/original.md', base_hash: 'hash', generation: 1, saved_generation: 1, content: 'original', edit_session: 'target-lease' }, current: null, current_error: null, pending_save: null, pending_mutation: null }
     return { items: [], total: 0, directories: [], unsearched_large_notes: 0 }

@@ -79,7 +79,24 @@ function belongsToDraft(draft: Draft, pending: SaveIntent) {
     && (pending.generation !== draft.generation || pending.content === draft.content)
 }
 
-function requireCheckout(target: Checkout, view: DraftView) {
+// Mirrors mobile_drafts::EMPTY_CANVAS when CreateDraft omits content.
+const emptyCanvas = '{\n  "nodes": [],\n  "edges": []\n}\n'
+
+function requireFreshDraft(view: DraftView, previous: Capture | null, path: string, content: string) {
+  const draft = view?.draft
+  if (!draft || typeof draft.id !== 'string' || !draft.id.trim() || draft.id === previous?.id
+    || typeof draft.edit_session !== 'string' || !draft.edit_session.trim() || draft.edit_session === previous?.session
+    || draft.path !== path || draft.content !== content || draft.file_id !== null || draft.base_hash !== ''
+    || draft.generation !== 1 || draft.saved_generation !== 0 || view.current !== null || view.current_error !== null
+    || view.pending_save !== null || view.pending_mutation !== null || view.pending_image != null) {
+    throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
+  }
+}
+
+function requireCheckout(target: Checkout, view: DraftView, previous: Capture | null) {
+  if (target.kind === 'create_draft') {
+    return requireFreshDraft(view, previous, target.path, /\.canvas$/i.test(target.path) ? emptyCanvas : '')
+  }
   const { draft, pending_save } = view
   // A recovered dirty draft can have an older path and base hash than the file on disk.
   if (!draft || typeof draft.id !== 'string' || !draft.id.trim()
@@ -139,7 +156,8 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   function reportError(code: string) { state.error = code; feedback++ }
   function fail(c: Capture, error: unknown) { if (current(c)) reportError(errorCode(error)) }
   function stopTimer() { if (timer) { clearTimeout(timer); timer = undefined } }
-  function applyView(view: DraftView) {
+  function applyView(response: DraftView) {
+    const view = { ...response, draft: { ...response.draft }, pending_save: response.pending_save && { ...response.pending_save } }
     epoch.value++
     unconfirmedPrepare = null
     state.view = view; state.content = view.draft.content; state.generation = view.draft.generation
@@ -202,8 +220,8 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         if (!view) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
         requireUnchanged(previous)
         review?.validate?.(view)
-        requireCheckout(target, view)
-        applyView({ ...view, draft: { ...view.draft }, pending_save: view.pending_save && { ...view.pending_save } })
+        requireCheckout(target, view, previous)
+        applyView(view)
       }
     } catch (error) {
       if (currentRequest() && (feedback === owner || !state.error)) reportError(errorCode(error))
@@ -469,16 +487,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       const view = await enqueue(() => rpc<DraftView>({ kind: 'create_draft', path, content }))
       if (current(c) && request === navigation) {
         requireUnchanged(c)
-        // A rescue copy must be a new, unsaved draft of the exact requested text.
-        // Switching to an unrelated checkout would also drop the original save feedback.
-        const draft = view?.draft
-        if (!draft || typeof draft.id !== 'string' || !draft.id.trim() || draft.id === c.id
-          || typeof draft.edit_session !== 'string' || !draft.edit_session.trim() || draft.edit_session === c.session
-          || draft.path !== path || draft.content !== content || draft.file_id !== null || draft.base_hash !== ''
-          || draft.generation !== 1 || draft.saved_generation !== 0 || view.current !== null || view.current_error !== null
-          || view.pending_save !== null || view.pending_mutation !== null || view.pending_image != null) {
-          throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
-        }
+        requireFreshDraft(view, c, path, content)
         applyView(view)
       }
     } catch (error) { fail(c, error); throw error }
