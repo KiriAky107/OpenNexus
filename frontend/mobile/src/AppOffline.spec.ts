@@ -923,6 +923,129 @@ it('rejects a pending file review from a detached row even when the refreshed ID
   expect(wrapper!.find('.mobile-dialog').exists()).toBe(false)
 })
 
+function recoveryListButton() {
+  const target = wrapper!.findAll('.editor-page .feedback button').find(node => node.text() === 'Check operations')
+  expect(target).toBeDefined()
+  return target!
+}
+
+async function openWithPendingFile(change: Partial<MutationIntent> = {}) {
+  doc.path = draft.path = 'board.canvas'
+  doc.content = draft.content = board('saved')
+  mutation = { operation_id: 'cold-id', kind: 'rename', file_id: doc.file_id, path: doc.path,
+    expected: doc.hash, destination: 'moved.canvas', state: 'prepared', error: null, ...change }
+  await start(); await openBoard()
+}
+
+it.each(['unchanged', 'lost row', 'swapped'])('cold file recovery checks the original operation after restart (%s)', async mode => {
+  await openWithPendingFile()
+  expect(button('Rename').attributes('disabled')).toBeDefined()
+  expect(button('Delete').attributes('disabled')).toBeDefined()
+  expect(mutationCalls()).toEqual([])
+  if (mode === 'swapped') mutation!.expected = 'b'.repeat(64)
+  if (mode === 'lost row') mutation!.state = 'committed'
+  await recoveryListButton().trigger('click'); await flushPromises()
+  expect(mutationCalls()).toEqual([])
+  await button('Check original result').trigger('click'); await flushPromises()
+  expect(mutationCalls()).toEqual([{ kind: 'observe_mutation', operation_id: 'cold-id' }])
+  if (mode === 'swapped') {
+    expect(wrapper!.find('.mobile-dialog').exists()).toBe(false)
+    expect(wrapper!.text()).toContain('Could not confirm this file action')
+  } else {
+    const modal = wrapper!.get('.mobile-dialog').text()
+    expect(modal).toContain('moved.canvas')
+    expect(modal).toContain(mode === 'lost row' ? 'Completed' : 'Awaiting confirmation')
+  }
+  expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'read_note')).toHaveLength(mode === 'unchanged' ? 1 : 0)
+})
+
+it.each([{ file_id: 'other' }, { expected: 'b'.repeat(64) }, { path: 'other.canvas' }, { operation_id: ' ' }])(
+  'cold file recovery blocks duplicate prepares without adopting an inconsistent receipt %o', async change => {
+    await openWithPendingFile(change)
+    expect(button('Delete').attributes('disabled')).toBeDefined()
+    await recoveryListButton().trigger('click'); await flushPromises()
+    expect(wrapper!.find('.notes-page').exists()).toBe(true)
+    expect(wrapper!.text()).not.toContain('Check original result')
+    expect(mutationCalls()).toEqual([])
+  },
+)
+
+it.each(['same', 'different'])('cold file recovery uses one native row and checks the %s saved hash', async mode => {
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    if (request.kind === 'list_pending') {
+      const { operation_id, kind, path, destination, state, error } = mutation!
+      return { items: [{ operation_id, kind, path, destination, state, error, draft_id: null }], total: 1 }
+    }
+    return api(request)
+  })
+  await openWithPendingFile()
+  if (mode === 'different') mutation!.expected = 'b'.repeat(64)
+  await recoveryListButton().trigger('click'); await flushPromises()
+  expect(pendingButtons()).toHaveLength(1)
+  expect(wrapper!.findAll('.notes-page code').map(node => node.text())).toEqual(['cold-id'])
+  await pendingButtons()[0].trigger('click'); await flushPromises()
+  expect(mutationCalls()).toEqual([{ kind: 'observe_mutation', operation_id: 'cold-id' }])
+  expect(wrapper!.find('.mobile-dialog').exists()).toBe(mode === 'same')
+  expect(host.mobileRequest.mock.calls.some(([r]) => r.kind === 'read_note')).toBe(mode === 'same')
+})
+
+it('cold file recovery keeps edited Canvas text in the draft before leaving for the list', async () => {
+  await openWithPendingFile()
+  const editor = wrapper!.getComponent({ name: 'MobileCanvas' })
+  editor.vm.$emit('update:modelValue', board('later'))
+  await flushPromises()
+  await recoveryListButton().trigger('click'); await flushPromises()
+  expect(draft.content).toBe(board('later'))
+  expect(doc.content).toBe(board('saved'))
+  expect(mutationCalls()).toEqual([])
+  expect(wrapper!.find('.notes-page').exists()).toBe(true)
+})
+
+it('cold file recovery ignores the previous checkout’s navigation button', async () => {
+  await openWithPendingFile()
+  const stale = recoveryListButton()
+  await openBoard()
+  host.mobileRequest.mockClear()
+  await stale.trigger('click'); await flushPromises()
+  expect(host.mobileRequest).not.toHaveBeenCalled()
+  expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(board('saved'))
+})
+
+it.each(['moved', 'changed', 'missing', 'read error', 'later error'])(
+  'cold file recovery reconciles interrupted prepare without displacing editor state (%s)', async mode => {
+    let finish!: () => void
+    const gate = new Promise<void>(resolve => { finish = resolve })
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      const reply = await api(request)
+      if (request.kind === 'prepare_mutation') throw Error('MOBILE_HOST_INTERRUPTED')
+      if (request.kind !== 'draft_status') return reply
+      const status = reply as DraftView
+      if (mode === 'moved') status.current!.path = 'changed.canvas'
+      if (mode === 'changed') status.current!.content = board('different')
+      if (mode === 'missing') status.current = null
+      if (mode === 'read error') status.current_error = 'FILE_NOT_FOUND'
+      await gate
+      return status
+    })
+    await reviewBoardDelete()
+    await button('Check original result').trigger('click')
+    const canvas = wrapper!.getComponent({ name: 'MobileCanvas' })
+    if (mode === 'later error') canvas.vm.$emit('error', 'NEWER_CANVAS_ERROR')
+    finish(); await flushPromises()
+    expect(mutationCalls().map(r => r.kind)).toEqual(['prepare_mutation'])
+    expect(canvas.props('modelValue')).toBe(board('saved'))
+    if (mode === 'later error') {
+      expect(wrapper!.text()).toContain('NEWER_CANVAS_ERROR')
+    } else {
+      expect(wrapper!.find('.mobile-dialog').exists()).toBe(false)
+      expect(button('Delete').attributes('disabled')).toBeDefined()
+      await recoveryListButton().trigger('click'); await flushPromises()
+      expect(wrapper!.find('.notes-page').exists()).toBe(true)
+      expect(mutationCalls()).toHaveLength(1)
+    }
+  },
+)
+
 it.each(['delete', 'rename', 'wrong receipt', 'changed lease', 'reopened', 'missing'])(
   'checks an interrupted file prepare without repeating the write (%s)', async mode => {
     let finish!: () => void

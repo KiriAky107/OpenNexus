@@ -160,13 +160,31 @@ const dialogRevision = ref(0)
 const pausedMutation = shallowRef<MutationDialog>()
 // Pending-list reviews can outlive their row. Retain receipts, never their document previews.
 const pausedFiles = shallowReactive(new Map<string, MutationIntent>())
+const unlistedReceipts = computed(() => Array.from(pausedFiles.values()).filter(intent =>
+  !pendingPage.value.items.some(row => row.operation_id === intent.operation_id && row.kind === intent.kind
+    && row.path === intent.path && row.destination === intent.destination && row.state === 'prepared' && row.draft_id === null)))
 type FileRequest = Omit<MutationIntent, 'operation_id' | 'state' | 'error'>
-const interruptedPrepare = shallowRef<{ request: FileRequest; generation: number }>()
+const interruptedPrepare = shallowRef<{ request: FileRequest; generation: number; error: string }>()
+const operationsButton = ref<HTMLButtonElement>()
 const prepareButton = ref<HTMLButtonElement>()
 const hasPausedFile = computed(() => {
-  const file = session.state.view?.draft.file_id
-  return file && Array.from(pausedFiles.values()).some(intent => intent.file_id === file)
+  const view = session.state.view
+  return Boolean(view?.pending_mutation || (view?.draft.file_id
+    && Array.from(pausedFiles.values()).some(intent => intent.file_id === view.draft.file_id)))
 })
+// After a restart the pending row may disappear before the user opens the list.
+watch(() => session.state.view, view => {
+  const pending = view?.pending_mutation, draft = view?.draft
+  if (!pending || !draft?.file_id || pausedFiles.has(pending.operation_id)) return
+  try {
+    const receipt = matchMutation(pending, {
+      ...pending, file_id: draft.file_id, path: draft.path, expected: draft.base_hash,
+    }, ['prepared'])
+    pausedFiles.set(receipt.operation_id, receipt)
+  } catch {
+    // Keep new actions blocked. Only the native list can identify an inconsistent receipt.
+  }
+}, { flush: 'sync' })
 const needsFileCheck = computed(() => Boolean(pausedMutation.value || interruptedPrepare.value || hasPausedFile.value))
 const resumeButton = ref<HTMLButtonElement>()
 watch(dialog, () => { dialogRevision.value++ }, { flush: 'sync' })
@@ -385,9 +403,15 @@ async function prepareFile(request: FileRequest, replacement?: string) {
     return matchMutation(result, request, ['prepared'])
   } catch (error) {
     // An interrupted prepare may already have allocated a native ID. Do not send it again.
-    if (!disposed && owner === documentKey()) interruptedPrepare.value = { request, generation }
+    if (!disposed && owner === documentKey()) interruptedPrepare.value = { request, generation, error: errorCode(error) }
     throw error
   }
+}
+
+function openFileOperations(event: Event) {
+  if (disposed || event.currentTarget !== operationsButton.value || !needsFileCheck.value
+    || dialog.value || navigationBusy.value || actionBusy.value || session.state.loading) return
+  return navigateSection('pending')
 }
 
 async function checkPreparation(event: Event) {
@@ -405,12 +429,16 @@ async function checkPreparation(event: Event) {
     if (!stored || stored.id !== id || stored.edit_session !== edit_session || stored.file_id !== request.file_id
       || stored.path !== request.path || stored.base_hash !== request.expected || stored.generation !== generation
       || stored.saved_generation !== generation || stored.content !== session.state.content
-      || status.pending_save !== null || status.pending_image != null) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+      || status.pending_save !== null || status.pending_image != null || status.current_error !== null
+      || !status.current || status.current.file_id !== request.file_id || status.current.path !== request.path
+      || status.current.hash !== request.expected || status.current.content !== stored.content
+      || status.current.deleted || status.current.is_folder) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
     const intent = status.pending_mutation === null ? null : matchMutation(status.pending_mutation, request, ['prepared'])
     interruptedPrepare.value = undefined
-    session.clearError()
-    if (intent) showMutation(intent, status.current && matchesPreview(status.current, intent) ? status.current : null)
-  } catch (error) { if (active()) session.reportError(errorCode(error)) }
+    if (intent) showMutation(intent, status.current)
+  } catch (error) {
+    if (active()) interruptedPrepare.value = { ...review, error: errorCode(error) }
+  }
   finally { if (!disposed) actionBusy.value = false }
 }
 
@@ -433,7 +461,7 @@ async function reviewFile(action: 'rename' | 'delete') {
       const result = await prepareFile(frozen)
       if (active() && !fileReviewBlocked.value) showMutation(result, doc)
     }
-  } catch (error) { if (!disposed && key === documentKey()) session.reportError(errorCode(error)) }
+  } catch (error) { if (!disposed && key === documentKey() && !interruptedPrepare.value) session.reportError(errorCode(error)) }
   finally { if (!disposed) actionBusy.value = false }
 }
 async function submitPath() {
@@ -669,13 +697,12 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
         </div></details>
         </template>
       </EditorToolbar>
-      <section v-if="interruptedPrepare && interruptedPrepare.generation === session.state.generation && !dialog" :key="'prepare-' + documentKey()" class="feedback" role="alert">
-        <p>{{ displayError('MOBILE_MUTATION_NOT_CONFIRMED') }}</p>
-        <button ref="prepareButton" class="quiet" :disabled="actionBusy || fileReviewBlocked" @click="checkPreparation">{{ copy.check }}</button>
-      </section>
-      <section v-if="hasPausedFile || (interruptedPrepare && interruptedPrepare.generation !== session.state.generation)" class="feedback" role="alert">
-        <p>{{ displayError('OPERATION_RECOVERY_REQUIRED') }}</p>
-        <button class="quiet" :disabled="navigationBusy || actionBusy || canvasFieldsPending || session.state.composing || imageBlocked" @click="navigateSection('pending')">{{ copy.pending }}</button>
+      <section v-if="(hasPausedFile || interruptedPrepare) && !dialog" :key="'prepare-' + documentKey()" class="feedback" role="alert">
+        <p v-if="interruptedPrepare">{{ displayError(interruptedPrepare.error === 'MOBILE_HOST_INTERRUPTED' ? 'MOBILE_MUTATION_NOT_CONFIRMED' : interruptedPrepare.error) }} <small>{{ interruptedPrepare.error }}</small></p>
+        <p v-else>{{ displayError('OPERATION_RECOVERY_REQUIRED') }}</p>
+        <button v-if="interruptedPrepare && interruptedPrepare.generation === session.state.generation" ref="prepareButton" class="quiet"
+          :disabled="actionBusy || fileReviewBlocked" @click="checkPreparation">{{ copy.check }}</button>
+        <button ref="operationsButton" class="quiet" :disabled="navigationBusy || actionBusy || session.state.loading || canvasFieldsPending || session.state.composing || imageBlocked || session.state.saving" @click="openFileOperations">{{ copy.pending }}</button>
       </section>
       <section v-if="pausedMutation" class="feedback" role="alert">
         <p>{{ displayError(pausedMutation.error) }} <code>{{ pausedMutation.intent.operation_id }}</code></p>
@@ -740,7 +767,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
     </WorkspaceLanding>
     <main v-else class="notes-page">
       <template v-if="tab === 'pending'">
-        <section v-for="receipt in pausedFiles.values()" :key="receipt.operation_id" class="feedback" role="alert">
+        <section v-for="receipt in unlistedReceipts" :key="receipt.operation_id" class="feedback" role="alert">
           <p>{{ displayError('MOBILE_MUTATION_NOT_CONFIRMED') }} {{ receipt.path }} <code>{{ receipt.operation_id }}</code></p>
           <button class="quiet" :disabled="loading || actionBusy || navigationBusy" @click="inspect($event, receipt)">{{ copy.check }}</button>
         </section>
