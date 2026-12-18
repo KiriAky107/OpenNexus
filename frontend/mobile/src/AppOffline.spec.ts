@@ -210,6 +210,77 @@ function prepareBoardSave(id: string) {
   }
 }
 
+it.each(['foreign file', 'foreign save', 'future save', 'saved already', 'changed payload', 'wrong base', 'terminal save'])(
+  'preserves the current Canvas on an invalid regular checkout (%s)', async scenario => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = draft.content = board('original')
+    const other = { ...doc, file_id: 'file-b', path: 'other.canvas', content: board('other') }
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'list_notes') return { items: [clone(doc), other], total: 2, directories: [], unsearched_large_notes: 0 }
+      if (request.kind !== 'open_note' || request.file_id !== other.file_id) return api(request)
+      const target = { ...draft, file_id: other.file_id, path: other.path, id: 'draft-b', generation: 1, content: other.content }
+      const save: SaveIntent = { operation_id: 'wrong-save', draft_id: target.id, file_id: target.file_id,
+        path: target.path, generation: 1, expected: target.base_hash, content: target.content, state: 'prepared', error: null }
+      if (scenario === 'foreign file') target.file_id = 'file-c'
+      if (scenario === 'foreign save') save.draft_id = 'draft-c'
+      if (scenario === 'future save') save.generation++
+      if (scenario === 'saved already') target.saved_generation = 1
+      if (scenario === 'changed payload') save.content = board('unrelated')
+      if (scenario === 'wrong base') save.expected = 'b'.repeat(64)
+      if (scenario === 'terminal save') save.state = 'committed'
+      return { ...snapshot(), draft: target, current: other, pending_save: scenario === 'foreign file' ? null : save }
+    })
+    await start(); await openBoard()
+    await (await selectBoardText()).setValue('keep my input')
+    await wrapper!.get('.tree-node[aria-label="other.canvas"]').trigger('click'); await flushPromises()
+    expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'open_note')).toHaveLength(2)
+    expect(wrapper!.get<HTMLTextAreaElement>('.canvas-properties textarea').element.value).toBe('keep my input')
+    expect(wrapper!.text()).not.toContain('wrong-save')
+    await button('Undo').trigger('click'); await flushPromises()
+    expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(board('original'))
+  },
+)
+
+it.each(['wrong draft', 'wrong file', 'wrong path', 'older draft', 'late refresh', 'later typing'])(
+  'binds a regular checkout to one visible draft row (%s)', async scenario => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = draft.content = board('saved')
+    prepareBoardSave('selected')
+    let finish!: () => void
+    const gate = new Promise<void>(resolve => { finish = resolve })
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind !== 'open_draft') return api(request)
+      const view = snapshot()
+      if (scenario === 'wrong draft') view.draft.id = 'another'
+      if (scenario === 'wrong file') view.draft.file_id = 'another'
+      if (scenario === 'wrong path') view.draft.path = 'another.canvas'
+      if (scenario === 'older draft') view.draft.generation = 0
+      if (scenario === 'later typing') { view.draft.generation++; view.draft.content = board('later') }
+      if (!['later typing', 'late refresh'].includes(scenario)) view.pending_save = null
+      await gate
+      return view
+    })
+    await start()
+    await wrapper!.get('button[title="Recover drafts"]').trigger('click'); await flushPromises()
+    const row = wrapper!.get('.notes-page .note-row')
+    await row.trigger('click'); await flushPromises()
+    await row.trigger('click'); await flushPromises()
+    if (scenario === 'late refresh') { await button('Refresh').trigger('click'); await flushPromises() }
+    finish(); await flushPromises()
+    if (scenario === 'late refresh') { await row.trigger('click'); await flushPromises() }
+    const requests = host.mobileRequest.mock.calls.map(([r]) => r)
+    expect(requests.filter(r => r.kind === 'open_draft')).toEqual([{ kind: 'open_draft', draft_id: draft.id }])
+    expect(requests.some(r => /^(prepare|apply|cancel|persist)_/.test(r.kind))).toBe(false)
+    if (scenario === 'later typing') {
+      expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(board('later'))
+      expect(wrapper!.text()).toContain('selected')
+    } else {
+      expect(wrapper!.find('.editor-page').exists()).toBe(false)
+      expect(wrapper!.find('.notes-page').exists()).toBe(true)
+    }
+  },
+)
+
 async function startBoardSwitch(review: 'image' | 'save' | null) {
   doc.path = draft.path = 'board.canvas'
   doc.content = draft.content = board('first')

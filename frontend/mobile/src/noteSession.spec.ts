@@ -6,6 +6,12 @@ function view(id = 'a', content = 'base'): DraftView {
   return { draft: { id, file_id: null, path: `${id}.md`, base_hash: '', generation: 1, saved_generation: 0, content, edit_session: `lease-${id}` },
     current: null, current_error: null, pending_save: null, pending_mutation: null }
 }
+function fileView(id: string, content?: string) {
+  const result = view(id, content)
+  result.draft.file_id = id
+  result.draft.base_hash = 'a'.repeat(64)
+  return result
+}
 function intent(draft: Draft, content: string, generation = 2): SaveIntent {
   return { operation_id: 'original-save-id', draft_id: draft.id, generation, file_id: draft.file_id,
     path: draft.path, expected: draft.base_hash, content, state: 'prepared', error: null }
@@ -148,8 +154,8 @@ describe('mobile editor persistence and request ownership', () => {
   it.each(['retryOriginal', 'cancelOriginal'] as const)(
     'keeps later input and never sends %s for an original rejected by an external edit',
     async action => {
-      const initial = view()
-      const frozen = intent(initial.draft, 'frozen before the external edit')
+      const initial = view('a', 'frozen before the external edit')
+      const frozen = intent(initial.draft, initial.draft.content, initial.draft.generation)
       const pending = { ...initial, pending_save: frozen }
       const { s, rpc } = session(async request => {
         if (request.kind === 'open_draft') return pending
@@ -174,7 +180,8 @@ describe('mobile editor persistence and request ownership', () => {
   )
 
   it('keeps a known cancellation when refreshing the draft fails', async () => {
-    const initial = view(), frozen = intent(initial.draft, 'cancelled original')
+    const initial = view('a', 'cancelled original')
+    const frozen = intent(initial.draft, initial.draft.content, initial.draft.generation)
     const { s, rpc } = session(async request => {
       if (request.kind === 'open_draft') return { ...initial, pending_save: frozen }
       if (request.kind === 'observe_save') return { ...frozen, state: 'cancelled' }
@@ -189,11 +196,25 @@ describe('mobile editor persistence and request ownership', () => {
     expect(s.state.savedGeneration).toBe(0)
   })
 
+  it('keeps the checked out draft and its original pending save independent of the response', async () => {
+    const response = fileView('file-a', 'dirty')
+    response.draft.path = 'previous.md'
+    const frozen = intent(response.draft, 'dirty', 1)
+    response.pending_save = frozen
+    const { s } = session(async () => response)
+    await s.openNote('file-a')
+    response.draft.id = 'other'
+    frozen.operation_id = 'unrelated-save'
+    expect(s.state.view?.draft.id).toBe('file-a')
+    expect(s.state.pendingSave?.operation_id).toBe('original-save-id')
+    expect(s.state.view?.pending_save?.operation_id).toBe('original-save-id')
+  })
+
   it('serializes opening requests and ignores an earlier failed navigation', async () => {
     const first = deferred<DraftView>()
     const { s, rpc } = session(async request => {
       if (request.kind === 'open_note' && request.file_id === 'first') return first.promise
-      if (request.kind === 'open_note' && request.file_id === 'latest') return view('latest', 'current note')
+      if (request.kind === 'open_note' && request.file_id === 'latest') return fileView('latest', 'current note')
       throw Error(`Unexpected ${request.kind}`)
     })
     const old = s.openNote('first').catch(() => undefined); await tick()
@@ -205,7 +226,7 @@ describe('mobile editor persistence and request ownership', () => {
 
   it.each(['save', 'checkResult', 'retryOriginal', 'cancelOriginal'] as const)(
     'does not queue %s behind save navigation or leave the next draft busy', async action => {
-      const target = deferred<DraftView>(), a = view(), b = view('b')
+      const target = deferred<DraftView>(), a = view(), b = fileView('b')
       if (action !== 'save') a.pending_save = intent(a.draft, a.draft.content, 1)
       const { s, rpc } = session(async request => {
         if (request.kind === 'open_draft') return a
@@ -225,7 +246,7 @@ describe('mobile editor persistence and request ownership', () => {
   )
 
   it('finishes a delayed original save before save navigation and leaves the new receipt untouched', async () => {
-    const observed = deferred<SaveIntent>(), a = view(), b = view('b', 'second')
+    const observed = deferred<SaveIntent>(), a = view(), b = fileView('b', 'second')
     const first = intent(a.draft, a.draft.content, 1)
     a.pending_save = first
     b.pending_save = { ...intent(b.draft, b.draft.content, 1), operation_id: 'second-save' }
@@ -257,7 +278,7 @@ describe('mobile editor persistence and request ownership', () => {
     const { s, rpc } = session(async request => {
       if (request.kind === 'open_draft') return a
       if (request.kind === 'persist_draft') return saved.promise
-      if (request.kind === 'open_note') return view('b', 'b original')
+      if (request.kind === 'open_note') return fileView('b', 'b original')
       throw Error(`Unexpected ${request.kind}`)
     })
     await s.openDraft('a'); s.edit('a changed')

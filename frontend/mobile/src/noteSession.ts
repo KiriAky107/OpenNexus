@@ -66,7 +66,33 @@ export function reviewListedSave(result: SaveIntent) {
   }
 }
 
-interface DraftReview { active: () => boolean; validate: (view: DraftView) => void }
+interface DraftReview { active: () => boolean; validate?: (view: DraftView) => void }
+type Checkout = { kind: 'open_note'; file_id: string } | { kind: 'open_draft'; draft_id: string } | { kind: 'create_draft'; path: string }
+
+function belongsToDraft(draft: Draft, pending: SaveIntent) {
+  return pending && pending.state === 'prepared' && typeof pending.operation_id === 'string' && !!pending.operation_id.trim()
+    && (pending.error === null || typeof pending.error === 'string')
+    && pending.draft_id === draft.id && pending.file_id === draft.file_id && pending.path === draft.path
+    && pending.expected === draft.base_hash && Number.isSafeInteger(pending.generation)
+    && pending.generation > draft.saved_generation && pending.generation <= draft.generation
+    && typeof pending.content === 'string'
+    && (pending.generation !== draft.generation || pending.content === draft.content)
+}
+
+function requireCheckout(target: Checkout, view: DraftView) {
+  const { draft, pending_save } = view
+  // A recovered dirty draft can have an older path and base hash than the file on disk.
+  if (!draft || typeof draft.id !== 'string' || !draft.id.trim()
+    || (draft.file_id !== null && (typeof draft.file_id !== 'string' || !draft.file_id.trim()))
+    || (target.kind === 'open_note' && draft.file_id !== target.file_id)
+    || (target.kind === 'open_draft' && draft.id !== target.draft_id)
+    || typeof draft.edit_session !== 'string' || !draft.edit_session.trim()
+    || typeof draft.path !== 'string' || !draft.path.trim() || typeof draft.base_hash !== 'string'
+    || typeof draft.content !== 'string' || !Number.isSafeInteger(draft.generation)
+    || !Number.isSafeInteger(draft.saved_generation) || draft.saved_generation < 0
+    || draft.saved_generation > draft.generation) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+  if (pending_save !== null && !belongsToDraft(draft, pending_save)) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
+}
 
 export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   const state = reactive({
@@ -161,7 +187,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       await persist(c, owner)
     })
   }
-  async function open(action: () => Promise<DraftView>, review?: DraftReview) {
+  async function open(target: Checkout, review?: DraftReview) {
     const request = ++navigation, previous = capture(), owner = feedback
     const currentRequest = () => !disposed && request === navigation && (!review || review.active())
     state.loading = true
@@ -170,13 +196,14 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       const view = await enqueue(async () => {
         if (review && !currentRequest()) return
         requireUnchanged(previous)
-        return action()
+        return rpc<DraftView>({ ...target })
       })
       if (currentRequest()) {
         if (!view) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
         requireUnchanged(previous)
-        review?.validate(view)
-        applyView(view)
+        review?.validate?.(view)
+        requireCheckout(target, view)
+        applyView({ ...view, draft: { ...view.draft }, pending_save: view.pending_save && { ...view.pending_save } })
       }
     } catch (error) {
       if (currentRequest() && (feedback === owner || !state.error)) reportError(errorCode(error))
@@ -189,12 +216,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       // A definite rejection may remove the intent without advancing the saved version.
       return !original || !state.unknownSave || draft.saved_generation === original.generation
     }
-    if (!pending || pending.state !== 'prepared' || typeof pending.operation_id !== 'string' || !pending.operation_id.trim()
-      || pending.draft_id !== draft.id || pending.file_id !== draft.file_id || pending.path !== draft.path
-      || pending.expected !== draft.base_hash || !Number.isSafeInteger(pending.generation)
-      || pending.generation <= draft.saved_generation || pending.generation > draft.generation
-      || typeof pending.content !== 'string'
-      || (pending.generation === draft.generation && pending.content !== draft.content)) return false
+    if (!belongsToDraft(draft, pending)) return false
     // A lost prepare response can leave the editor without an operation ID.
     if (!original) return state.unknownSave && !!unconfirmedPrepare && matchesSave(pending, unconfirmedPrepare)
     return pending.operation_id === original.operation_id && matchesSave(pending, original)
@@ -466,9 +488,9 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   return {
     get viewEpoch() { return epoch.value },
     state, edit, flush, save, saveBusy, saveUnsettled, checkResult, acceptImage, close, reviewDiscard, copy, dispose, clearError, reportError,
-    openNote: (file_id: string) => open(() => rpc<DraftView>({ kind: 'open_note', file_id })),
-    openDraft: (draft_id: string, review?: DraftReview) => open(() => rpc<DraftView>({ kind: 'open_draft', draft_id }), review),
-    create: (path: string) => open(() => rpc<DraftView>({ kind: 'create_draft', path })),
+    openNote: (file_id: string, review?: DraftReview) => open({ kind: 'open_note', file_id }, review),
+    openDraft: (draft_id: string, review?: DraftReview) => open({ kind: 'open_draft', draft_id }, review),
+    create: (path: string) => open({ kind: 'create_draft', path }),
     retryOriginal: () => original('apply_save'), cancelOriginal: () => original('cancel_save'),
     compositionStart: () => { state.composing = true; stopTimer() },
     compositionEnd: () => { state.composing = false; schedule() },

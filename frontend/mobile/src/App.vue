@@ -124,6 +124,7 @@ async function navigateSection(name: string) {
   } else if (name === 'drafts' || name === 'pending') { await leave(); if (!session.state.view) selectTab(name) }
 }
 async function openTreeNode(node: FileNode) {
+  if (!fileNodes.value.includes(node)) return
   if (node.type === 'folder') { enterDirectory(node.path); return }
   if (canvasNavigationBlocked.value) {
     if (canvasFieldsPending.value) closePanels()
@@ -131,9 +132,10 @@ async function openTreeNode(node: FileNode) {
   }
   const entry = notePage.value.items.find(entry => entry.file_id === node.id)
   if (entry) {
-    const opening = openNote(entry), revision = inspectionRevision
+    const opening = openNote(entry), revision = inspectionRevision, page = listRevision
+    if (!opening) return
     await opening
-    if (revision === inspectionRevision && !session.state.error && session.state.view?.draft.file_id === entry.file_id) closePanels()
+    if (page === listRevision && revision === inspectionRevision && !session.state.error && session.state.view?.draft.file_id === entry.file_id) closePanels()
   }
 }
 const saveReview = ref<HTMLElement>(), saveRefresh = ref<HTMLElement>()
@@ -370,8 +372,31 @@ async function imageSelected(event: Event) {
   selected.input.value = ''
   if (file) await images.importFile(file, selected.selection, selected.key, selected.generation)
 }
-function openNote(entry: Entry) { inspectionRevision++; notice.value = ''; return runEditor(() => session.openNote(entry.file_id)) }
-function openDraft(draft: DraftSummary) { inspectionRevision++; notice.value = ''; void runEditor(() => session.openDraft(draft.id)) }
+function beginSelection() {
+  const revision = ++inspectionRevision, page = listRevision
+  notice.value = ''
+  return () => !disposed && revision === inspectionRevision && page === listRevision
+}
+function openNote(entry: Entry) {
+  if (disposed || session.state.loading || !showNoteResults.value || !notePage.value.items.includes(entry)) return
+  const active = beginSelection()
+  return runEditor(() => session.openNote(entry.file_id, { active }))
+}
+function openDraft(row: DraftSummary) {
+  if (disposed || tab.value !== 'drafts' || session.state.view || session.state.loading
+    || !showNoteResults.value || !draftPage.value.items.includes(row)) return
+  const { id, file_id, path, generation, saved_generation } = row
+  const active = beginSelection()
+  void runEditor(() => session.openDraft(id, {
+    active,
+    validate({ draft }) {
+      if (!draft || draft.file_id !== file_id || draft.path !== path
+        || !Number.isSafeInteger(generation) || !Number.isSafeInteger(saved_generation)
+        || saved_generation < 0 || saved_generation > generation
+        || draft.generation < generation || draft.saved_generation < saved_generation) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+    },
+  }))
+}
 function openPath(action: 'create' | 'copy', format: 'markdown' | 'canvas' = isCanvas.value ? 'canvas' : 'markdown') {
   inspectionRevision++
   dialog.value = { kind: 'path', action, path: '', format, doc: null, busy: false, error: '' }
@@ -815,12 +840,12 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
         <template v-if="showNoteResults">
           <button v-for="folder in notePage.directories" :key="folder" class="folder-row quiet" @click="enterDirectory(folder)">{{ basename(folder) }}/</button>
           <p v-if="notePage.unsearched_large_notes" class="muted">{{ copy.skipped }}</p>
-          <button v-for="entry in notePage.items" :key="entry.file_id" class="note-row" data-note-row @click="openNote(entry)"><strong>{{ basename(entry.path) }}</strong><span>{{ entry.path }}</span></button>
+          <button v-for="entry in notePage.items" :key="listRevision + '-' + entry.file_id" class="note-row" data-note-row @click="openNote(entry)"><strong>{{ basename(entry.path) }}</strong><span>{{ entry.path }}</span></button>
           <p v-if="!notePage.items.length" class="empty-message">{{ copy.noNotes }}</p>
         </template>
       </template>
       <template v-else-if="tab === 'drafts'">
-        <button v-for="draft in draftPage.items" :key="draft.id" class="note-row" @click="openDraft(draft)"><strong>{{ draft.path }}</strong><span>{{ copy.draftKept }} · {{ number(draft.bytes) }} B</span></button>
+        <button v-for="draft in draftPage.items" :key="listRevision + '-' + draft.id" class="note-row" @click="openDraft(draft)"><strong>{{ draft.path }}</strong><span>{{ copy.draftKept }} · {{ number(draft.bytes) }} B</span></button>
         <p v-if="!loading && !draftPage.items.length" class="empty-message">{{ copy.noDrafts }}</p>
       </template>
       <template v-else>
