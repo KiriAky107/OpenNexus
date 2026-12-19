@@ -220,7 +220,7 @@ const sceneOrder = computed(() => new Map(nodes.value.map((node,index) => [node.
 const sceneNodeLookup = computed(() => { revision.value; return geometry?.nodes })
 function selectEdge(id: string) {
   if (disposed || props.readOnly || propertyEditPending.value || addType.value || !geometry?.edges.has(id)) return
-  if (connectionTap) cancel()
+  if (gestures?.pointers.size) cancel()
   edgeId.value = id
   selected.value = []
 }
@@ -231,6 +231,9 @@ function guarded(action: () => unknown, operation?: 'field' | CanvasNode['type']
   if (addType.value && addType.value !== operation) return false
   const fieldInput = operation === 'field'
   if (!model || props.readOnly || disposed || (!fieldInput && propertyEditPending.value)) return false
+  // A toolbar edit can replace the selection while the first finger is still down.
+  // Never commit that older preview on top of the new edit or its undo history.
+  if (gestures?.pointers.size) cancel()
   localError.value = ''
   try { const before = model.source; action(); if (model.source !== before) { if (!fieldInput) rawFields.value = Object.create(null); notify() }; toolsMenu.value?.closeMenu(); closeToolbar(); return true }
   catch { localError.value = copy.value.invalidValue; return false }

@@ -300,6 +300,21 @@ it('dismisses narrow tools on an outside press or Escape and closes after one ac
   expect(wrapper.emitted('update:modelValue')).toHaveLength(1)
   wrapper.unmount()
 })
+it.each(['drag', 'resize'])('drops a pending node preview (%s) when an edge takes selection', async action => {
+  const wrapper = linkedCanvas()
+  try {
+    await select(wrapper)
+    await previewGesture(wrapper, action === 'drag' ? '[data-node="a"]' : '[data-resize]')
+    await wrapper.get('[data-edge="ab"]').trigger('click')
+    await pointer(wrapper, '.canvas-viewport', 'pointerup', { pointerId: 1 })
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    expect(wrapper.get('[data-node="a"]').classes()).not.toContain('selected')
+    await deleteSelected(wrapper)
+    expect(wrapper.emitted('update:modelValue')).toHaveLength(1)
+    expect(JSON.parse(wrapper.emitted('update:modelValue')![0]![0] as string)).toEqual({ ...JSON.parse(linked), edges: [] })
+  } finally { wrapper.unmount() }
+})
+
 it('previews a drag, then emits one document update only when the finger finishes', async () => {
   const wrapper = setup()
   await pointer(wrapper, '[data-node="a"]', 'pointerdown', { pointerId: 1, button: 0, clientX: 25, clientY: 35 })

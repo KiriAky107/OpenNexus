@@ -753,6 +753,62 @@ it.each(['width', 'composition'])('keeps unfinished %s input if a Canvas picker 
   }
 })
 
+it.each(['edit', 'delete', 'undo', 'duplicate', 'paste'])(
+  'ignores a late drag release after %s on a recovered Canvas draft', async action => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = board('saved')
+    draft.content = board('recovered') + '\r\n'
+    draft.generation = 2
+    const before = clone(draft)
+    await start()
+    await wrapper!.get('button[title="Recover drafts"]').trigger('click'); await flushPromises()
+    await wrapper!.get('.notes-page .note-row').trigger('click'); await flushPromises()
+    const canvas = wrapper!.getComponent({ name: 'MobileCanvas' })
+    const node = () => wrapper!.get('[data-node="a"]')
+    const field = () => wrapper!.get('.canvas-properties textarea')
+    const more = () => wrapper!.get('button[aria-label="More canvas actions"]').trigger('click')
+    await node().trigger('keydown', { key: 'Enter' })
+    if (action === 'undo') await field().setValue('temporary')
+    if (action === 'paste') {
+      await more()
+      await button('Copy').trigger('click')
+    }
+    const touch = { pointerId: 3, button: 0, clientX: 15, clientY: 15 }
+    const viewport = wrapper!.get('.canvas-viewport')
+    await node().trigger('pointerdown', touch)
+    await viewport.trigger('pointermove', { ...touch, clientX: 65 })
+    expect(node().attributes('style')).toContain('left: 50px')
+    if (action === 'edit') await field().setValue('confirmed')
+    else if (action === 'undo') await button('Undo').trigger('click')
+    else {
+      await more()
+      await button(action === 'delete' ? 'Delete selected' : action === 'paste' ? 'Paste' : 'Duplicate').trigger('click')
+    }
+    const accepted = String(canvas.props('modelValue'))
+    const nodes = JSON.parse(accepted).nodes
+    if (action === 'delete') expect(nodes).toEqual([])
+    else if (action === 'undo') expect(accepted).toBe(before.content)
+    else {
+      expect(nodes).toHaveLength(action === 'edit' ? 1 : 2)
+      expect(nodes[0]).toMatchObject({ id: 'a', x: 0, text: action === 'edit' ? 'confirmed' : 'recovered' })
+    }
+    await viewport.trigger('pointerup', { ...touch, clientX: 65 })
+    expect(canvas.props('modelValue')).toBe(accepted)
+    if (action !== 'undo') await button('Undo').trigger('click')
+    expect(canvas.props('modelValue')).toBe(before.content)
+    expect(canvas.emitted('update:modelValue')).toHaveLength(2)
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    try { document.dispatchEvent(new Event('visibilitychange')); await flushPromises() }
+    finally { visibility.mockRestore() }
+    expect(draft).toEqual({ ...before, generation: before.generation + 2 })
+    expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'persist_draft').at(-1)?.[0]).toMatchObject({
+      draft_id: before.id, edit_session: before.edit_session, generation: before.generation + 2, content: before.content,
+    })
+    expect(doc.content).toBe(board('saved'))
+    expect(host.mobileRequest.mock.calls.some(([r]) => ['apply_save', 'discard_draft'].includes(r.kind))).toBe(false)
+  },
+)
+
 it('keeps an unrelated edge when deleting a connection selection from a recovered Canvas draft', async () => {
   doc.path = draft.path = 'board.canvas'
   doc.content = board('saved')
