@@ -6,6 +6,12 @@ function view(id = 'a', content = 'base'): DraftView {
   return { draft: { id, file_id: null, path: `${id}.md`, base_hash: '', generation: 1, saved_generation: 0, content, edit_session: `lease-${id}` },
     current: null, current_error: null, pending_save: null, pending_mutation: null }
 }
+function fileView(id: string, content?: string) {
+  const result = view(id, content)
+  result.draft.file_id = id
+  result.draft.base_hash = 'a'.repeat(64)
+  return result
+}
 function intent(draft: Draft, content: string, generation = 2): SaveIntent {
   return { operation_id: 'original-save-id', draft_id: draft.id, generation, file_id: draft.file_id,
     path: draft.path, expected: draft.base_hash, content, state: 'prepared', error: null }
@@ -25,6 +31,23 @@ describe('mobile editor persistence and request ownership', () => {
     const rpc = vi.fn(fn), s = createNoteSession(rpc as NativeRequest)
     sessions.push(s); return { s, rpc }
   }
+  it.each(['DRAFT_SESSION_CHANGED', 'DRAFT_NOT_FOUND'])(
+    'does not replace unsaved ink with recognized Markdown after %s', async code => {
+      const original = view('canvas')
+      original.draft.path = 'ink.canvas'
+      const { s, rpc } = session(async request => {
+        if (request.kind === 'open_draft') return original
+        if (request.kind === 'persist_draft') throw Error(code)
+        throw Error('Unexpected request')
+      })
+      await s.openDraft('canvas')
+      const ink = '{"nodes":[{"originalInk":true}],"edges":[]}'
+      s.edit(ink)
+      await expect(s.create('recognized.md', '# Recognized')).rejects.toThrow(code)
+      expect(s.state.content).toBe(ink)
+      expect(rpc.mock.calls.some(([request]) => request.kind === 'create_draft')).toBe(false)
+    },
+  )
   it('persists original canvas edits before opening a converted Markdown draft',async()=>{
     const original=view('canvas','{"nodes":[],"edges":[]}'),converted=view('text','# Recognized')
     const {s,rpc}=session(async request=>{
@@ -62,10 +85,52 @@ describe('mobile editor persistence and request ownership', () => {
   })
 
   it('does not reflush a draft after the native discard was already acknowledged', async () => {
-    const { s, rpc } = session(async request => { if (request.kind === 'open_draft') return view(); throw Error(`Unexpected ${request.kind}`) })
+    const { s, rpc } = session(async request => {
+      if (request.kind === 'open_draft' || request.kind === 'draft_status') return { ...view(), pending_image: null }
+      if (request.kind === 'discard_draft') return { discarded: true, draft_id: 'a', edit_session: 'lease-a', generation: 1 }
+      throw Error(`Unexpected ${request.kind}`)
+    })
     await s.openDraft('a'); s.edit('explicitly discarded input')
-    await s.closeAfterDiscard('a'); await vi.advanceTimersByTimeAsync(400)
-    expect(s.state.view).toBeNull(); expect(rpc.mock.calls).toHaveLength(1)
+    const confirm = s.reviewDiscard()!
+    await confirm(() => true); await vi.advanceTimersByTimeAsync(400)
+    await expect(confirm(() => true)).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+    expect(s.state.view).toBeNull()
+    expect(rpc.mock.calls.map(([r]) => r.kind)).toEqual(['open_draft', 'draft_status', 'discard_draft'])
+  })
+
+  it.each(['a', 'b'])('invalidates a discard review after opening draft %s', async id => {
+    const { s, rpc } = session(async r => {
+      if (r.kind === 'open_draft') return view(r.draft_id)
+      throw Error('unexpected request')
+    })
+    await s.openDraft('a')
+    const confirm = s.reviewDiscard()!
+    await s.openDraft(id)
+    await expect(confirm(() => true)).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+    expect(s.state.view?.draft.id).toBe(id)
+    expect(rpc.mock.calls.map(([r]) => r.kind)).toEqual(['open_draft', 'open_draft'])
+  })
+
+  it('checks the persisted revision after an in-flight write before discarding', async () => {
+    const write = deferred<Draft>()
+    const stored = { ...view().draft, generation: 2, content: 'reviewed' }
+    const { s, rpc } = session(async r => {
+      if (r.kind === 'open_draft') return view()
+      if (r.kind === 'persist_draft') return write.promise
+      if (r.kind === 'draft_status') return { ...view(), draft: stored, pending_image: null }
+      if (r.kind === 'discard_draft') return { discarded: true, draft_id: 'a', edit_session: 'lease-a', generation: 2 }
+      throw Error('unexpected request')
+    })
+    await s.openDraft('a'); s.edit(stored.content)
+    const flushing = s.flush()
+    await tick()
+    const confirming = s.reviewDiscard()!(() => true)
+    await tick()
+    expect(rpc.mock.calls.map(([r]) => r.kind)).toEqual(['open_draft', 'persist_draft'])
+    write.resolve(stored)
+    await Promise.all([flushing, confirming])
+    expect(rpc.mock.calls.at(-1)?.[0]).toMatchObject({ kind: 'discard_draft', generation: 2 })
+    expect(s.state.view).toBeNull()
   })
 
   it('saves exactly the clicked text while retaining later typing as an uncommitted draft', async () => {
@@ -118,11 +183,127 @@ describe('mobile editor persistence and request ownership', () => {
     expect(s.state.unknownSave).toBe(false); expect(s.state.savedGeneration).toBe(2)
   })
 
+  it.each(['retryOriginal', 'cancelOriginal'] as const)(
+    'keeps later input and never sends %s for an original rejected by an external edit',
+    async action => {
+      const initial = view('a', 'frozen before the external edit')
+      const frozen = intent(initial.draft, initial.draft.content, initial.draft.generation)
+      const pending = { ...initial, pending_save: frozen }
+      const { s, rpc } = session(async request => {
+        if (request.kind === 'open_draft') return pending
+        if (request.kind === 'observe_save') return { ...frozen, state: 'rejected', error: 'REVISION_CONFLICT' }
+        if (request.kind === 'draft_status') return initial
+        throw Error(`Unexpected ${request.kind}`)
+      })
+      await s.openDraft('a')
+      s.edit('newer typing')
+      await s[action]()
+      expect(rpc.mock.calls.map(([request]) => request)).toEqual([
+        { kind: 'open_draft', draft_id: 'a' },
+        { kind: 'observe_save', operation_id: 'original-save-id' },
+        { kind: 'draft_status', draft_id: 'a' },
+      ])
+      expect(s.state.pendingSave).toBeNull()
+      expect(s.state.unknownSave).toBe(false)
+      expect(s.state.error).toBe('REVISION_CONFLICT')
+      expect(s.state.content).toBe('newer typing')
+      expect(s.state.savedGeneration).toBe(0)
+    },
+  )
+
+  it('keeps a known cancellation when refreshing the draft fails', async () => {
+    const initial = view('a', 'cancelled original')
+    const frozen = intent(initial.draft, initial.draft.content, initial.draft.generation)
+    const { s, rpc } = session(async request => {
+      if (request.kind === 'open_draft') return { ...initial, pending_save: frozen }
+      if (request.kind === 'observe_save') return { ...frozen, state: 'cancelled' }
+      if (request.kind === 'draft_status') throw Error('MOBILE_HOST_INTERRUPTED')
+      throw Error(`Unexpected ${request.kind}`)
+    })
+    await s.openDraft('a')
+    await expect(s.retryOriginal()).rejects.toThrow('MOBILE_HOST_INTERRUPTED')
+    expect(rpc.mock.calls.map(([r]) => r.kind)).toEqual(['open_draft', 'observe_save', 'draft_status'])
+    expect(s.state.pendingSave).toBeNull()
+    expect(s.state.unknownSave).toBe(false)
+    expect(s.state.savedGeneration).toBe(0)
+  })
+
+  it('keeps the checked out draft and its original pending save independent of the response', async () => {
+    const response = fileView('file-a', 'dirty')
+    response.draft.path = 'previous.md'
+    const frozen = intent(response.draft, 'dirty', 1)
+    response.pending_save = frozen
+    const { s } = session(async () => response)
+    await s.openNote('file-a')
+    response.draft.id = 'other'
+    frozen.operation_id = 'unrelated-save'
+    expect(s.state.view?.draft.id).toBe('file-a')
+    expect(s.state.pendingSave?.operation_id).toBe('original-save-id')
+    expect(s.state.view?.pending_save?.operation_id).toBe('original-save-id')
+  })
+
+  it.each(['id', 'session', 'path', 'content', 'file', 'hash', 'generation', 'saved', 'current', 'error', 'save', 'image', 'mutation'])(
+    'requires a fresh draft before switching to a new Canvas (%s)', async field => {
+      const source = fileView('original')
+      const created = view('target', '{\n  "nodes": [],\n  "edges": []\n}\n')
+      const d = created.draft
+      d.path = 'nested/target.CANVAS'
+      if (field === 'id') d.id = source.draft.id
+      if (field === 'session') d.edit_session = source.draft.edit_session
+      if (field === 'path') d.path = 'unrelated.canvas'
+      if (field === 'content') d.content = '{"nodes":[],"edges":[],"old":1}'
+      if (field === 'file') d.file_id = 'existing'
+      if (field === 'hash') d.base_hash = 'a'.repeat(64)
+      if (field === 'generation') d.generation = 2
+      if (field === 'saved') d.saved_generation = 1
+      if (field === 'current') created.current = { file_id: 'existing', path: d.path, hash: 'a'.repeat(64),
+        revision: 1, content: d.content, deleted: false, is_folder: false }
+      if (field === 'error') created.current_error = 'FILE_NOT_FOUND'
+      if (field === 'save') created.pending_save = intent(d, d.content, 1)
+      if (field === 'image' || field === 'mutation') Object.assign(created, { ['pending_' + field]: { operation_id: 'old' } })
+      const { s, rpc } = session(async request => {
+        if (request.kind === 'open_note') return source
+        if (request.kind === 'create_draft') return created
+        throw Error('Unexpected request')
+      })
+      await s.openNote('original')
+      const epoch = s.viewEpoch
+      await expect(s.create('nested/target.CANVAS')).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+      expect(s.viewEpoch).toBe(epoch)
+      expect(s.state.view).toEqual(source)
+      expect(s.state.pendingSave).toBeNull()
+      expect(rpc.mock.calls.map(([r]) => r.kind)).toEqual(['open_note', 'create_draft'])
+    },
+  )
+
+  it('accepts the native empty Canvas and keeps vault image paths intact in a fresh draft copy', async () => {
+    const blank = view('empty', '{\n  "nodes": [],\n  "edges": []\n}\n')
+    blank.draft.path = 'empty.CANVAS'
+    const file = 'attachments/aa/' + 'a'.repeat(64) + '.png'
+    const content = JSON.stringify({ nodes: [{ id: 'a', type: 'file', file, x: 0, y: 0, width: 100, height: 100 }],
+      edges: [], extra: '![image](' + file + ')' }) + '\r\n'
+    const copy = view('copy', content)
+    copy.draft.path = 'nested/copy.canvas'
+    const { s, rpc } = session(async request => {
+      if (request.kind === 'create_draft') return request.path === blank.draft.path ? blank : copy
+      if (request.kind === 'persist_draft') return { ...blank.draft, generation: 2, content }
+      throw Error('Unexpected request')
+    })
+    await s.create(blank.draft.path)
+    expect(s.state.content).toBe(blank.draft.content)
+    s.edit(content)
+    await s.copy(copy.draft.path)
+    expect(rpc.mock.calls.at(-1)?.[0]).toEqual({ kind: 'create_draft', path: 'nested/copy.canvas', content })
+    copy.draft.path = 'unrelated.canvas'
+    expect(s.state.view?.draft.path).toBe('nested/copy.canvas')
+    expect(s.state.content).toBe(content)
+  })
+
   it('serializes opening requests and ignores an earlier failed navigation', async () => {
     const first = deferred<DraftView>()
     const { s, rpc } = session(async request => {
       if (request.kind === 'open_note' && request.file_id === 'first') return first.promise
-      if (request.kind === 'open_note' && request.file_id === 'latest') return view('latest', 'current note')
+      if (request.kind === 'open_note' && request.file_id === 'latest') return fileView('latest', 'current note')
       throw Error(`Unexpected ${request.kind}`)
     })
     const old = s.openNote('first').catch(() => undefined); await tick()
@@ -132,12 +313,61 @@ describe('mobile editor persistence and request ownership', () => {
     expect(s.state.view?.draft.id).toBe('latest'); expect(s.state.content).toBe('current note'); expect(s.state.error).toBe('')
   })
 
+  it.each(['save', 'checkResult', 'retryOriginal', 'cancelOriginal'] as const)(
+    'does not queue %s behind save navigation or leave the next draft busy', async action => {
+      const target = deferred<DraftView>(), a = view(), b = fileView('b')
+      if (action !== 'save') a.pending_save = intent(a.draft, a.draft.content, 1)
+      const { s, rpc } = session(async request => {
+        if (request.kind === 'open_draft') return a
+        if (request.kind === 'open_note') return target.promise
+        throw Error('Unexpected request')
+      })
+      await s.openDraft('a')
+      const opening = s.openNote('b'); await tick()
+      const late = s[action]()
+      target.resolve(b)
+      await Promise.all([opening, late])
+      expect(rpc.mock.calls.map(([r]) => r.kind)).toEqual(['open_draft', 'open_note'])
+      expect(s.state.view?.draft.id).toBe('b')
+      expect(s.state.saving).toBe(false)
+      expect(s.state.error).toBe('')
+    },
+  )
+
+  it('finishes a delayed original save before save navigation and leaves the new receipt untouched', async () => {
+    const observed = deferred<SaveIntent>(), a = view(), b = fileView('b', 'second')
+    const first = intent(a.draft, a.draft.content, 1)
+    a.pending_save = first
+    b.pending_save = { ...intent(b.draft, b.draft.content, 1), operation_id: 'second-save' }
+    const { s, rpc } = session(async request => {
+      if (request.kind === 'open_draft') return a
+      if (request.kind === 'observe_save') return observed.promise
+      if (request.kind === 'cancel_save') return { ...first, state: 'cancelled' }
+      if (request.kind === 'draft_status') return { ...a, pending_save: null }
+      if (request.kind === 'open_note') return b
+      throw Error('Unexpected request')
+    })
+    await s.openDraft('a')
+    const cancelling = s.cancelOriginal(); await tick()
+    const opening = s.openNote('b'); await tick()
+    expect(rpc.mock.calls.map(([r]) => r.kind)).toEqual(['open_draft', 'observe_save'])
+    observed.resolve(first)
+    await Promise.all([cancelling, opening])
+    expect(rpc.mock.calls.slice(2).map(([r]) => r)).toEqual([
+      { kind: 'cancel_save', operation_id: first.operation_id },
+      { kind: 'draft_status', draft_id: 'a' }, { kind: 'open_note', file_id: 'b' },
+    ])
+    expect(s.state.pendingSave).toEqual(b.pending_save)
+    expect(s.state.content).toBe('second')
+    expect(s.state.saving).toBe(false)
+  })
+
   it('waits for the previous document draft acknowledgement before leaving it', async () => {
     const saved = deferred<Draft>(), a = view('a', 'a original')
     const { s, rpc } = session(async request => {
       if (request.kind === 'open_draft') return a
       if (request.kind === 'persist_draft') return saved.promise
-      if (request.kind === 'open_note') return view('b', 'b original')
+      if (request.kind === 'open_note') return fileView('b', 'b original')
       throw Error(`Unexpected ${request.kind}`)
     })
     await s.openDraft('a'); s.edit('a changed')
@@ -178,6 +408,27 @@ describe('mobile editor persistence and request ownership', () => {
     expect(rpc.mock.calls.some(([r]) => r.kind === 'prepare_save')).toBe(false)
     failing = false; await s.save(); expect(s.state.savedGeneration).toBe(2)
   })
+
+  it.each(['DRAFT_SESSION_CHANGED', 'DRAFT_NOT_FOUND'])(
+    'limits draft path review recovery after %s to explicit copies, including empty content', async code => {
+      const a = view()
+      const { s, rpc } = session(async request => {
+        if (request.kind === 'open_draft') return a
+        if (request.kind === 'persist_draft') throw Error(code)
+        if (request.kind === 'create_draft') return view('copy', request.content)
+        throw Error('Unexpected request')
+      })
+      await s.openDraft('a'); s.edit('')
+      await expect(s.create('new.md')).rejects.toThrow(code)
+      expect(s.state.view?.draft.id).toBe('a')
+      await s.copy('copy.md')
+      expect(rpc.mock.calls.filter(([r]) => r.kind === 'create_draft')).toEqual([
+        [{ kind: 'create_draft', path: 'copy.md', content: '' }],
+      ])
+      expect(s.state.view?.draft.id).toBe('copy')
+      expect(s.state.content).toBe('')
+    },
+  )
 
   it('preserves current RAM in a new draft when its previous editor lease is no longer valid', async () => {
     const a = view()

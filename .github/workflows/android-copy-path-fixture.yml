@@ -1,0 +1,100 @@
+name: Android copy-path fixture
+
+on:
+  push:
+    branches: [feat/android-sync-foreground]
+    paths:
+      - .github/workflows/android-copy-path-fixture.yml
+      - scripts/android-runtime/OriginalFileActions.java
+      - scripts/android-runtime/ReleaseSyncCopyPathLocalRuntimeProbe.java
+      - scripts/android-runtime/RuntimeProbe.java
+      - scripts/android-runtime-tests/ReleaseSyncCopyPathLocalEntryCheck.java
+      - scripts/android_auth_fixture.py
+      - scripts/android_atomic_probe.py
+      - scripts/android_storage_probe.py
+      - scripts/test_android_storage_probe.py
+      - scripts/test_android_canvas_storage_probe.py
+      - scripts/test_android_atomic_probe.py
+      - scripts/android_release_observation.py
+      - scripts/android_release_sync.py
+      - scripts/android_release_sync_image.py
+      - scripts/android_release_sync_mutations.py
+      - scripts/android_release_sync_read.py
+      - scripts/test_android_release_sync.py
+      - scripts/android_release_sync_copy_path.py
+      - scripts/android_release_sync_copy_path_snapshot.py
+      - scripts/android_release_sync_quota_snapshot.py
+      - scripts/android_sync_conflict_path_tree.py
+      - scripts/android_sync_fixture.py
+      - scripts/android_sync_peer.py
+      - scripts/android_sync_runtime.py
+      - scripts/android_sync_setup.py
+      - scripts/test_android_sync_conflict_path_tree.py
+      - scripts/test_android_sync_setup_fresh_quota32.py
+      - scripts/test_android_release_sync_copy_path_snapshot.py
+      - scripts/test_android_release_sync_copy_path.py
+      - scripts/test_android_sync_runtime.py
+
+permissions:
+  contents: read
+
+jobs:
+  copy-path-fixture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Test the fixed copy-path actions and receipts
+        run: python -B scripts/test_android_sync_conflict_path_tree.py -v
+      - name: Test fresh setup sources
+        run: python -B scripts/test_android_sync_setup_fresh_quota32.py -v
+      - name: Test copy-path snapshot projections
+        run: python -B scripts/test_android_release_sync_copy_path_snapshot.py -v
+      - name: Test signed copy-path scene ordering
+        run: python -B scripts/test_android_release_sync_copy_path.py -v
+      - name: Test signed copy-path local entry
+        run: java -Xmx128m -XX:-UsePerfData --source 21 scripts/android-runtime-tests/ReleaseSyncCopyPathLocalEntryCheck.java scripts/android-runtime/ReleaseSyncCopyPathLocalRuntimeProbe.java
+      - name: Test owned Sync object reads
+        run: >-
+          python -B scripts/test_android_sync_runtime.py -v
+          InitialSyncBoundaries.test_rejected_original_object_does_not_read_response_body
+          InitialSyncBoundaries.test_immutable_original_object_read_cannot_follow_a_redirect_or_accept_bad_bytes
+          InitialSyncBoundaries.test_untrusted_original_object_target_rejects_before_credentials_or_network
+      - name: Test native incoming Sync note receipts
+        run: >-
+          python -B scripts/test_android_sync_runtime.py -v
+          InitialSyncBoundaries.test_generated_changes_do_not_replace_original_native_head_and_cursor_evidence
+          InitialSyncBoundaries.test_incoming_note_requires_the_original_applied_inbox_revision
+          InitialSyncBoundaries.test_incoming_peer_must_preserve_vault_scope_and_actual_distinct_device_progress
+          InitialSyncBoundaries.test_peer_generated_pages_cannot_substitute_for_original_native_inbox_apply
+          InitialSyncBoundaries.test_original_delete_requires_actual_tombstone_and_native_empty_hash_head
+      - name: Test signed incoming file and attachment identities
+        run: >-
+          python -B scripts/test_android_release_sync.py -v
+          ReleaseSyncChecks.test_incoming_needs_actual_applied_inbox_and_original_heads_not_just_offered_sequence
+      - name: Test original save recovery receipts
+        run: >-
+          python -B scripts/test_android_atomic_probe.py -v
+          AtomicContracts.test_cold_same_original_operation_and_one_receipt_outbox
+          AtomicContracts.test_cold_recovery_requires_the_live_original_file_and_acknowledged_draft
+          AtomicContracts.test_replacement_operation_identity_and_duplicate_outbox_cannot_pass_recovery
+          AtomicContracts.test_pending_journal_or_changed_native_revision_refuses_cold_completion
+      - name: Test original disk-full receipt identities
+        run: |
+          python -B scripts/test_android_storage_probe.py -v \
+            StorageBoundaries.test_real_file_error_contract_keeps_original_id_payload_and_pending_journal \
+            StorageBoundaries.test_failed_save_binds_the_original_path_draft_and_pending_journal \
+            StorageBoundaries.test_database_full_or_changed_content_does_not_prove_original_file_ENOSPC \
+            StorageBoundaries.test_missing_journal_payload_or_premature_outbox_is_not_recoverable_proof \
+            StorageBoundaries.test_changed_original_file_or_lost_durable_draft_refuses_recovery_claim
+          python -B scripts/test_android_canvas_storage_probe.py -v \
+            CanvasStorageBoundaries.test_exact_reviewed_canvas_bytes_bind_pending_native_cas_and_spool_hash

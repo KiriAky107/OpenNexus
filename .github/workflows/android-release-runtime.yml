@@ -1,0 +1,271 @@
+name: Android signed release runtime
+
+on:
+  workflow_call:
+    inputs:
+      expected_commit:
+        type: string
+        required: true
+      runtime_input:
+        type: string
+        required: true
+      scene:
+        type: string
+        default: upgrade
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  fetch-inputs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Admit fixed caller and original pointer before reading draft
+        env:
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+          RUNTIME_INPUT: ${{ inputs.runtime_input }}
+          RUNTIME_SCENE: ${{ inputs.scene }}
+        run: |
+          python3 - <<'PY'
+          import os,re,subprocess,sys
+          assert os.environ.get('RUNTIME_SCENE','upgrade') in ('upgrade','media','auth','auth-recovery','auth-background','auth-certificate','sync','sync-read','sync-image','sync-mutations','sync-recovery','sync-stop','sync-process','sync-timeout')
+          assert re.fullmatch(r'[0-9a-f]{40}',os.environ['EXPECTED_COMMIT'])
+          assert os.environ['EXPECTED_COMMIT']==os.environ['GITHUB_SHA']==subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
+          assert not subprocess.check_output(['git','status','--porcelain'])
+          sys.path.insert(0,'scripts')
+          from android_signed_runtime_inputs import pointer
+          pointer(os.environ['RUNTIME_INPUT'])
+          PY
+      - name: GET only the closed owned unpublished draft inputs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RUNTIME_INPUT: ${{ inputs.runtime_input }}
+        run: python3 scripts/android_signed_runtime_inputs.py --pointer "$RUNTIME_INPUT" --output .build/signed-runtime-inputs
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: OpenNexus-signed-runtime-inputs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .build/signed-runtime-inputs/
+          if-no-files-found: error
+          retention-days: 14
+
+  release-upgrade:
+    name: ${{ inputs.scene == 'sync-timeout' && 'release-sync-timeout' || inputs.scene == 'sync-process' && 'release-sync-process' || inputs.scene == 'sync-stop' && 'release-sync-stop' || inputs.scene == 'sync-recovery' && 'release-sync-recovery' || inputs.scene == 'sync-mutations' && 'release-sync-mutations' || inputs.scene == 'sync-image' && 'release-sync-image' || inputs.scene == 'sync-read' && 'release-sync-read' || inputs.scene == 'sync' && 'release-sync' || inputs.scene == 'auth-certificate' && 'release-auth-certificate' || inputs.scene == 'auth-background' && 'release-auth-background' || inputs.scene == 'auth-recovery' && 'release-auth-recovery' || inputs.scene == 'auth' && 'release-auth' || inputs.scene == 'media' && 'release-media' || 'release-upgrade' }}
+    needs: fetch-inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    permissions:
+      contents: read
+      actions: read
+    env:
+      ANDROID_AVD_HOME: ${{ github.workspace }}/.build/android-release-runtime/avd
+      ANDROID_EMULATOR_HOME: ${{ github.workspace }}/.build/android-release-runtime/emulator-home
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/download-artifact@v8
+        with:
+          name: OpenNexus-signed-runtime-inputs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .build/android-release-runtime/inputs
+      - uses: actions/checkout@v7
+        if: inputs.scene == 'auth' || inputs.scene == 'auth-recovery' || inputs.scene == 'auth-background' || inputs.scene == 'auth-certificate' || inputs.scene == 'sync' || inputs.scene == 'sync-read' || inputs.scene == 'sync-image' || inputs.scene == 'sync-mutations' || inputs.scene == 'sync-recovery' || inputs.scene == 'sync-stop' || inputs.scene == 'sync-process' || inputs.scene == 'sync-timeout'
+        with:
+          repository: KiriAky107/Sync-for-OpenNexus
+          ref: 29e2e6d373ea752352981bdad05d34a7a0d9c3d9
+          path: .build/android-auth-source
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        if: inputs.scene == 'auth' || inputs.scene == 'auth-recovery' || inputs.scene == 'auth-background' || inputs.scene == 'auth-certificate' || inputs.scene == 'sync' || inputs.scene == 'sync-read' || inputs.scene == 'sync-image' || inputs.scene == 'sync-mutations' || inputs.scene == 'sync-recovery' || inputs.scene == 'sync-stop' || inputs.scene == 'sync-process' || inputs.scene == 'sync-timeout'
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
+        if: inputs.scene == 'auth' || inputs.scene == 'auth-recovery' || inputs.scene == 'auth-background' || inputs.scene == 'auth-certificate' || inputs.scene == 'sync' || inputs.scene == 'sync-read' || inputs.scene == 'sync-image' || inputs.scene == 'sync-mutations' || inputs.scene == 'sync-recovery' || inputs.scene == 'sync-stop' || inputs.scene == 'sync-process' || inputs.scene == 'sync-timeout'
+      - name: Prepare only the fixed independent HTTPS auth origin
+        env:
+          RUNTIME_SCENE: ${{ inputs.scene }}
+        if: inputs.scene == 'auth' || inputs.scene == 'auth-recovery' || inputs.scene == 'auth-background' || inputs.scene == 'auth-certificate' || inputs.scene == 'sync' || inputs.scene == 'sync-read' || inputs.scene == 'sync-image' || inputs.scene == 'sync-mutations' || inputs.scene == 'sync-recovery' || inputs.scene == 'sync-stop' || inputs.scene == 'sync-process' || inputs.scene == 'sync-timeout'
+        run: |
+          set -euo pipefail
+          uv sync --frozen --project .build/android-auth-source
+          mkdir -p .build/android-runtime .build/android-release-runtime/origin-proof
+          if [[ "$RUNTIME_SCENE" == sync || "$RUNTIME_SCENE" == sync-read || "$RUNTIME_SCENE" == sync-image || "$RUNTIME_SCENE" == sync-mutations || "$RUNTIME_SCENE" == sync-recovery || "$RUNTIME_SCENE" == sync-stop || "$RUNTIME_SCENE" == sync-process || "$RUNTIME_SCENE" == sync-timeout ]]; then
+            .build/android-auth-source/.venv/bin/python scripts/android_auth_hosted.py prepare --fixture sync > .build/android-release-runtime/origin-proof/origin.json
+          else
+            .build/android-auth-source/.venv/bin/python scripts/android_auth_hosted.py prepare > .build/android-release-runtime/origin-proof/origin.json
+          fi
+      - name: Prepare only this hosted emulator
+        shell: bash
+        env:
+          RUNTIME_SCENE: ${{ inputs.scene }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS" = true
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          mkdir -p "$ANDROID_AVD_HOME" "$ANDROID_EMULATOR_HOME" .build/android-release-runtime
+          # The headless QEMU binary still links libpulse.so.0 on the hosted image.
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libpulse0
+          manager="$ANDROID_HOME/cmdline-tools/latest/bin"
+          launcher="$ANDROID_HOME/emulator/emulator"
+          if [[ "$RUNTIME_SCENE" == sync-timeout ]]; then
+            python3 scripts/android_release_sdk_lifecycle.py prepare
+            python3 scripts/android_release_sdk_lifecycle.py install-image
+            python3 scripts/android_release_sdk_lifecycle.py prepare-layout
+          elif [[ -x "$manager/android" ]]; then
+            for package in platforms/android-36 build-tools/36.0.0 platform-tools emulator system-images/android-36/google_apis/x86_64; do
+              "$manager/android" --no-metrics --sdk="$ANDROID_HOME" sdk --ignore-outdated-xmls install "$package"
+            done
+          else
+            "$manager/sdkmanager" --sdk_root="$ANDROID_HOME" --install 'platforms;android-36' 'build-tools;36.0.0' 'platform-tools' 'emulator' 'system-images;android-36;google_apis;x86_64' </dev/null
+          fi
+          test -c /dev/kvm
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          if [[ "$RUNTIME_SCENE" == sync-timeout ]]; then
+            launcher="$(python3 scripts/android_release_sdk_lifecycle.py select-launcher)"
+          fi
+          # Use the official launcher, which configures its bundled library paths.
+          # Running ldd directly on QEMU incorrectly reports bundled Qt/emu libraries missing.
+          if [[ "$RUNTIME_SCENE" == sync-timeout ]]; then
+            python3 scripts/android_release_sdk_lifecycle.py probe-version-and-accel
+          else
+            "$launcher" -version > .build/android-release-runtime/emulator-version.txt 2>&1
+            "$launcher" -accel-check
+          fi
+          if [[ "$RUNTIME_SCENE" == sync-timeout ]]; then
+            sdk_root="$(python3 scripts/android_release_sdk_lifecycle.py image-root)"
+            python3 scripts/android_release_sdk_lifecycle.py create-avd
+            ANDROID_HOME="$sdk_root" ANDROID_SDK_ROOT="$sdk_root" "$launcher" -avd "opennexus-ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" -port 5562 -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader -accel on -memory 2048 -cores 2 > .build/android-release-runtime/emulator.log 2>&1 &
+          else
+            printf 'no\n' | "$manager/avdmanager" create avd --name "opennexus-ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --package 'system-images;android-36;google_apis;x86_64' --device pixel_7
+            "$launcher" -avd "opennexus-ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" -port 5562 -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader -accel on -memory 2048 -cores 2 > .build/android-release-runtime/emulator.log 2>&1 &
+          fi
+          echo "$!" > .build/android-release-runtime/emulator.pid
+          if [[ "$RUNTIME_SCENE" == sync-timeout ]]; then
+            python3 scripts/android_release_sdk_lifecycle.py observe-launch
+          fi
+      - name: Recheck actual signed binaries and update without clear data
+        if: inputs.scene == 'upgrade'
+        run: >-
+          python3 scripts/android_release_upgrade.py
+          --inputs .build/android-release-runtime/inputs --sdk "$ANDROID_HOME"
+          --java "$JAVA_HOME/bin/java" --output .build/android-release-runtime/evidence
+      - name: Verify only the signed successor through system media and SAF
+        if: inputs.scene == 'media'
+        run: >-
+          python3 scripts/android_release_media.py
+          --inputs .build/android-release-runtime/inputs --sdk "$ANDROID_HOME"
+          --java "$JAVA_HOME/bin/java" --output .build/android-release-runtime/evidence
+      - name: Verify only the signed successor through normal production HTTPS auth
+        if: inputs.scene == 'auth'
+        run: >-
+          .build/android-auth-source/.venv/bin/python scripts/android_release_auth.py
+          --inputs .build/android-release-runtime/inputs --sdk "$ANDROID_HOME"
+          --java "$JAVA_HOME/bin/java" --output .build/android-release-runtime/evidence
+      - name: Verify only the original lost refresh response on the signed successor
+        if: inputs.scene == 'auth-recovery'
+        run: >-
+          .build/android-auth-source/.venv/bin/python scripts/android_release_auth_recovery.py
+          --inputs .build/android-release-runtime/inputs --sdk "$ANDROID_HOME"
+          --java "$JAVA_HOME/bin/java" --output .build/android-release-runtime/evidence
+      - name: Verify actual same-process background before the original held login returns
+        if: inputs.scene == 'auth-background'
+        run: >-
+          .build/android-auth-source/.venv/bin/python scripts/android_release_auth_background.py
+          --inputs .build/android-release-runtime/inputs --sdk "$ANDROID_HOME"
+          --java "$JAVA_HOME/bin/java" --output .build/android-release-runtime/evidence
+      - name: Verify the signed successor rejects an owned SAN-valid untrusted certificate
+        if: inputs.scene == 'auth-certificate'
+        run: >-
+          .build/android-auth-source/.venv/bin/python scripts/android_release_auth_certificate.py
+          --inputs .build/android-release-runtime/inputs --sdk "$ANDROID_HOME"
+          --java "$JAVA_HOME/bin/java" --output .build/android-release-runtime/evidence
+      - name: Verify signed foreground Sync against original provider and peer records
+        if: inputs.scene == 'sync'
+        run: >-
+          .build/android-auth-source/.venv/bin/python scripts/android_release_sync.py
+          --inputs .build/android-release-runtime/inputs --sdk "$ANDROID_HOME"
+          --java "$JAVA_HOME/bin/java" --output .build/android-release-runtime/evidence
+      - name: Verify independent empty-vault download and production editor cold reads
+        if: inputs.scene == 'sync-read'
+        run: >-
+          .build/android-auth-source/.venv/bin/python scripts/android_release_sync_read.py
+          --inputs .build/android-release-runtime/inputs --sdk "$ANDROID_HOME"
+          --java "$JAVA_HOME/bin/java" --output .build/android-release-runtime/evidence
+      - name: Verify only four owned image source crops before compositor buffer creation
+        if: inputs.scene == 'sync-image'
+        run: >-
+          .build/android-auth-source/.venv/bin/python scripts/android_release_sync_image.py
+          --inputs .build/android-release-runtime/inputs --sdk "$ANDROID_HOME"
+          --java "$JAVA_HOME/bin/java" --output .build/android-release-runtime/evidence
+      - name: Verify signed peer rename delete and cold original tombstone
+        if: inputs.scene == 'sync-mutations'
+        run: >-
+          .build/android-auth-source/.venv/bin/python scripts/android_release_sync_mutations.py
+          --inputs .build/android-release-runtime/inputs --sdk "$ANDROID_HOME"
+          --java "$JAVA_HOME/bin/java" --output .build/android-release-runtime/evidence
+      - name: Verify one original lost commit response and explicit changes read recovery
+        if: inputs.scene == 'sync-recovery'
+        run: >-
+          .build/android-auth-source/.venv/bin/python scripts/android_release_sync_recovery.py
+          --inputs .build/android-release-runtime/inputs --sdk "$ANDROID_HOME"
+          --java "$JAVA_HOME/bin/java" --output .build/android-release-runtime/evidence
+      - name: Verify original Stop through held response release and explicit changes read
+        if: inputs.scene == 'sync-stop'
+        run: >-
+          .build/android-auth-source/.venv/bin/python scripts/android_release_sync_stop.py
+          --inputs .build/android-release-runtime/inputs --sdk "$ANDROID_HOME"
+          --java "$JAVA_HOME/bin/java" --output .build/android-release-runtime/evidence
+      - name: Verify original process loss before raw preopen copy and explicit changes read
+        if: inputs.scene == 'sync-process'
+        run: >-
+          .build/android-auth-source/.venv/bin/python scripts/android_release_sync_process.py
+          --inputs .build/android-release-runtime/inputs --sdk "$ANDROID_HOME"
+          --java "$JAVA_HOME/bin/java" --output .build/android-release-runtime/evidence
+      - name: Verify original held response network timeout and explicit same-record changes read
+        if: inputs.scene == 'sync-timeout'
+        run: >-
+          .build/android-auth-source/.venv/bin/python scripts/android_release_sync_timeout.py
+          --inputs .build/android-release-runtime/inputs --sdk "$ANDROID_HOME"
+          --java "$JAVA_HOME/bin/java" --output .build/android-release-runtime/evidence
+      - name: Stop only the original owned HTTPS auth origin
+        if: always() && (inputs.scene == 'auth' || inputs.scene == 'auth-recovery' || inputs.scene == 'auth-background' || inputs.scene == 'auth-certificate' || inputs.scene == 'sync' || inputs.scene == 'sync-read' || inputs.scene == 'sync-image' || inputs.scene == 'sync-mutations' || inputs.scene == 'sync-recovery' || inputs.scene == 'sync-stop' || inputs.scene == 'sync-process' || inputs.scene == 'sync-timeout')
+        run: |
+          mkdir -p .build/android-release-runtime/origin-proof
+          python3 scripts/android_auth_hosted.py stop > .build/android-release-runtime/origin-proof/cleanup.json
+      - name: Stop only this job's emulator
+        if: always()
+        run: |
+          mkdir -p .build/android-release-runtime
+          python3 scripts/android_runtime_probe.py --sdk "$ANDROID_HOME" --stop-owned > .build/android-release-runtime/cleanup.json
+      - name: Remove only the verified timeout SDK after actual AVD absence
+        if: always() && inputs.scene == 'sync-timeout'
+        env:
+          RUNTIME_SCENE: ${{ inputs.scene }}
+        run: python3 scripts/android_release_sdk_lifecycle.py cleanup
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: OpenNexus-signed-release-${{ inputs.scene == 'sync-timeout' && 'sync-timeout' || inputs.scene == 'sync-process' && 'sync-process' || inputs.scene == 'sync-stop' && 'sync-stop' || inputs.scene == 'sync-recovery' && 'sync-recovery' || inputs.scene == 'sync-mutations' && 'sync-mutations' || inputs.scene == 'sync-image' && 'sync-image' || inputs.scene == 'sync-read' && 'sync-read' || inputs.scene == 'sync' && 'sync' || inputs.scene == 'auth-certificate' && 'auth-certificate' || inputs.scene == 'auth-background' && 'auth-background' || inputs.scene == 'auth-recovery' && 'auth-recovery' || inputs.scene == 'auth' && 'auth' || inputs.scene == 'media' && 'media' || 'upgrade' }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            .build/android-release-runtime/evidence/
+            .build/android-release-runtime/emulator.log
+            .build/android-release-runtime/emulator-version.txt
+            .build/android-release-runtime/cleanup.json
+            .build/android-release-runtime/origin-proof/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14

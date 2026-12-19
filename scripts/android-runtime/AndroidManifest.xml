@@ -1,12 +1,38 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="cc.kronecker.opennexus.testdriver">
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="36" />
-    <queries><package android:name="cc.kronecker.opennexus.dev" /></queries>
+    <queries>
+        <package android:name="cc.kronecker.opennexus.dev" />
+        <package android:name="cc.kronecker.opennexus" />
+        <package android:name="cc.kronecker.opennexus.testime" />
+    </queries>
+    <uses-permission android:name="cc.kronecker.opennexus.testime.permission.CONTROL" />
     <application android:label="OpenNexus CI driver" android:allowBackup="false" android:debuggable="true">
-        <service android:name=".CompositionIme" android:label="OpenNexus CI Chinese composition"
-            android:permission="android.permission.BIND_INPUT_METHOD" android:exported="true">
-            <intent-filter><action android:name="android.view.InputMethod" /></intent-filter>
-            <meta-data android:name="android.view.im" android:resource="@xml/ci_input_method" />
-        </service>
+        <!-- Reserved own host, explicit hosted test user selection; no domain verification or URL fetch. -->
+        <activity android:name=".ExternalIntentReceiver" android:exported="true" android:excludeFromRecents="true">
+            <intent-filter android:autoVerify="false">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="owned-android-reference.invalid" />
+            </intent-filter>
+        </activity>
     </application>
+    <instrumentation android:name="cc.kronecker.opennexus.testdriver.ReleaseAuthBackgroundRuntimeProbe"
+        android:targetPackage="cc.kronecker.opennexus.testdriver" android:functionalTest="false" />
+    <instrumentation android:name="cc.kronecker.opennexus.testdriver.ReleaseAuthCertificateRuntimeProbe"
+        android:targetPackage="cc.kronecker.opennexus.testdriver" android:functionalTest="false" />
     <instrumentation android:name="cc.kronecker.opennexus.testdriver.RuntimeProbe" android:targetPackage="cc.kronecker.opennexus.testdriver" android:functionalTest="false" />
+    <instrumentation android:name="cc.kronecker.opennexus.testdriver.ReleaseRuntimeProbe" android:targetPackage="cc.kronecker.opennexus.testdriver" android:functionalTest="false" />
+    <instrumentation android:name="cc.kronecker.opennexus.testdriver.AuthRuntimeProbe" android:targetPackage="cc.kronecker.opennexus.testdriver" android:functionalTest="false" />
+    <instrumentation android:name="cc.kronecker.opennexus.testdriver.ReleaseAuthRuntimeProbe" android:targetPackage="cc.kronecker.opennexus.testdriver" android:functionalTest="false" />
+    <instrumentation android:name="cc.kronecker.opennexus.testdriver.ReleaseAuthRecoveryRuntimeProbe" android:targetPackage="cc.kronecker.opennexus.testdriver" android:functionalTest="false" />
+    <instrumentation android:name="cc.kronecker.opennexus.testdriver.SyncRuntimeProbe" android:targetPackage="cc.kronecker.opennexus.testdriver" android:functionalTest="false" />
+    <instrumentation android:name="cc.kronecker.opennexus.testdriver.ReleaseSyncRuntimeProbe" android:targetPackage="cc.kronecker.opennexus.testdriver" android:functionalTest="false" />
+    <instrumentation android:name="cc.kronecker.opennexus.testdriver.ReleaseSyncMutationRuntimeProbe" android:targetPackage="cc.kronecker.opennexus.testdriver" android:functionalTest="false" />
+    <instrumentation android:name="cc.kronecker.opennexus.testdriver.ReleaseSyncRecoveryRuntimeProbe" android:targetPackage="cc.kronecker.opennexus.testdriver" android:functionalTest="false" />
+    <instrumentation android:name="cc.kronecker.opennexus.testdriver.ReleaseSyncStopRuntimeProbe" android:targetPackage="cc.kronecker.opennexus.testdriver" android:functionalTest="false" />
+    <instrumentation android:name="cc.kronecker.opennexus.testdriver.ReleaseSyncProcessRuntimeProbe" android:targetPackage="cc.kronecker.opennexus.testdriver" android:functionalTest="false" />
+    <instrumentation android:name="cc.kronecker.opennexus.testdriver.ReleaseSyncTimeoutRuntimeProbe" android:targetPackage="cc.kronecker.opennexus.testdriver" android:functionalTest="false" />
+    <instrumentation android:name="cc.kronecker.opennexus.testdriver.ReleaseSyncReadRuntimeProbe" android:targetPackage="cc.kronecker.opennexus.testdriver" android:functionalTest="false" />
+    <instrumentation android:name="cc.kronecker.opennexus.testdriver.ReleaseSyncImageRuntimeProbe" android:targetPackage="cc.kronecker.opennexus.testdriver" android:functionalTest="false" />
 </manifest>

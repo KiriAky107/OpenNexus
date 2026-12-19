@@ -54,6 +54,26 @@ def verify_native_tests(apk, tools, signer):
         'expected_tests':5, 'actual_device_tests_passed':False}
 
 
+def verify_window_insets_tests(apk, tests):
+    for path, descriptor in ((apk,b'Lcc/kronecker/opennexus/MobileWindowInsets;'),
+            (tests,b'Lcc/kronecker/opennexus/MobileWindowInsetsTest;')):
+        with zipfile.ZipFile(path) as archive:
+            require(any(descriptor in archive.read(name) for name in archive.namelist()
+                if re.fullmatch(r'classes(?:\d+)?\.dex',name)), 'ANDROID_WINDOW_INSETS_CLASS_MISSING')
+    return {'test_class':'cc.kronecker.opennexus.MobileWindowInsetsTest','expected_tests':3,
+        'actual_device_tests_passed':False,'actual_keyboard_visibility_verified':False}
+
+
+def verify_external_uri_tests(apk, tests):
+    for path, descriptor in ((apk, b'Lcc/kronecker/opennexus/files/MobileFilesPluginKt;'),
+            (tests, b'Lcc/kronecker/opennexus/files/MobileExternalUriTest;')):
+        with zipfile.ZipFile(path) as archive:
+            require(any(descriptor in archive.read(name) for name in archive.namelist()
+                if re.fullmatch(r'classes(?:\d+)?\.dex', name)), 'ANDROID_EXTERNAL_URI_CLASS_MISSING')
+    return {'test_class':'cc.kronecker.opennexus.files.MobileExternalUriTest', 'expected_tests':2,
+        'actual_device_tests_passed':False, 'actual_OS_handoff_verified':False}
+
+
 def verify_native_broker(apk, native_dir, abis, symbol_tool):
     classes = ['Lcc/kronecker/opennexus/sync/SyncCredentialStore;', 'Lcc/kronecker/opennexus/sync/NativeCredentialProbe;']
     with zipfile.ZipFile(apk) as archive:
@@ -114,6 +134,31 @@ def verify_native_auth_gateway(root, native_dir, abis):
         'actual_HTTPS_or_login_verified':False,'token_read_IPC':False}
 
 
+def verify_native_cycle_gateway(root, native_dir, abis):
+    capability=json.loads((root/'frontend/mobile/src-tauri/capabilities/mobile.json').read_text('utf-8'))
+    require(capability.get('windows')==['main'] and capability.get('local',True)
+        and not capability.get('remote') and not capability.get('webviews')
+        and 'allow-mobile-sync-cycle' in capability.get('permissions',[]), 'ANDROID_CYCLE_WINDOW_SCOPE_INVALID')
+    markers=(b'mobile_sync_cycle', b'SYNC_ACTIVITY_BUSY', b'SYNC_ACTIVITY_RECONCILIATION_REQUIRED',
+        b'sync_cycle_success', b'sync_review_receipts')
+    libraries={}
+    for abi in abis:
+        require(abi in MACHINES, 'ANDROID_ABI_UNSUPPORTED')
+        library=native_dir/MACHINES[abi][1]/'debug/libopennexus_mobile.so'
+        found=set();tail=b''
+        with library.open('rb') as stream:
+            while block:=stream.read(1024*1024):
+                chunk=tail+block
+                found.update(marker for marker in markers if marker in chunk)
+                if len(found)==len(markers):break
+                tail=chunk[-max(map(len,markers))+1:]
+        require(len(found)==len(markers), 'ANDROID_NATIVE_CYCLE_GATEWAY_MISSING')
+        libraries[abi]=True
+    return {'present':True,'compiled_command_activity_and_original_receipt_markers':libraries,
+        'local_main_permission_source_verified':True,'actual_UI_or_sync_cycle_verified':False,
+        'physical_phone_verified':False,'token_or_general_HTTP_IPC':False}
+
+
 def verify_platform_tls(apk, native_dir, abis, symbol_tool, origin_file):
     origin = json.loads(origin_file.read_text('utf-8'))
     require(origin.get('coordinate') == TLS_COORDINATE and origin.get('upstream_commit') == TLS_UPSTREAM,
@@ -141,6 +186,8 @@ def verify_platform_tls(apk, native_dir, abis, symbol_tool, origin_file):
 
 
 def package_identity(badging, *, package, version, version_code):
+    # SDK output is CRLF on Windows even when read as raw UTF-8 bytes.
+    badging = badging.replace('\r\n', '\n')
     match = re.search(r"^package: name='([^']+)' versionCode='([^']+)' versionName='([^']*)'", badging, re.M)
     require(match is not None, 'ANDROID_PACKAGE_IDENTITY_MISSING')
     require(match.groups() == (package, str(version_code), version), 'ANDROID_PACKAGE_IDENTITY_MISMATCH')
@@ -232,11 +279,14 @@ def main():
     native_tls = verify_platform_tls(apk, args.native_dir, args.abis,
         args.sdk / 'ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm', tls_origin)
     native_tests = verify_native_tests(args.instrumentation_apk.resolve(), tools, fingerprints[0])
+    native_window_insets = verify_window_insets_tests(apk,args.instrumentation_apk.resolve())
+    native_external_uri = verify_external_uri_tests(apk,args.instrumentation_apk.resolve())
     native_secret_broker = verify_native_broker(apk, args.native_dir, args.abis,
         args.sdk / 'ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm')
     native_foreground = verify_native_foreground(apk, args.native_dir, args.abis,
         args.sdk / 'ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm')
     native_auth_gateway = verify_native_auth_gateway(root, args.native_dir, args.abis)
+    native_cycle_gateway = verify_native_cycle_gateway(root, args.native_dir, args.abis)
     kotlin_sha256 = verify_generated_mobile_files(root)
     proof = {'schema': 1, 'passed': True, 'kind': 'android-debug', 'source_commit': args.commit,
         'source_clean': True, 'source_proof': args.source_proof.name, 'package': package, 'version': config['version'],
@@ -247,9 +297,12 @@ def main():
         'files_plugin': {**files_plugin, 'source_sha256': kotlin_sha256},
         'native_tls':native_tls,
         'native_tests':native_tests,
+        'native_window_insets':native_window_insets,
+        'native_external_uri':native_external_uri,
         'native_secret_broker':native_secret_broker,
         'native_foreground':native_foreground,
         'native_auth_gateway':native_auth_gateway,
+        'native_cycle_gateway':native_cycle_gateway,
         'rustc': subprocess.check_output(['rustc', '-Vv'], text=True).strip(),
         'java': subprocess.run(['java', '-version'], capture_output=True, text=True, check=True).stderr.strip()}
     require(not args.output.exists(), 'ANDROID_PACKAGE_PROOF_EXISTS')

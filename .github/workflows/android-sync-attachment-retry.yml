@@ -1,0 +1,35 @@
+name: Android Sync attachment retry
+
+on:
+  push:
+    branches: [feat/android-sync-foreground]
+    paths:
+      - .github/workflows/android-sync-attachment-retry.yml
+      - frontend/src-tauri/src/sync_cycle.rs
+
+permissions:
+  contents: read
+
+jobs:
+  attachment-retry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: '2'
+    defaults:
+      run:
+        working-directory: frontend/src-tauri
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test the first retry after the attachment read fails
+        shell: bash
+        run: |
+          set -euo pipefail
+          result=$(cargo test --lib --no-default-features --features sync-http --locked \
+            sync_cycle::tests::failed_attachment_download_preserves_the_frozen_window_and_original_job \
+            -- --exact --nocapture)
+          printf '%s\n' "$result"
+          grep -Fq '1 passed; 0 failed; 0 ignored' <<< "$result"

@@ -91,6 +91,54 @@ fn image_extension(bytes: &[u8]) -> Result<&'static str> {
     }
 }
 
+fn canvas_with_image(
+    before: &str,
+    id: &str,
+    asset_path: &str,
+    x: i64,
+    y: i64,
+) -> Result<serde_json::Value> {
+    crate::canvas_contract::validate(before.as_bytes())?;
+    let mut document: serde_json::Value =
+        serde_json::from_str(before).map_err(|_| HostError::new("CANVAS_INVALID"))?;
+    let object = document
+        .as_object_mut()
+        .ok_or_else(|| HostError::new("CANVAS_INVALID"))?;
+    let nodes = object
+        .entry("nodes")
+        .or_insert_with(|| serde_json::json!([]))
+        .as_array_mut()
+        .ok_or_else(|| HostError::new("CANVAS_INVALID"))?;
+    nodes.push(serde_json::json!({
+        "id": format!("image-{id}"), "type": "file", "file": asset_path,
+        "x": x, "y": y, "width": 320, "height": 240,
+    }));
+    Ok(document)
+}
+
+// A recovered intent has no live picker. Only the position comes from the candidate.
+fn validate_canvas_insertion(intent: &ImageIntent) -> Result<()> {
+    let invalid = || HostError::new("CANVAS_INVALID");
+    crate::canvas_contract::validate(intent.content_after.as_bytes())?;
+    let after: serde_json::Value =
+        serde_json::from_str(&intent.content_after).map_err(|_| invalid())?;
+    let image = after["nodes"]
+        .as_array()
+        .and_then(|nodes| nodes.last())
+        .ok_or_else(invalid)?;
+    let expected = canvas_with_image(
+        &intent.content_before,
+        &intent.operation_id,
+        &intent.asset_path,
+        image["x"].as_i64().ok_or_else(invalid)?,
+        image["y"].as_i64().ok_or_else(invalid)?,
+    )?;
+    if after != expected || intent.reference != intent.asset_path {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 impl DraftStore {
     pub fn image(&self, operation_id: &str) -> Result<ImageIntent> {
         self.db
@@ -271,18 +319,7 @@ impl DraftStore {
                 (reference, after)
             }
             ImagePlacement::Canvas { x, y } => {
-                crate::canvas_contract::validate(draft.content.as_bytes())?;
-                let mut document: serde_json::Value = serde_json::from_str(&draft.content)
-                    .map_err(|_| HostError::new("CANVAS_INVALID"))?;
-                let object = document
-                    .as_object_mut()
-                    .ok_or_else(|| HostError::new("CANVAS_INVALID"))?;
-                let nodes = object
-                    .entry("nodes")
-                    .or_insert_with(|| serde_json::json!([]))
-                    .as_array_mut()
-                    .ok_or_else(|| HostError::new("CANVAS_INVALID"))?;
-                nodes.push(serde_json::json!({"id":format!("image-{id}"),"type":"file","x":x,"y":y,"width":320,"height":240,"file":asset_path}));
+                let document = canvas_with_image(&draft.content, &id, &asset_path, x, y)?;
                 let after = serde_json::to_string_pretty(&document)
                     .map_err(|_| HostError::new("HOST_SERIALIZE_FAILED"))?
                     + "\n";
@@ -345,14 +382,19 @@ impl DraftStore {
         }
         super::draft_content_bound(&intent.path, &intent.content_after)?;
         if crate::canvas_contract::is_canvas(&intent.path) {
-            crate::canvas_contract::validate(intent.content_after.as_bytes())?;
+            validate_canvas_insertion(&intent)?;
         }
         let bytes: Vec<u8> = self.db.query_row(
             "SELECT bytes FROM image_intents WHERE operation_id=?1",
             [operation_id],
             |r| r.get(0),
         )?;
-        if hash(&bytes) != intent.hash {
+        let digest = hash(&bytes);
+        let extension = image_extension(&bytes)?;
+        if digest != intent.hash
+            || intent.size != bytes.len()
+            || intent.asset_path != format!("attachments/{}/{}.{}", &digest[..2], digest, extension)
+        {
             return Err(HostError::new("DATABASE_ERROR"));
         }
         if ws.operation(operation_id)?.is_some() {
@@ -366,17 +408,55 @@ impl DraftStore {
         if actual != bytes {
             return Err(HostError::new("REVISION_CONFLICT"));
         }
+        self.finish_image(&draft, &intent)
+    }
+
+    fn finish_image(&mut self, draft: &Draft, intent: &ImageIntent) -> Result<ImageIntent> {
+        // The attachment write can outlive the editor. Commit both rows only if the
+        // draft and the prepared insertion still match what we read before that I/O.
         let tx = self.db.transaction()?;
-        tx.execute(
-            "UPDATE drafts SET content=?1,generation=generation+1 WHERE id=?2",
-            params![intent.content_after, intent.draft_id],
+        let edited = tx.execute(
+            "UPDATE drafts SET content=?1,generation=generation+1
+             WHERE id=?2 AND edit_session=?3 AND generation=?4 AND content=?5
+               AND path=?6 AND file_id IS ?7 AND base_hash=?8 AND saved_generation=?9",
+            params![
+                intent.content_after,
+                intent.draft_id,
+                draft.edit_session,
+                intent.generation,
+                intent.content_before,
+                intent.path,
+                draft.file_id,
+                draft.base_hash,
+                draft.saved_generation,
+            ],
         )?;
-        tx.execute(
-            "UPDATE image_intents SET state='committed',error=NULL,bytes=X'' WHERE operation_id=?1",
-            [operation_id],
+        if edited != 1 {
+            return Err(HostError::new("DRAFT_GENERATION_CONFLICT"));
+        }
+        let committed = tx.execute(
+            "UPDATE image_intents SET state='committed',bytes=X''
+             WHERE operation_id=?1 AND state='prepared' AND error IS NULL AND draft_id=?2
+               AND path=?3 AND generation=?4 AND content_before=?5 AND content_after=?6
+               AND asset_path=?7 AND reference=?8 AND hash=?9 AND size=?10",
+            params![
+                intent.operation_id,
+                intent.draft_id,
+                intent.path,
+                intent.generation,
+                intent.content_before,
+                intent.content_after,
+                intent.asset_path,
+                intent.reference,
+                intent.hash,
+                intent.size,
+            ],
         )?;
+        if committed != 1 {
+            return Err(HostError::new("INVALID_OPERATION"));
+        }
         tx.commit()?;
-        self.image(operation_id)
+        self.image(&intent.operation_id)
     }
 
     pub fn cancel_image(&self, operation_id: &str) -> Result<ImageIntent> {
@@ -384,7 +464,7 @@ impl DraftStore {
         if intent.state == "prepared" {
             // An already imported object stays in the Vault/outbox; cancellation removes no user data.
             self.db.execute(
-                "UPDATE image_intents SET state='cancelled',bytes=X'' WHERE operation_id=?1",
+                "UPDATE image_intents SET state='cancelled',bytes=X'' WHERE operation_id=?1 AND state='prepared'",
                 [operation_id],
             )?;
         }
@@ -556,6 +636,123 @@ mod tests {
         store.apply_image(&mut ws, &id).unwrap();
         assert_eq!(first, store.get(&d.id).unwrap());
         assert_eq!(store.pending_operations(0, 20).unwrap()["total"], 0);
+    }
+
+    #[test]
+    fn recovered_canvas_image_rejects_changed_document_before_asset_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ws = workspace(temp.path());
+        let store = DraftStore::open(temp.path()).unwrap();
+        let draft = store
+            .create_with_content(&ws, "board.canvas", r#"{"edges":[],"extra":{"keep":true}}"#)
+            .unwrap();
+        let intent = store
+            .prepare_canvas_image(
+                &ws,
+                &draft.id,
+                &draft.edit_session,
+                draft.generation,
+                -40,
+                120,
+                &STANDARD.encode(PNG),
+            )
+            .unwrap();
+        drop(store);
+        let mut store = DraftStore::open(temp.path()).unwrap();
+        let id = &intent.operation_id;
+        for change in ["metadata", "identity", "fraction", "asset"] {
+            let mut after: serde_json::Value = serde_json::from_str(&intent.content_after).unwrap();
+            let mut path = intent.asset_path.clone();
+            match change {
+                "metadata" => after["extra"]["keep"] = false.into(),
+                "identity" => after["nodes"][0]["id"] = "image-other".into(),
+                "fraction" => after["nodes"][0]["x"] = 0.5.into(),
+                "asset" => {
+                    path = path.replace(".png", ".jpg");
+                    after["nodes"][0]["file"] = path.clone().into();
+                }
+                _ => unreachable!(),
+            }
+            let candidate = after.to_string();
+            crate::canvas_contract::validate(candidate.as_bytes()).unwrap();
+            store.db.execute(
+                "UPDATE image_intents SET content_after=?1,asset_path=?2,reference=?2 WHERE operation_id=?3",
+                params![candidate, path, id],
+            ).unwrap();
+            let error = store.apply_image(&mut ws, id).unwrap_err();
+            let expected = if change == "asset" {
+                "DATABASE_ERROR"
+            } else {
+                "CANVAS_INVALID"
+            };
+            assert_eq!(error.code, expected);
+            assert_eq!(store.get(&draft.id).unwrap(), draft);
+            assert_eq!(store.observe_image(id).unwrap().state, "prepared");
+            assert!(ws.operation(id).unwrap().is_none());
+            assert!(!ws.resolve(&path).unwrap().exists());
+        }
+        assert_eq!(store.cancel_image(id).unwrap().state, "cancelled");
+    }
+
+    #[test]
+    fn late_canvas_image_commit_preserves_new_input_session_and_cancellation() {
+        for change in ["edit", "checkout", "cancel"] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut ws = workspace(temp.path());
+            let mut store = DraftStore::open(temp.path()).unwrap();
+            let draft = store.create(&ws, "board.canvas").unwrap();
+            let intent = store
+                .prepare_canvas_image(
+                    &ws,
+                    &draft.id,
+                    &draft.edit_session,
+                    1,
+                    20,
+                    -40,
+                    &STANDARD.encode(PNG),
+                )
+                .unwrap();
+            let id = &intent.operation_id;
+            ws.write_operation(&intent.asset_path, "", PNG, "local", id)
+                .unwrap();
+            match change {
+                "edit" => {
+                    store
+                        .persist(&draft.id, &draft.edit_session, 2, "later input")
+                        .unwrap();
+                }
+                "checkout" => {
+                    store.checkout(&draft.id).unwrap();
+                }
+                "cancel" => {
+                    store.cancel_image(id).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let current = store.get(&draft.id).unwrap();
+            let operation = store.observe_image(id).unwrap();
+            let expected = if change == "cancel" {
+                "INVALID_OPERATION"
+            } else {
+                "DRAFT_GENERATION_CONFLICT"
+            };
+            assert_eq!(
+                store.finish_image(&draft, &intent).unwrap_err().code,
+                expected
+            );
+            assert_eq!(store.get(&draft.id).unwrap(), current);
+            assert_eq!(store.observe_image(id).unwrap(), operation);
+            assert_eq!(
+                std::fs::read(ws.resolve(&intent.asset_path).unwrap()).unwrap(),
+                PNG
+            );
+            if change == "checkout" {
+                let result = store.apply_image(&mut ws, id).unwrap();
+                assert_eq!(result.state, "committed");
+                assert_eq!(store.get(&draft.id).unwrap().content, intent.content_after);
+                assert_eq!(store.cancel_image(id).unwrap(), result);
+            }
+        }
     }
 
     #[test]

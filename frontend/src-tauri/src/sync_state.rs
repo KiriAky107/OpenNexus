@@ -4,6 +4,8 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
 use uuid::Uuid;
+#[path = "sync_capture.rs"]
+mod capture;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Binding {
@@ -154,50 +156,7 @@ impl Workspace {
         Ok(root.join(digest))
     }
     pub fn sync_capture(&mut self, binding: &str) -> Result<()> {
-        self.check_binding(binding)?;
-        self.normalize_record_links()?;
-        loop {
-            let pending = self.db.query_row("SELECT operation_id,file_id,path,hash,operation,content FROM outbox WHERE state='pending' ORDER BY rowid LIMIT 1", [], |r| {
-                Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,Vec<u8>>(5)?))
-            }).optional()?;
-            let Some((operation_id, file_id, path, digest, operation, content)) = pending else {
-                break;
-            };
-            if !self.sync_path_enabled(&path)? {
-                self.db.execute(
-                    "UPDATE outbox SET state='excluded' WHERE operation_id=?1",
-                    [&operation_id],
-                )?;
-                continue;
-            }
-            let size = if operation == "put" {
-                if self.payload_ref(&operation_id)?.is_none() {
-                    self.store_payload(&operation_id, &content)?;
-                }
-                let (stored, size) = self
-                    .payload_ref(&operation_id)?
-                    .ok_or_else(|| HostError::new("SYNC_SPOOL_CORRUPT"))?;
-                if stored != digest {
-                    return Err(HostError::new("SYNC_SPOOL_CORRUPT"));
-                }
-                crate::payloads::verify(&self.sync_spool(&digest)?, &digest, size as u64)?;
-                if crate::records::is_record(&path) {
-                    crate::records::validate(&path, &self.payload(&operation_id, &content)?)?;
-                }
-                size
-            } else {
-                0
-            };
-            let tx = self.db.transaction()?;
-            tx.execute("INSERT OR IGNORE INTO sync_jobs VALUES (?1,?2,?3,?4,?5,?6,?7,'pending',NULL,NULL,NULL,NULL)",
-                params![binding,operation_id,file_id,path,digest,size,operation])?;
-            tx.execute(
-                "UPDATE outbox SET state='queued',content=X'' WHERE operation_id=?1",
-                [&operation_id],
-            )?;
-            tx.commit()?;
-        }
-        Ok(())
+        self.sync_capture_checked(binding, &crate::workspace_commit::UnscopedCommit)
     }
     pub fn sync_next(&self, binding: &str) -> Result<Option<Job>> {
         self.check_binding(binding)?;
@@ -245,10 +204,21 @@ impl Workspace {
         Ok(())
     }
     pub fn sync_commit_payload(&self, job: &Job) -> Result<serde_json::Value> {
+        self.sync_commit_payload_checked(job, &crate::workspace_commit::UnscopedCommit)
+    }
+    pub(crate) fn sync_commit_payload_checked(
+        &self,
+        job: &Job,
+        guard: &impl crate::workspace_commit::CommitGuard,
+    ) -> Result<serde_json::Value> {
+        guard.check()?;
         self.check_job(job)?;
         // 基准快照只冻结一次；响应丢失后复用字节完全相同的负载。
-        self.db.execute("UPDATE sync_jobs SET state='committing',base_revision=COALESCE((SELECT revision FROM sync_heads WHERE binding=?1 AND file_id=?3),0) WHERE binding=?1 AND operation_id=?2 AND base_revision IS NULL",
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute("UPDATE sync_jobs SET state='committing',base_revision=COALESCE((SELECT revision FROM sync_heads WHERE binding=?1 AND file_id=?3),0) WHERE binding=?1 AND operation_id=?2 AND base_revision IS NULL",
             params![job.binding,job.operation_id,job.file_id])?;
+        guard.commit(tx)?;
+        guard.check()?;
         let base: i64 = self.db.query_row(
             "SELECT base_revision FROM sync_jobs WHERE binding=?1 AND operation_id=?2",
             params![job.binding, job.operation_id],
@@ -260,8 +230,17 @@ impl Workspace {
         )
     }
     pub fn sync_ack(&mut self, job: &Job, revision: &serde_json::Value) -> Result<()> {
+        self.sync_ack_checked(job, revision, &crate::workspace_commit::UnscopedCommit)
+    }
+    pub(crate) fn sync_ack_checked(
+        &mut self,
+        job: &Job,
+        revision: &serde_json::Value,
+        guard: &impl crate::workspace_commit::CommitGuard,
+    ) -> Result<()> {
+        guard.check()?;
         self.check_binding(&job.binding)?;
-        let payload = self.sync_commit_payload(job)?;
+        let payload = self.sync_commit_payload_checked(job, guard)?;
         for field in [
             "operation_id",
             "file_id",
@@ -294,8 +273,7 @@ impl Workspace {
             "UPDATE outbox SET state='acked' WHERE operation_id=?1",
             [&job.operation_id],
         )?;
-        tx.commit()?;
-        Ok(())
+        guard.commit(tx)
     }
 }
 

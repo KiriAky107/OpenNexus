@@ -6,6 +6,8 @@ import type { Draft, DraftView, ImageIntent, MobileRequest, NativeRequest } from
 
 const cleanups: (() => void)[] = []
 afterEach(() => cleanups.splice(0).forEach(fn => fn()))
+const imageHash = 'f0f13693f907bc8fce43b63e8ee4b1886d35a2e5cf0b2576f63e606c9201fd59'
+const imagePath = `attachments/f0/${imageHash}.png`
 const clone = <T>(x: T): T => JSON.parse(JSON.stringify(x)) as T
 function harness(mode: 'normal' | 'lost-prepare' | 'lost-apply' = 'normal', canvas = false) {
   let draft: Draft = { id: 'a', path: canvas ? 'canvas/a.canvas' : 'notes/a.md', file_id: 'file-a', edit_session: 'lease-a', generation: 1, saved_generation: 1, base_hash: 'hash', content: canvas ? '{"nodes":[],"edges":[],"original":"中文 😀"}\r\n' : '😀\r\n原文' }
@@ -20,12 +22,13 @@ function harness(mode: 'normal' | 'lost-prepare' | 'lost-apply' = 'normal', canv
       case 'prepare_canvas_image':
       case 'prepare_rich_image':
       case 'prepare_image':
+        if (intent?.state === 'prepared') throw 'PENDING_IMAGE_REQUIRES_REVIEW'
         intent = { operation_id: 'original-image-id', draft_id: draft.id, path: draft.path, generation: draft.generation,
-          asset_path: 'attachments/ab/abcd.png', reference: canvas ? 'attachments/ab/abcd.png' : '../attachments/ab/abcd.png', hash: 'abcd', size: 4,
+          asset_path: imagePath, reference: canvas ? imagePath : `../${imagePath}`, hash: imageHash, size: 9,
           content_before: draft.content, content_after: request.kind === 'prepare_canvas_image'
-            ? JSON.stringify({ ...JSON.parse(draft.content), nodes: [{ id: 'original-image-node', type: 'file', file: 'attachments/ab/abcd.png', x: request.x, y: request.y, width: 320, height: 240 }] }) + '\n'
-            : request.kind === 'prepare_rich_image' ? request.template.replace(`![](opennexus-rich-image-${request.marker})`, '![](../attachments/ab/abcd.png)')
-            : draft.content.slice(0, request.from) + '![](../attachments/ab/abcd.png)' + draft.content.slice(request.to), state: 'prepared', error: null }
+            ? JSON.stringify({ ...JSON.parse(draft.content), nodes: [{ id: 'image-original-image-id', type: 'file', file: imagePath, x: request.x, y: request.y, width: 320, height: 240 }] }) + '\n'
+            : request.kind === 'prepare_rich_image' ? request.template.replace(`![](opennexus-rich-image-${request.marker})`, `![](../${imagePath})`)
+            : draft.content.slice(0, request.from) + `![](../${imagePath})` + draft.content.slice(request.to), state: 'prepared', error: null }
         if (mode === 'lost-prepare' && drop) { drop = false; throw Error('MOBILE_HOST_INTERRUPTED') }
         return clone(intent)
       case 'apply_image':
@@ -38,22 +41,45 @@ function harness(mode: 'normal' | 'lost-prepare' | 'lost-apply' = 'normal', canv
       default: throw Error(`Unexpected ${request.kind}`)
     }
   }) as NativeRequest
-  const notes = createNoteSession(rpc)
+  const replies = {
+    canInsertImage: () => true,
+    status: (view: DraftView): DraftView => view,
+    image: (_kind: string, reply: ImageIntent): unknown => reply,
+  }
+  const intercepted = (async (request: MobileRequest) => {
+    const reply = await rpc(request)
+    if (request.kind === 'draft_status') return replies.status(reply as DraftView)
+    return request.kind.endsWith('_image') ? replies.image(request.kind, reply as ImageIntent) : reply
+  }) as NativeRequest
+  const notes = createNoteSession(intercepted)
   let inserted = 0
-  const image = createImageSession(notes, () => ({ acceptImage(before, after) {
+  const image = createImageSession(notes, () => ({ canInsertImage: () => replies.canInsertImage(), acceptImage(before, after) {
     if (notes.state.content !== before) return false
     notes.edit(after); inserted++; return true
-  } }), rpc)
+  } }), intercepted)
   cleanups.push(() => { image.dispose(); notes.dispose() })
-  const file = new File([new Uint8Array([1, 2, 3, 4])], 'selected.png', { type: 'image/png' })
-  return { notes, image, calls, file, key: 'a:lease-a', inserted: () => inserted, draft: () => draft }
+  const file = new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 112])], 'selected.png', { type: 'image/png' })
+  function setPending(value: ImageIntent) { intent = clone(value) }
+  return { notes, image, replies, calls, file, key: 'a:lease-a', inserted: () => inserted, draft: () => draft, setPending }
 }
+
+it.each(['unknownSave', 'checkingSave', 'saving', 'saveRefreshError'] as const)(
+  'blocks image reads at the save boundary during %s', async field => {
+    const h = harness(); await h.notes.openDraft('a'); h.image.bind()
+    if (field === 'saveRefreshError') h.notes.state.saveRefreshError = { outcome: 'committed', code: 'STATUS_INTERRUPTED', reason: '' }
+    else h.notes.state[field] = true
+    await h.image.importFile(h.file, { from: 4, to: 6 }, h.key, 1)
+    expect(h.calls.map(r => r.kind)).toEqual(['open_draft'])
+    expect(h.image.state.error).toBe('PENDING_SAVE_REQUIRES_REVIEW')
+    expect(h.inserted()).toBe(0)
+  },
+)
 
 it('freezes exact selected bytes and UTF-16 range before one insertion, keeping Markdown unsaved', async () => {
   const h = harness(); await h.notes.openDraft('a'); h.image.bind()
   await h.image.importFile(h.file, { from: 4, to: 6 }, h.key, 1)
-  expect(h.calls.find(r => r.kind === 'prepare_image')).toEqual({ kind: 'prepare_image', draft_id: 'a', edit_session: 'lease-a', generation: 1, from: 4, to: 6, content_base64: 'AQIDBA==' })
-  expect(h.inserted()).toBe(1); expect(h.notes.state.content).toBe('😀\r\n![](../attachments/ab/abcd.png)')
+  expect(h.calls.find(r => r.kind === 'prepare_image')).toEqual({ kind: 'prepare_image', draft_id: 'a', edit_session: 'lease-a', generation: 1, from: 4, to: 6, content_base64: 'iVBORw0KGgpw' })
+  expect(h.inserted()).toBe(1); expect(h.notes.state.content).toBe(`😀\r\n![](../${imagePath})`)
   expect(h.notes.state.generation).toBe(2); expect(h.notes.state.persistedGeneration).toBe(2); expect(h.notes.state.savedGeneration).toBe(1)
   expect(h.image.state.pending).toBeNull(); expect(h.image.state.error).toBe('')
 })
@@ -71,7 +97,7 @@ it('recovers a committed import after losing its reply with only the original re
 it('freezes a Canvas image node and recovers a lost reply without using Markdown selection offsets', async () => {
   const h = harness('lost-apply', true); await h.notes.openDraft('a'); h.image.bind()
   await h.image.importFile(h.file, { x: -40, y: 120 }, h.key, 1)
-  expect(h.calls.find(r => r.kind === 'prepare_canvas_image')).toEqual({ kind: 'prepare_canvas_image', draft_id: 'a', edit_session: 'lease-a', generation: 1, x: -40, y: 120, content_base64: 'AQIDBA==' })
+  expect(h.calls.find(r => r.kind === 'prepare_canvas_image')).toEqual({ kind: 'prepare_canvas_image', draft_id: 'a', edit_session: 'lease-a', generation: 1, x: -40, y: 120, content_base64: 'iVBORw0KGgpw' })
   expect(h.calls.some(r => r.kind === 'prepare_image')).toBe(false); expect(h.image.state.unknown).toBe(true)
   expect(h.inserted()).toBe(0)
   await h.image.check()
@@ -79,7 +105,7 @@ it('freezes a Canvas image node and recovers a lost reply without using Markdown
   expect(h.calls.filter(r => r.kind === 'observe_image')).toHaveLength(1)
   expect(h.inserted()).toBe(1); expect(h.image.state.unknown).toBe(false)
   const actual = JSON.parse(h.notes.state.content)
-  expect(actual.original).toBe('中文 😀'); expect(actual.nodes[0]).toMatchObject({ file: 'attachments/ab/abcd.png', x: -40, y: 120 })
+  expect(actual.original).toBe('中文 😀'); expect(actual.nodes[0]).toMatchObject({ file: imagePath, x: -40, y: 120 })
 })
 
 it('finds an unexecuted prepared import read-only, then explicitly retries its original ID', async () => {
@@ -115,9 +141,507 @@ it('freezes the actual rich-editor candidate instead of guessing raw Markdown of
   const h=harness('lost-apply');await h.notes.openDraft('a');h.image.bind()
   const marker='2a9846b3-58ba-4fa8-b154-7dbdf6ec875e',template=`**中文 😀**\r\n![](opennexus-rich-image-${marker})\r\n`
   await h.image.importFile(h.file,{template,marker},h.key,1)
-  expect(h.calls.find(request=>request.kind==='prepare_rich_image')).toEqual({kind:'prepare_rich_image',draft_id:'a',edit_session:'lease-a',generation:1,template,marker,content_base64:'AQIDBA=='})
+  expect(h.calls.find(request=>request.kind==='prepare_rich_image')).toEqual({kind:'prepare_rich_image',draft_id:'a',edit_session:'lease-a',generation:1,template,marker,content_base64:'iVBORw0KGgpw'})
   expect(h.calls.some(request=>request.kind==='prepare_image')).toBe(false)
   expect(h.image.state.unknown).toBe(true);await h.image.check()
   expect(h.calls.filter(request=>request.kind==='apply_image')).toHaveLength(1)
-  expect(h.inserted()).toBe(1);expect(h.notes.state.content).toBe('**中文 😀**\r\n![](../attachments/ab/abcd.png)\r\n')
+  expect(h.inserted()).toBe(1);expect(h.notes.state.content).toBe(`**中文 😀**\r\n![](../${imagePath})\r\n`)
+})
+
+async function interruptedCanvas() {
+  const h = harness('lost-prepare', true)
+  await h.notes.openDraft('a'); h.image.bind()
+  await h.image.importFile(h.file, { x: 30, y: 70 }, h.key, 1)
+  return h
+}
+
+const writes = (calls: MobileRequest[]) => calls.filter(r => r.kind === 'apply_image' || r.kind === 'cancel_image')
+
+it.each([
+  { id: 'foreign' }, { path: 'other.canvas' }, { edit_session: 'other' }, { generation: 2 },
+  { content: 'newer' }, { file_id: 'other' }, { base_hash: 'other' }, { saved_generation: 0 },
+])('ignores a mismatched status after lost Canvas prepare %j', async change => {
+  const h = await interruptedCanvas()
+  h.replies.status = view => ({ ...view, draft: { ...view.draft, ...change } })
+  await h.image.check()
+  expect(h.calls.some(r => r.kind === 'observe_image')).toBe(false)
+  expect(h.image.state.pending).toBeNull()
+  expect(h.image.state.unknown).toBe(true)
+  expect(h.notes.state.content).toBe(h.draft().content)
+})
+
+it.each([
+  { draft_id: 'other' }, { path: 'other.canvas' }, { generation: 2 }, { content_before: 'foreign' },
+  { operation_id: ' ' }, { state: 'cancelled' }, { size: 99 },
+])('does not apply an invalid Canvas prepare %j', async change => {
+  const h = harness('normal', true)
+  await h.notes.openDraft('a'); h.image.bind()
+  h.replies.image = (kind, reply) => kind === 'prepare_canvas_image' ? { ...reply, ...change } : reply
+  await h.image.importFile(h.file, { x: 10, y: 10 }, h.key, 1)
+  expect(writes(h.calls)).toEqual([])
+  expect(h.image.state.pending).toBeNull()
+  expect(h.image.state.unknown).toBe(true)
+})
+
+it.each(['retry', 'cancel'] as const)('never redirects %s to another image operation', async action => {
+  const h = await interruptedCanvas()
+  await h.image.check()
+  const original = clone(h.image.state.pending)
+  h.replies.image = (_, reply) => ({ ...reply, operation_id: 'other' })
+  await h.image[action]()
+  expect(writes(h.calls)).toEqual([])
+  expect(h.image.state.pending).toEqual(original)
+  expect(h.image.state.unknown).toBe(true)
+  h.replies.image = (_, reply) => reply
+  await h.image[action]()
+  expect(writes(h.calls)).toEqual([{ kind: action === 'retry' ? 'apply_image' : 'cancel_image', operation_id: 'original-image-id' }])
+  expect(h.inserted()).toBe(action === 'retry' ? 1 : 0)
+  expect(h.image.state.pending).toBeNull()
+})
+
+it.each([
+  { draft_id: 'elsewhere' }, { generation: 3 }, { content_after: 'other' }, { hash: 'other' },
+  { reference: 'other' }, { asset_path: 'other' }, { size: 3 }, { error: 'UNKNOWN' },
+])('keeps the reviewed image when observation changes %j', async change => {
+  const h = await interruptedCanvas()
+  await h.image.check()
+  const original = clone(h.image.state.pending)
+  h.replies.image = (_, reply) => ({ ...reply, ...change })
+  await h.image.retry()
+  expect(writes(h.calls)).toEqual([])
+  expect(h.image.state.pending).toEqual(original)
+})
+
+it.each(['retry', 'cancel'] as const)('keeps the original operation on a foreign %s receipt', async action => {
+  const h = await interruptedCanvas()
+  await h.image.check()
+  const before = h.notes.state.content
+  h.replies.image = (kind, reply) => kind === 'observe_image' ? reply : { ...reply, operation_id: 'other' }
+  await h.image[action]()
+  expect(h.notes.state.content).toBe(before)
+  expect(h.image.state.pending?.operation_id).toBe('original-image-id')
+  expect(h.image.state.unknown).toBe(true)
+  await h.image.check()
+  expect(h.inserted()).toBe(action === 'retry' ? 1 : 0)
+  expect(writes(h.calls)).toHaveLength(1)
+  expect(h.image.state.pending).toBeNull()
+})
+
+it.each(['composition', 'invalid field', 'empty file'])('rejects a late picker without locking the Canvas for %s', async reason => {
+  const h = harness('normal', true)
+  await h.notes.openDraft('a')
+  h.image.bind()
+  if (reason === 'composition') h.notes.compositionStart()
+  h.replies.canInsertImage = () => reason !== 'invalid field'
+  const file = reason === 'empty file' ? new File([], 'empty.png') : h.file
+  const importing = h.image.importFile(file, { x: 10, y: 20 }, h.key, 1)
+  // A transient busy state makes the editor read-only before the rejection settles.
+  expect(h.image.state.busy).toBe(false)
+  await importing
+  expect(h.image.state.error).toBe(reason === 'empty file' ? 'MOBILE_IMAGE_TOO_LARGE'
+    : reason === 'composition' ? 'INPUT_COMPOSITION_ACTIVE' : 'CANVAS_EDITOR_CONTENT_CHANGED')
+  expect(h.notes.state.composing).toBe(reason === 'composition')
+  expect(h.calls.map(call => call.kind)).toEqual(['open_draft'])
+  expect(h.image.state.pending).toBeNull()
+  expect(h.image.state.unknown).toBe(false)
+})
+
+it.each(['selection', 'file read', 'prepare reply'])('guards pending Canvas fields during %s', async phase => {
+  const h = harness('normal', true)
+  await h.notes.openDraft('a'); h.image.bind()
+  let ready = phase !== 'selection', reads = 0
+  h.replies.canInsertImage = () => ready
+  h.replies.image = (kind, reply) => {
+    if (kind === 'prepare_canvas_image' && phase === 'prepare reply') ready = false
+    return reply
+  }
+  const file = { size: h.file.size, arrayBuffer: async () => {
+    reads++
+    if (phase === 'file read') ready = false
+    return h.file.arrayBuffer()
+  } } as File
+  await h.image.importFile(file, { x: 10, y: 20 }, h.key, 1)
+  expect(reads).toBe(phase === 'selection' ? 0 : 1)
+  expect(h.calls.filter(r => r.kind === 'prepare_canvas_image')).toHaveLength(phase === 'prepare reply' ? 1 : 0)
+  expect(writes(h.calls)).toEqual([])
+  expect(h.inserted()).toBe(0)
+  expect(h.image.state.error).toBe('CANVAS_EDITOR_CONTENT_CHANGED')
+  if (phase === 'prepare reply') {
+    await h.image.cancel()
+    expect(writes(h.calls)).toEqual([{ kind: 'cancel_image', operation_id: 'original-image-id' }])
+    expect(h.image.state.pending).toBeNull()
+  }
+})
+
+it.each(['prepared', 'committed'] as const)('guards pending Canvas fields on a recovered %s image', async state => {
+  const h = state === 'prepared' ? await interruptedCanvas() : harness('lost-apply', true)
+  if (state === 'committed') {
+    await h.notes.openDraft('a'); h.image.bind()
+    await h.image.importFile(h.file, { x: 30, y: 70 }, h.key, 1)
+  } else await h.image.check()
+  const before = h.notes.state.content
+  h.replies.canInsertImage = () => false
+  await h.image.retry()
+  expect(h.notes.state.content).toBe(before)
+  expect(h.inserted()).toBe(0)
+  expect(writes(h.calls)).toHaveLength(state === 'committed' ? 1 : 0)
+  expect(h.image.state.pending?.operation_id).toBe('original-image-id')
+  h.replies.canInsertImage = () => true
+  await h.image.retry()
+  expect(h.inserted()).toBe(1)
+  expect(writes(h.calls)).toEqual([{ kind: 'apply_image', operation_id: 'original-image-id' }])
+  expect(h.image.state.pending).toBeNull()
+})
+
+it('keeps later Canvas input while the prepare reply is in flight', async () => {
+  const h = harness('normal', true)
+  await h.notes.openDraft('a'); h.image.bind()
+  h.replies.image = (kind, reply) => {
+    if (kind === 'prepare_canvas_image') h.notes.edit('later input')
+    return reply
+  }
+  await h.image.importFile(h.file, { x: 5, y: 7 }, h.key, 1)
+  await h.image.retry()
+  expect(writes(h.calls)).toEqual([])
+  expect(h.notes.state.content).toBe('later input')
+  expect(h.image.state.pending?.operation_id).toBe('original-image-id')
+})
+
+it('requires review before acting on a newly discovered Canvas import', async () => {
+  const h = await interruptedCanvas()
+  await h.image.cancel()
+  expect(writes(h.calls)).toEqual([])
+  expect(h.image.state.pending?.operation_id).toBe('original-image-id')
+})
+
+it.each([{ draft_id: 'other' }, { size: 8 }, { content_before: 'changed' }, { operation_id: '' }])(
+  'does not adopt an unrelated pending image after a lost prepare %j', async change => {
+    const h = await interruptedCanvas()
+    h.replies.status = view => ({ ...view, pending_image: { ...view.pending_image!, ...change } })
+    await h.image.check()
+    expect(h.image.state.pending).toBeNull()
+    expect(h.image.state.unknown).toBe(true)
+    expect(h.calls.some(r => r.kind === 'observe_image')).toBe(false)
+    h.replies.status = view => view
+    await h.image.check()
+    expect(h.image.state.pending?.operation_id).toBe('original-image-id')
+    expect(writes(h.calls)).toEqual([])
+  },
+)
+
+it('keeps a missing status field distinct from confirmed absence', async () => {
+  const h = await interruptedCanvas()
+  h.replies.status = view => { delete view.pending_image; return view }
+  await h.image.check()
+  expect(h.image.state.unknown).toBe(true)
+  h.replies.status = view => ({ ...view, pending_image: null })
+  await h.image.check()
+  expect(h.image.state.unknown).toBe(false)
+  expect(writes(h.calls)).toEqual([])
+})
+
+it.each(['base', 'new file', 'missing image', 'other image', 'missing mutation', 'unconfirmed edit'])(
+  'keeps the reopened Canvas draft intact on a mismatched cancellation status (%s)', async variant => {
+    const h = await interruptedCanvas()
+    h.notes.edit('{"nodes":[],"edges":[],"later":true}')
+    if (variant === 'new file') h.draft().file_id = null
+    await h.notes.openDraft('a'); h.image.bind()
+    const before = clone(h.notes.state.view)
+    const original = clone(h.image.state.pending!)
+    if (variant === 'unconfirmed edit') h.notes.edit('{"nodes":[],"latest":true}')
+    const content = h.notes.state.content
+    h.replies.status = view => {
+      if (variant === 'base') view.draft.base_hash = 'unrelated'
+      if (variant === 'new file') view.draft.file_id = 'another'
+      if (variant === 'missing image') delete view.pending_image
+      if (variant === 'other image') view.pending_image = { ...original, operation_id: 'another' }
+      if (variant === 'missing mutation') Reflect.deleteProperty(view, 'pending_mutation')
+      if (variant === 'unconfirmed edit') Object.assign(view.draft, { generation: 3, content })
+      return view
+    }
+    await h.image.cancel()
+    expect(h.notes.state.view).toEqual(before)
+    expect(h.notes.state.persistedGeneration).toBe(2)
+    expect(h.notes.state.content).toBe(content)
+    expect(h.image.state.unknown).toBe(true)
+    expect(h.image.state.pending?.state).toBe('cancelled')
+    h.replies.status = view => view
+    await h.image.check()
+    expect(h.image.state.pending).toBeNull()
+    expect(h.notes.state.content).toBe(content)
+    expect(writes(h.calls)).toEqual([{ kind: 'cancel_image', operation_id: original.operation_id }])
+  },
+)
+
+it('keeps a reopened Canvas draft write error visible when cancelling an old image', async () => {
+  const h = await interruptedCanvas()
+  await h.notes.openDraft('a'); h.image.bind()
+  h.notes.reportError('QUOTA_EXCEEDED')
+  await h.image.cancel()
+  expect(h.notes.state.error).toBe('QUOTA_EXCEEDED')
+  expect(h.image.state.pending).toBeNull()
+})
+
+it.each(['base', 'missing image'])('does not adopt a mismatched committed image status (%s)', async variant => {
+  const h = await interruptedCanvas()
+  await h.image.check()
+  const before = clone(h.notes.state.view)
+  h.replies.status = view => {
+    if (variant === 'base') view.draft.base_hash = 'unrelated'
+    else delete view.pending_image
+    return view
+  }
+  await h.image.retry()
+  expect(h.notes.state.view).toEqual(before)
+  expect(h.notes.state.persistedGeneration).toBe(1)
+  expect(h.image.state.pending?.state).toBe('committed')
+  h.replies.status = view => view
+  await h.image.check()
+  expect(h.notes.state.persistedGeneration).toBe(2)
+  expect(h.image.state.pending).toBeNull()
+  expect(h.inserted()).toBe(1)
+  expect(writes(h.calls)).toHaveLength(1)
+})
+
+it('allows cancellation but not replay of an older image after reopening a later draft', async () => {
+  const h = await interruptedCanvas()
+  h.notes.edit('later input')
+  await h.notes.openDraft('a'); h.image.bind()
+  expect(h.image.state.pending?.operation_id).toBe('original-image-id')
+  await h.image.retry()
+  expect(writes(h.calls)).toEqual([])
+  await h.image.cancel()
+  expect(writes(h.calls)).toEqual([{ kind: 'cancel_image', operation_id: 'original-image-id' }])
+  expect(h.image.state.pending).toBeNull()
+  expect(h.notes.state.content).toBe('later input')
+})
+
+it('does not clear another binding while refreshing a committed import', async () => {
+  const h = harness('normal', true)
+  await h.notes.openDraft('a'); h.image.bind()
+  h.replies.status = view => {
+    h.notes.state.view!.pending_image = { ...h.image.state.pending!, state: 'prepared', operation_id: 'next-image' }
+    h.image.bind()
+    return view
+  }
+  await h.image.importFile(h.file, { x: 7, y: 10 }, h.key, 1)
+  expect(h.image.state.pending?.operation_id).toBe('next-image')
+  expect(h.image.state.busy).toBe(false)
+})
+
+it.each(['same size, other bytes', 'other position', 'other node ID', 'changed metadata', 'wrong path', 'extra node'])(
+  'rejects a recovered Canvas candidate with %s before observing or replaying it', async variant => {
+    const h = await interruptedCanvas()
+    const before = h.notes.state.content
+    h.replies.status = view => {
+      const item = view.pending_image!
+      const after = JSON.parse(item.content_after)
+      const node = after.nodes[0]
+      if (variant === 'same size, other bytes') {
+        item.hash = '1cd153041b3d879295c47092b98f7458eb01d021db67f47e8d7f76d93d8b8ff5'
+        node.file = item.reference = item.asset_path = `attachments/1c/${item.hash}.png`
+      } else if (variant === 'other position') node.x++
+      else if (variant === 'other node ID') node.id = 'image-another-id'
+      else if (variant === 'changed metadata') delete after.original
+      else if (variant === 'wrong path') node.file = item.reference = item.asset_path = 'attachments/other.png'
+      else after.nodes.unshift({ ...node, id: 'second' })
+      item.content_after = JSON.stringify(after)
+      return view
+    }
+    await h.image.check()
+    expect(h.calls.some(r => r.kind === 'observe_image')).toBe(false)
+    expect(h.image.state.unknown).toBe(true)
+    expect(h.image.state.pending).toBeNull()
+    expect(h.notes.state.content).toBe(before)
+    h.replies.status = view => view
+    await h.image.check()
+    expect(h.image.state.pending?.operation_id).toBe('original-image-id')
+    expect(writes(h.calls)).toEqual([])
+  },
+)
+
+it.each([{ from: 4, to: 6 }, { template: 'line ![](opennexus-rich-image-id)', marker: 'id' }])(
+  'checks exact Markdown placement for %j before apply', async selection => {
+    const h = harness()
+    await h.notes.openDraft('a'); h.image.bind()
+    h.replies.image = (kind, reply) => kind.startsWith('prepare_')
+      ? { ...reply, content_after: 'wrong ' + reply.content_after } : reply
+    await h.image.importFile(h.file, selection, h.key, 1)
+    expect(writes(h.calls)).toEqual([])
+    expect(h.image.state.error).toBe('MOBILE_IMAGE_NOT_CONFIRMED')
+    expect(h.notes.state.content).toBe(h.draft().content)
+  },
+)
+
+it('pins Canvas placement before asynchronous file reads and permits reordered object keys', async () => {
+  const h = harness('normal', true)
+  await h.notes.openDraft('a'); h.image.bind()
+  const point = { x: 4, y: -20 }
+  h.replies.image = (_, reply) => {
+    const after = JSON.parse(reply.content_after)
+    reply.content_after = JSON.stringify({ original: after.original, edges: [], nodes: after.nodes }, null, 2) + '\n'
+    return reply
+  }
+  const importing = h.image.importFile(h.file, point, h.key, 1)
+  point.x = 999
+  await importing
+  expect(JSON.parse(h.notes.state.content).nodes[0]).toMatchObject({ x: 4, y: -20 })
+  expect(h.inserted()).toBe(1)
+})
+
+async function reopenedCanvas(variant: string) {
+  const h = harness('normal', true)
+  const draft = h.draft()
+  const nodes = ['a', 'b'].map((id, i) => ({ id, type: 'text', x: i * 140, y: 0, width: 120, height: 80, text: id }))
+  const edges = [{ id: 'e', fromNode: 'a', toNode: 'b' }]
+  const extra = { original: ['keep', 'all'] }
+  draft.content = JSON.stringify({ nodes, edges, extra })
+  const image = { file: imagePath, id: 'image-old', type: 'file', x: -100, y: 200, width: 320, height: 240 }
+  if (variant === 'node') nodes[0]!.text = 'changed'
+  if (variant === 'edge') edges.pop()
+  if (variant === 'metadata') extra.original.reverse()
+  if (variant === 'duplicate') nodes.push({ ...nodes[0]!, id: 'c' })
+  if (variant === 'id') image.id = 'image-other'
+  if (variant === 'width') image.width++
+  if (variant === 'fraction') image.x = 0.5
+  if (variant === 'bounds') image.y = 1000001
+  if (variant === 'file') image.file = 'other.png'
+  h.setPending({
+    operation_id: 'old', draft_id: draft.id, path: draft.path, generation: draft.generation,
+    asset_path: imagePath, reference: imagePath, hash: imageHash, size: 9, state: 'prepared', error: null,
+    content_before: draft.content, content_after: JSON.stringify({ extra, edges, nodes: [...nodes, image] }),
+  })
+  await h.notes.openDraft('a'); h.image.bind()
+  return h
+}
+
+it.each(['node', 'edge', 'metadata', 'duplicate', 'id', 'width', 'fraction', 'bounds', 'file'])(
+  'blocks a changed reopened Canvas image (%s) but allows cancelling the original', async variant => {
+    const h = await reopenedCanvas(variant)
+    const before = h.notes.state.content
+    await h.image.retry()
+    expect(writes(h.calls)).toEqual([])
+    expect(h.image.state.error).toBe('MOBILE_IMAGE_NOT_CONFIRMED')
+    expect(h.image.state.pending?.operation_id).toBe('old')
+    await h.image.cancel()
+    expect(writes(h.calls)).toEqual([{ kind: 'cancel_image', operation_id: 'old' }])
+    expect(h.image.state.pending).toBeNull()
+    expect(h.notes.state.content).toBe(before)
+    expect(h.draft().content).toBe(before)
+  },
+)
+
+it('keeps the current editor when a changed reopened Canvas image is reported committed', async () => {
+  const h = await reopenedCanvas('edge')
+  const before = h.notes.state.content
+  h.replies.image = (kind, reply) => kind === 'observe_image' ? { ...reply, state: 'committed' } : reply
+  await h.image.check()
+  expect(h.inserted()).toBe(0)
+  expect(h.notes.state.content).toBe(before)
+  expect(h.image.state.error).toBe('MOBILE_IMAGE_NOT_CONFIRMED')
+  expect(writes(h.calls)).toEqual([])
+})
+
+it('accepts a reopened Canvas image with reordered keys and exactly one new node', async () => {
+  const h = await reopenedCanvas('valid')
+  const after = h.image.state.pending!.content_after
+  await h.image.retry()
+  expect(h.notes.state.content).toBe(after)
+  expect(writes(h.calls)).toEqual([{ kind: 'apply_image', operation_id: 'old' }])
+  expect(h.inserted()).toBe(1)
+  expect(h.image.state.pending).toBeNull()
+})
+
+async function existingCanvas(edited = false) {
+  const h = harness('normal', true)
+  await h.notes.openDraft('a'); h.image.bind()
+  const draft = h.draft()
+  const hash = '1cd153041b3d879295c47092b98f7458eb01d021db67f47e8d7f76d93d8b8ff5'
+  const path = `attachments/1c/${hash}.png`
+  const node = { id: 'image-earlier', type: 'file', file: path, x: 1, y: 2, width: 320, height: 240 }
+  h.setPending({
+    operation_id: 'earlier', draft_id: draft.id, path: draft.path, generation: draft.generation,
+    asset_path: path, reference: path, hash, size: 9, state: 'prepared', error: null,
+    content_before: draft.content, content_after: JSON.stringify({ ...JSON.parse(draft.content), nodes: [node] }),
+  })
+  if (edited) h.notes.edit('{"nodes":[],"edges":[],"later":true}')
+  await h.image.importFile(h.file, { x: 80, y: 90 }, h.key, h.notes.state.generation)
+  expect(h.image.state.error).toBe('PENDING_IMAGE_REQUIRES_REVIEW')
+  expect(h.image.state.pending).toBeNull()
+  expect(h.image.state.unknown).toBe(true)
+  expect(h.calls.at(-1)?.kind).toBe('prepare_canvas_image')
+  return h
+}
+
+it.each(['check', 'retry', 'cancel'] as const)('only discovers the existing Canvas import on first %s after rejection', async action => {
+  const h = await existingCanvas()
+  await h.image[action]()
+  expect(h.image.state.pending?.operation_id).toBe('earlier')
+  expect(h.calls.slice(-2)).toEqual([
+    { kind: 'draft_status', draft_id: 'a' },
+    { kind: 'observe_image', operation_id: 'earlier' },
+  ])
+  expect(writes(h.calls)).toEqual([])
+  await h.image.cancel()
+  expect(writes(h.calls)).toEqual([{ kind: 'cancel_image', operation_id: 'earlier' }])
+  expect(h.image.state.pending).toBeNull()
+  expect(h.image.state.unknown).toBe(false)
+  expect(h.calls.filter(r => r.kind === 'prepare_canvas_image')).toHaveLength(1)
+  expect(h.inserted()).toBe(0)
+})
+
+it('keeps the flushed edit when cancelling an existing Canvas import from an older generation', async () => {
+  const h = await existingCanvas(true)
+  const before = h.notes.state.content
+  await h.image.check()
+  expect(h.image.state.pending?.generation).toBe(1)
+  await h.image.retry()
+  expect(writes(h.calls)).toEqual([])
+  await h.image.cancel()
+  expect(writes(h.calls)).toEqual([{ kind: 'cancel_image', operation_id: 'earlier' }])
+  expect(h.notes.state.content).toBe(before)
+  expect(h.draft().content).toBe(before)
+  expect(h.image.state.pending).toBeNull()
+})
+
+it('explicitly retries only the reviewed existing Canvas import', async () => {
+  const h = await existingCanvas()
+  await h.image.check()
+  await h.image.retry()
+  expect(writes(h.calls)).toEqual([{ kind: 'apply_image', operation_id: 'earlier' }])
+  expect(JSON.parse(h.notes.state.content).nodes[0]).toMatchObject({ id: 'image-earlier', x: 1, y: 2 })
+  expect(h.inserted()).toBe(1)
+})
+
+it.each(['session', 'draft', 'asset', 'missing'])('does not adopt a bad existing Canvas import response (%s)', async variant => {
+  const h = await existingCanvas()
+  h.replies.status = view => {
+    if (variant === 'session') view.draft.edit_session = 'another'
+    if (variant === 'draft') view.pending_image!.draft_id = 'another'
+    if (variant === 'asset') view.pending_image!.asset_path = imagePath
+    if (variant === 'missing') delete view.pending_image
+    return view
+  }
+  await h.image.check()
+  expect(h.calls.some(r => r.kind === 'observe_image')).toBe(false)
+  expect(h.image.state.pending).toBeNull()
+  expect(h.image.state.unknown).toBe(true)
+  h.replies.status = view => view
+  await h.image.check()
+  expect(h.image.state.pending?.operation_id).toBe('earlier')
+  expect(writes(h.calls)).toEqual([])
+})
+
+it('a later status error cannot turn a lost prepare into an existing Canvas import rejection', async () => {
+  const h = await interruptedCanvas()
+  h.replies.status = () => { throw Error('PENDING_IMAGE_REQUIRES_REVIEW') }
+  await h.image.check()
+  h.replies.status = view => {
+    view.pending_image!.content_after = view.pending_image!.content_after.replace('"x":30', '"x":50')
+    return view
+  }
+  await h.image.check()
+  expect(h.image.state.pending).toBeNull()
+  expect(h.image.state.unknown).toBe(true)
+  expect(h.calls.some(r => r.kind === 'observe_image')).toBe(false)
 })

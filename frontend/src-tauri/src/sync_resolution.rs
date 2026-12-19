@@ -1,12 +1,36 @@
 //! 用户决策在更改文件之前是持久的；日志 ID 使重新启动重放变得安全。
 use crate::workspace::hash;
+use crate::workspace_commit::{CommitGuard, UnscopedCommit};
 use crate::{
     sync_inbox::RemoteRevision,
     workspace::{Entry, HostError, Result, Workspace},
 };
 use rusqlite::{params, OptionalExtension};
-use std::fs;
+use std::{fs, path::Path};
+use unicode_casefold::UnicodeCaseFold;
+use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
+
+fn copy_overlaps_restore_path(copy: &Path, restore: &Path) -> bool {
+    if copy.starts_with(restore) || restore.starts_with(copy) {
+        return true;
+    }
+    // Both paths may be absent. Compare equivalent portable spellings by component.
+    let copy = copy
+        .to_string_lossy()
+        .nfc()
+        .case_fold()
+        .nfc()
+        .collect::<String>();
+    let restore = restore
+        .to_string_lossy()
+        .nfc()
+        .case_fold()
+        .nfc()
+        .collect::<String>();
+    Path::new(&copy).starts_with(Path::new(&restore))
+        || Path::new(&restore).starts_with(Path::new(&copy))
+}
 
 impl Workspace {
     pub(crate) fn sync_conflict_local_path(&self, revision: &RemoteRevision) -> Result<String> {
@@ -32,6 +56,43 @@ impl Workspace {
         destination: &str,
         expected: &str,
     ) -> Result<()> {
+        self.sync_resolve_checked(
+            binding,
+            sequence,
+            choice,
+            destination,
+            expected,
+            &UnscopedCommit,
+        )
+    }
+    pub(crate) fn sync_resolve_checked(
+        &mut self,
+        binding: &str,
+        sequence: i64,
+        choice: &str,
+        destination: &str,
+        expected: &str,
+        guard: &impl CommitGuard,
+    ) -> Result<()> {
+        self.sync_resolve_with_receipt_checked(
+            binding,
+            sequence,
+            (choice, destination, expected),
+            None,
+            guard,
+        )
+    }
+    pub(crate) fn sync_resolve_with_receipt_checked(
+        &mut self,
+        binding: &str,
+        sequence: i64,
+        decision: (&str, &str, &str),
+        receipt: Option<(&str, String)>,
+        guard: &impl CommitGuard,
+    ) -> Result<()> {
+        let (choice, destination, expected) = decision;
+        let check = || guard.check();
+        check()?;
         self.check_binding(binding)?;
         let scope_path: Option<String> = self
             .db
@@ -61,11 +122,16 @@ impl Workspace {
                 return Err(HostError::new("SYNC_RESOLUTION_CHANGED"));
             }
         } else {
-            let stored_path: String = self.db.query_row("SELECT local_path FROM sync_conflicts WHERE binding=?1 AND sequence=?2 AND state='open'",params![binding,sequence],|r| r.get(0))?;
-            let path = stored_path;
+            let (path, remote): (String, String) = self.db.query_row(
+                "SELECT local_path,remote FROM sync_conflicts WHERE binding=?1 AND sequence=?2 AND state='open'",
+                params![binding, sequence],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
             let source = self.resolve(&path)?;
             let current = if source.is_file() {
-                self.sync_store_file(&source)?
+                let digest = crate::payloads::hash_file_checked(&source, &check)?;
+                self.snapshot_file_checked(&source, &digest, &check)?;
+                digest
             } else {
                 String::new()
             };
@@ -73,23 +139,62 @@ impl Workspace {
                 return Err(HostError::new("REVISION_CONFLICT"));
             }
             if choice == "copy" {
-                if current.is_empty() || self.resolve(destination)?.exists() {
+                if current.is_empty() {
+                    return Err(HostError::new("PATH_CONFLICT"));
+                }
+                let copy_path = self.resolve(destination)?;
+                if copy_path.exists() {
                     return Err(HostError::new("PATH_CONFLICT"));
                 }
                 if !crate::sync_discovery::allowed(destination) {
                     return Err(HostError::new("SYNC_PATH_DENIED"));
                 }
+                let revision: RemoteRevision = serde_json::from_str(&remote)
+                    .map_err(|_| HostError::new("SYNC_RESPONSE_INVALID"))?;
+                let restore_head = if path == revision.path {
+                    match self.entry(&path)? {
+                        Some(occupant)
+                            if !occupant.deleted && occupant.file_id != revision.file_id =>
+                        {
+                            self.sync_alternate_restore_head(
+                                binding,
+                                &occupant.file_id,
+                                &revision.path,
+                            )?
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some((restore_path, _)) = restore_head {
+                    let restore_path = self.resolve(&restore_path)?;
+                    if copy_overlaps_restore_path(&copy_path, &restore_path) {
+                        return Err(HostError::new("PATH_CONFLICT"));
+                    }
+                }
                 // 在冻结决定之前验证预期的记录路径。拼写错误不得留下不可更改、不适用的解决方案。
                 if crate::records::is_record(destination) {
                     let spool = self.sync_spool(&current)?;
                     let size = fs::metadata(&spool)?.len();
-                    let mut file = crate::payloads::open_verified(&spool, &current, size)?;
-                    crate::payloads::validate_record(&mut file, destination, size)?;
+                    crate::payloads::WritePayload::Stored {
+                        digest: &current,
+                        size,
+                    }
+                    .validate_checked(self, destination, &check)?;
                 }
             } else if !destination.is_empty() {
                 return Err(HostError::new("SYNC_RESOLUTION_INVALID"));
             }
-            self.db.execute(
+            check()?;
+            let tx = self.db.transaction()?;
+            if let Some((fingerprint, guards)) = receipt {
+                // A receipt left by an older version can be replaced only with
+                // a fresh review and the first numbered decision, atomically.
+                tx.execute("INSERT INTO sync_review_receipts VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(binding,sequence) DO UPDATE SET fingerprint=excluded.fingerprint,expected=excluded.expected,choice=excluded.choice,destination=excluded.destination,guards=excluded.guards",
+                    params![binding,sequence,fingerprint,expected,choice,destination,guards])?;
+            }
+            tx.execute(
                 "INSERT INTO sync_resolutions (binding,sequence,choice,destination,expected,operation_id,rename_id,copy_id,state,retire_id,restore_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'pending',?9,?10)",
                 params![
                     binding,
@@ -104,10 +209,36 @@ impl Workspace {
                     Uuid::new_v4().to_string()
                 ],
             )?;
+            guard.commit(tx)?;
         }
-        self.sync_apply_resolution(binding, sequence)
+        self.sync_apply_resolution_checked(binding, sequence, guard)
     }
+    fn sync_alternate_restore_head(
+        &self,
+        binding: &str,
+        occupant_id: &str,
+        incoming_path: &str,
+    ) -> Result<Option<(String, String)>> {
+        let head: Option<(String, String)> = self
+            .db
+            .query_row(
+                "SELECT path,hash FROM sync_heads WHERE binding=?1 AND file_id=?2 AND hash!=''",
+                params![binding, occupant_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(head.filter(|(path, _)| path != incoming_path))
+    }
+
     pub fn sync_resume_resolutions(&mut self, binding: &str) -> Result<()> {
+        self.sync_resume_resolutions_checked(binding, &UnscopedCommit)
+    }
+    pub(crate) fn sync_resume_resolutions_checked(
+        &mut self,
+        binding: &str,
+        guard: &impl CommitGuard,
+    ) -> Result<()> {
+        guard.check()?;
         self.check_binding(binding)?;
         let pending = {
             let mut statement=self.db.prepare("SELECT sequence FROM sync_resolutions WHERE binding=?1 AND state='pending' ORDER BY sequence")?;
@@ -117,20 +248,30 @@ impl Workspace {
             values
         };
         for sequence in pending {
-            self.sync_apply_resolution(binding, sequence)?;
+            self.sync_apply_resolution_checked(binding, sequence, guard)?;
         }
         Ok(())
     }
-    fn sync_apply_resolution(&mut self, binding: &str, sequence: i64) -> Result<()> {
+    fn sync_apply_resolution_checked(
+        &mut self,
+        binding: &str,
+        sequence: i64,
+        guard: &impl CommitGuard,
+    ) -> Result<()> {
+        let check = || guard.check();
+        check()?;
         self.check_binding(binding)?;
         let (choice,destination,expected,operation,rename,copy,state,mut retire,mut restore): (String,String,String,String,String,String,String,String,String) = self.db.query_row("SELECT choice,destination,expected,operation_id,rename_id,copy_id,state,retire_id,restore_id FROM sync_resolutions WHERE binding=?1 AND sequence=?2",params![binding,sequence],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?)))?;
         if retire.is_empty() || restore.is_empty() {
             retire = Uuid::new_v4().to_string();
             restore = Uuid::new_v4().to_string();
-            self.db.execute(
+            check()?;
+            let tx = self.db.transaction()?;
+            tx.execute(
                 "UPDATE sync_resolutions SET retire_id=CASE WHEN retire_id='' THEN ?3 ELSE retire_id END,restore_id=CASE WHEN restore_id='' THEN ?4 ELSE restore_id END WHERE binding=?1 AND sequence=?2",
                 params![binding, sequence, retire, restore],
             )?;
+            guard.commit(tx)?;
             let ids: (String, String) = self.db.query_row(
                 "SELECT retire_id,restore_id FROM sync_resolutions WHERE binding=?1 AND sequence=?2",
                 params![binding, sequence],
@@ -162,13 +303,14 @@ impl Workspace {
         }
         // 记录冲突时local_path被冻结。部分解析后根据文件标识重新计算可以选择不同的文件。
         let path = stored_path;
+        let mut absent_delete_revision = None;
         if !self
             .operation(&operation)?
             .is_some_and(|value| value["state"] == "committed")
         {
             let conflict_source = self.resolve(&path)?;
             let mut current = if conflict_source.is_file() {
-                crate::payloads::hash_file(&conflict_source)?
+                crate::payloads::hash_file_checked(&conflict_source, &check)?
             } else {
                 String::new()
             };
@@ -179,7 +321,7 @@ impl Workspace {
                 .operation(&rename)?
                 .is_some_and(|value| value["state"] == "committed");
             if let Some(guards) =
-                self.sync_check_review_paths(binding, sequence, &retire, &rename)?
+                self.sync_check_review_paths_checked(binding, sequence, &retire, &rename, &check)?
             {
                 current = guards
                     .iter()
@@ -192,15 +334,23 @@ impl Workspace {
                 return Err(HostError::new("REVISION_CONFLICT"));
             }
             if choice == "copy" {
-                let size = fs::metadata(self.sync_spool(&expected)?)?.len();
-                self.write_spooled_with_identity(
-                    &destination,
-                    "",
-                    (&expected, size),
-                    "local",
-                    &copy,
-                    None,
-                )?;
+                let preserved = match self.operation(&copy)? {
+                    Some(receipt) if receipt["state"] == "committed" => {
+                        serde_json::from_value(receipt["result"].clone())
+                            .map_err(|_| HostError::new("SYNC_RESOLUTION_CHANGED"))?
+                    }
+                    _ => {
+                        let size = fs::metadata(self.sync_spool(&expected)?)?.len();
+                        self.sync_resolution_write(
+                            &destination,
+                            "",
+                            (&expected, size),
+                            ("local", &copy, None),
+                            guard,
+                        )?
+                    }
+                };
+                self.sync_check_resolution_copy(&preserved, &destination, &expected, &check)?;
             }
             let target_collision = target_retired
                 || (path == revision.path
@@ -208,14 +358,21 @@ impl Workspace {
                         .entry(&path)?
                         .is_some_and(|entry| !entry.deleted && entry.file_id != revision.file_id));
             if target_collision && !target_retired {
-                self.mutate_with_origin("delete", &path, "", &current, &retire, "remote")?;
+                self.sync_resolution_mutate(
+                    "delete",
+                    &path,
+                    "",
+                    &current,
+                    (&retire, "remote"),
+                    guard,
+                )?;
             }
             let source_path = self
                 .path_for_id(&revision.file_id)
                 .unwrap_or_else(|_| revision.path.clone());
             let source = self.resolve(&source_path)?;
             let mut source_hash = if let Some(guards) =
-                self.sync_check_review_paths(binding, sequence, &retire, &rename)?
+                self.sync_check_review_paths_checked(binding, sequence, &retire, &rename, &check)?
             {
                 guards
                     .iter()
@@ -224,7 +381,7 @@ impl Workspace {
                     .hash
                     .clone()
             } else if source.is_file() {
-                crate::payloads::hash_file(&source)?
+                crate::payloads::hash_file_checked(&source, &check)?
             } else {
                 String::new()
             };
@@ -235,19 +392,19 @@ impl Workspace {
             {
                 // 被删除的目标仍占用其唯一数据库路径，直到最后一次感知身份的写入撤销该逻辑删除记录。
                 // 先在旧路径停用传入标识，再用冻结的远程内容或用户选择的本地内容在目标路径恢复它。
-                self.mutate_with_origin(
+                self.sync_resolution_mutate(
                     "delete",
                     &source_path,
                     "",
                     &source_hash,
-                    &rename,
-                    "remote",
+                    (&rename, "remote"),
+                    guard,
                 )?;
                 source_hash.clear();
             }
             if choice == "local" {
                 if expected.is_empty() {
-                    self.sync_delete_intent(&revision, &operation)?;
+                    self.sync_delete_intent_checked(&revision, &operation, guard)?;
                 } else {
                     let destination = if target_collision {
                         revision.path.as_str()
@@ -260,25 +417,35 @@ impl Workspace {
                         current.as_str()
                     };
                     let size = fs::metadata(self.sync_spool(&expected)?)?.len();
-                    self.write_spooled_with_identity(
+                    self.sync_resolution_write(
                         destination,
                         destination_hash,
                         (&expected, size),
-                        "local",
-                        &operation,
-                        Some(&revision.file_id),
+                        ("local", &operation, Some(&revision.file_id)),
+                        guard,
                     )?;
                 }
             } else if revision.operation == "delete" {
                 if !source_hash.is_empty() {
-                    self.mutate_with_origin(
+                    self.sync_resolution_mutate(
                         "delete",
                         &source_path,
                         "",
                         &source_hash,
-                        &operation,
-                        "remote",
+                        (&operation, "remote"),
+                        guard,
                     )?;
+                } else {
+                    // An already absent remote delete has no write receipt.
+                    // Take its bound only while applying the verified absence.
+                    absent_delete_revision = self
+                        .db
+                        .query_row(
+                            "SELECT revision FROM files WHERE id=?1",
+                            [&revision.file_id],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
                 }
             } else {
                 if !target_collision
@@ -286,17 +453,17 @@ impl Workspace {
                     && !source_hash.is_empty()
                     && !source_renamed
                 {
-                    self.mutate_with_origin(
+                    self.sync_resolution_mutate(
                         "rename",
                         &source_path,
                         &revision.path,
                         &source_hash,
-                        &rename,
-                        "remote",
+                        (&rename, "remote"),
+                        guard,
                     )?;
-                    source_hash = if let Some(guards) =
-                        self.sync_check_review_paths(binding, sequence, &retire, &rename)?
-                    {
+                    source_hash = if let Some(guards) = self.sync_check_review_paths_checked(
+                        binding, sequence, &retire, &rename, &check,
+                    )? {
                         guards
                             .iter()
                             .find(|guard| guard.path == revision.path)
@@ -304,40 +471,41 @@ impl Workspace {
                             .hash
                             .clone()
                     } else {
-                        crate::payloads::hash_file(&self.resolve(&revision.path)?)?
+                        crate::payloads::hash_file_checked(&self.resolve(&revision.path)?, &check)?
                     };
                 }
                 let digest = revision
                     .hash
                     .as_deref()
                     .ok_or_else(|| HostError::new("SYNC_RESPONSE_INVALID"))?;
-                self.write_spooled_with_identity(
+                self.sync_resolution_write(
                     &revision.path,
                     &source_hash,
                     (digest, revision.size as u64),
-                    "remote",
-                    &operation,
-                    Some(&revision.file_id),
+                    ("remote", &operation, Some(&revision.file_id)),
+                    guard,
                 )?;
             }
         }
+        // Use the durable receipt, since a later save can advance the live row
+        // while this decision still awaits its final transaction.
+        let primary_revision = self
+            .operation(&operation)?
+            .filter(|value| {
+                value["state"] == "committed" && value["result"]["file_id"] == revision.file_id
+            })
+            .and_then(|value| value["result"]["revision"].as_i64())
+            .or(absent_delete_revision);
         let retired = self.operation(&retire)?.and_then(|value| {
-            (value["state"] == "committed" && value["result"]["deleted"] == true)
-                .then(|| value["result"]["file_id"].as_str().map(str::to_owned))
-                .flatten()
+            let result = &value["result"];
+            let id = result["file_id"].as_str()?;
+            (value["state"] == "committed" && result["deleted"] == true && id != revision.file_id)
+                .then(|| (id.to_owned(), result["revision"].as_i64()))
         });
         let mut restored_retired = false;
-        if let Some(retired_id) = retired.as_deref().filter(|id| *id != revision.file_id) {
-            let remote_head: Option<(String, String)> = self
-                .db
-                .query_row(
-                    "SELECT path,hash FROM sync_heads WHERE binding=?1 AND file_id=?2 AND hash!=''",
-                    params![binding, retired_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
+        if let Some((retired_id, _)) = retired.as_ref() {
             if let Some((head_path, head_hash)) =
-                remote_head.filter(|(head_path, _)| head_path != &revision.path)
+                self.sync_alternate_restore_head(binding, retired_id, &revision.path)?
             {
                 if !self
                     .operation(&restore)?
@@ -347,20 +515,20 @@ impl Workspace {
                         return Err(HostError::new("REVISION_CONFLICT"));
                     }
                     let size = fs::metadata(self.sync_spool(&head_hash)?)?.len();
-                    self.write_spooled_with_identity(
+                    self.sync_resolution_write(
                         &head_path,
                         "",
                         (&head_hash, size),
-                        "remote",
-                        &restore,
-                        Some(retired_id),
+                        ("remote", &restore, Some(retired_id.as_str())),
+                        guard,
                     )?;
                 }
                 restored_retired = true;
             }
         }
+        check()?;
         let tx = self.db.transaction()?;
-        if let Some(retired) = retired.filter(|id| id != &revision.file_id) {
+        if let Some((retired, retired_revision)) = retired {
             if !restored_retired {
                 tx.execute(
                     "UPDATE file_aliases SET file_id=?1 WHERE file_id=?2",
@@ -371,11 +539,25 @@ impl Workspace {
                     params![retired, revision.file_id],
                 )?;
             }
-            tx.execute("UPDATE outbox SET state='archived' WHERE file_id=?1 AND state IN ('pending','queued')",[&retired])?;
-            tx.execute("UPDATE sync_jobs SET state='archived' WHERE binding=?1 AND file_id=?2 AND state!='acked'",params![binding,retired])?;
+            if let Some(through_revision) = retired_revision {
+                Self::archive_resolution_jobs(
+                    &tx,
+                    binding,
+                    &retired,
+                    through_revision,
+                    &operation,
+                )?;
+            }
         }
-        tx.execute("UPDATE outbox SET state='archived' WHERE file_id=?1 AND state IN ('pending','queued') AND operation_id!=?2",params![revision.file_id,operation])?;
-        tx.execute("UPDATE sync_jobs SET state='archived' WHERE binding=?1 AND file_id=?2 AND state!='acked' AND operation_id!=?3",params![binding,revision.file_id,operation])?;
+        if let Some(through_revision) = primary_revision {
+            Self::archive_resolution_jobs(
+                &tx,
+                binding,
+                &revision.file_id,
+                through_revision,
+                &operation,
+            )?;
+        }
         tx.execute(
             "UPDATE sync_conflicts SET state='resolved' WHERE binding=?1 AND sequence=?2",
             params![binding, sequence],
@@ -384,10 +566,79 @@ impl Workspace {
             "UPDATE sync_resolutions SET state='completed' WHERE binding=?1 AND sequence=?2",
             params![binding, sequence],
         )?;
-        tx.commit()?;
+        guard.commit(tx)?;
         Ok(())
     }
-    fn sync_delete_intent(&mut self, revision: &RemoteRevision, operation: &str) -> Result<()> {
+    fn archive_resolution_jobs(
+        tx: &rusqlite::Transaction<'_>,
+        binding: &str,
+        file_id: &str,
+        through_revision: i64,
+        primary_operation: &str,
+    ) -> Result<()> {
+        tx.execute(
+            "UPDATE outbox SET state='archived'
+             WHERE file_id=?1 AND revision<=?2 AND operation_id!=?3
+               AND state IN ('pending','queued')",
+            params![file_id, through_revision, primary_operation],
+        )?;
+        // Jobs inherit the local revision from their original outbox row.
+        tx.execute(
+            "UPDATE sync_jobs SET state='archived'
+             WHERE binding=?1 AND file_id=?2 AND state!='acked' AND operation_id!=?4
+               AND operation_id IN (
+                   SELECT operation_id FROM outbox WHERE file_id=?2 AND revision<=?3
+               )",
+            params![binding, file_id, through_revision, primary_operation],
+        )?;
+        Ok(())
+    }
+
+    fn sync_resolution_write(
+        &mut self,
+        path: &str,
+        expected: &str,
+        payload: (&str, u64),
+        original: (&str, &str, Option<&str>),
+        guard: &impl CommitGuard,
+    ) -> Result<Entry> {
+        let (origin, operation, identity) = original;
+        let prepared = self.prepare_write_checked(
+            path,
+            expected,
+            crate::payloads::WritePayload::Stored {
+                digest: payload.0,
+                size: payload.1,
+            },
+            origin,
+            operation,
+            (identity, &|| guard.check()),
+        )?;
+        prepared.accept_guarded(guard)?.complete()
+    }
+    fn sync_resolution_mutate(
+        &mut self,
+        kind: &str,
+        path: &str,
+        destination: &str,
+        expected: &str,
+        original: (&str, &str),
+        guard: &impl CommitGuard,
+    ) -> Result<()> {
+        let prepared =
+            self.prepare_mutation_checked(kind, path, destination, expected, original, &|| {
+                guard.check()
+            })?;
+        prepared.accept_guarded(guard)?.complete()?;
+        Ok(())
+    }
+    fn sync_delete_intent_checked(
+        &mut self,
+        revision: &RemoteRevision,
+        operation: &str,
+        guard: &impl CommitGuard,
+    ) -> Result<()> {
+        guard.check()?;
         let tx = self.db.transaction()?;
         tx.execute(
             "UPDATE files SET deleted=1,revision=revision+1 WHERE id=?1",
@@ -426,7 +677,7 @@ impl Workspace {
                 encoded
             ],
         )?;
-        tx.commit()?;
+        guard.commit(tx)?;
         Ok(())
     }
 }

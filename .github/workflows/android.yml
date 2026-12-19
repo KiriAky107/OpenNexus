@@ -16,6 +16,14 @@ on:
       - 'frontend/src/features/themes/ThemeCard.vue'
       - 'frontend/src/features/themes/ThemePreview.vue'
       - 'frontend/src/features/settings/SyncConnectionForm.vue'
+      - 'frontend/src/features/settings/SyncVaultSelector.vue'
+      - 'frontend/src/features/settings/syncVaults.ts'
+      - 'frontend/src/features/settings/SyncInitialPreview.vue'
+      - 'frontend/src/features/settings/SyncActivity.vue'
+      - 'frontend/src/features/settings/SyncConflictContent.vue'
+      - 'frontend/src/features/settings/SyncTextDiff.vue'
+      - 'frontend/src/features/settings/syncDiff.ts'
+      - 'frontend/src/contracts/sync.ts'
       - 'frontend/src/features/settings/syncPresentation.ts'
       - 'frontend/src/features/editor/**'
       - 'frontend/src/i18n.ts'
@@ -39,6 +47,14 @@ on:
       - 'frontend/src/features/themes/ThemeCard.vue'
       - 'frontend/src/features/themes/ThemePreview.vue'
       - 'frontend/src/features/settings/SyncConnectionForm.vue'
+      - 'frontend/src/features/settings/SyncVaultSelector.vue'
+      - 'frontend/src/features/settings/syncVaults.ts'
+      - 'frontend/src/features/settings/SyncInitialPreview.vue'
+      - 'frontend/src/features/settings/SyncActivity.vue'
+      - 'frontend/src/features/settings/SyncConflictContent.vue'
+      - 'frontend/src/features/settings/SyncTextDiff.vue'
+      - 'frontend/src/features/settings/syncDiff.ts'
+      - 'frontend/src/contracts/sync.ts'
       - 'frontend/src/features/settings/syncPresentation.ts'
       - 'frontend/src/features/editor/**'
       - 'frontend/src/i18n.ts'
@@ -49,6 +65,20 @@ on:
       - '.github/workflows/android.yml'
   workflow_dispatch:
     inputs:
+      release_runtime_scene:
+        description: 'Signed runtime only: original upgrade, successor media, normal auth, lost refresh or held-background delivery.'
+        type: choice
+        options: [upgrade, media, auth, auth-recovery, auth-background, auth-certificate, sync, sync-read, sync-image, sync-mutations, sync-recovery, sync-stop, sync-process, sync-timeout]
+        default: upgrade
+        required: false
+      release_runtime_input:
+        description: 'Release-runtime only: immutable owned draft id:manifest asset id:SHA256; no signing key.'
+        type: string
+        required: false
+      release_product_commit:
+        description: 'Release-inputs only: optional immutable genuine predecessor product SHA; no manifest rewriting.'
+        type: string
+        required: false
       apk_run_id:
         description: 'Optional existing Android run with a successful debug-apk job; no APK rebuild'
         type: string
@@ -58,10 +88,40 @@ on:
         type: string
         required: false
       runtime_scope:
-        description: 'all checks, or lifecycle/tablet on an existing fixed APK without rebuilding'
+        description: 'all checks, or a named remaining scope on an existing fixed APK without rebuilding'
         type: choice
-        options: [all, lifecycle, tablet]
+        options: [all, lifecycle, lifecycle-remaining, lifecycle-editor-remaining, local-references, external-links, candidate-languages, tablet, auth, auth-recovery, auth-background, auth-certificate, attachments, attachments-remaining, canvas-remaining, editing-remaining, canvas-tools, canvas-tablet, performance, document-limits, document-export, storage-recovery, canvas-storage-recovery, canvas-properties, canvas-properties-remaining, write-interruption, file-actions, file-actions-remaining, canvas-file-delete, note-search, canvas-graph, canvas-graph-remaining, canvas-motion, canvas-view, canvas-view-remaining, canvas-view-cold, offline-pending, offline-pending-final, offline-limits, content-transfer, sync-initial, sync-exchange, sync-media, sync-stop, sync-recovery, sync-conflicts, sync-revocation, sync-expiration, sync-quota, desktop-startup, desktop-pair, build-only, release-inputs, release-runtime]
         default: all
+        required: false
+      sync_cold_originals:
+        description: 'On sync-conflicts only, verify the new native cold original-decision UI on the selected APK'
+        type: boolean
+        default: false
+        required: false
+      sync_semantic_preview:
+        description: 'On sync-conflicts only, one native Android accessibility activation for Preview merge; not physical touch proof'
+        type: boolean
+        default: false
+        required: false
+      sync_webview_preview:
+        description: 'On sync-conflicts or sync-revocation, one admitted software Chromium touch for Preview merge; no JS click or direct IPC'
+        type: boolean
+        default: false
+        required: false
+      sync_webview_cycle:
+        description: 'On sync-conflicts or sync-revocation with WebView preview, one actual software WebView touch per original cycle; no input retry'
+        type: boolean
+        default: false
+        required: false
+      sync_revocation_refresh_only:
+        description: 'On sync-revocation with WebView preview only, check remaining refresh/cold without repeating the accepted cycle'
+        type: boolean
+        default: false
+        required: false
+      sync_original_native_outcome:
+        description: 'On the fixed sync-conflicts scope only, verify real stale refusal and hold original native completion through owned stop/cold read'
+        type: boolean
+        default: false
         required: false
 
 permissions:
@@ -73,8 +133,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  release-runtime:
+    if: github.event_name == 'workflow_dispatch' && inputs.runtime_scope == 'release-runtime'
+    permissions:
+      contents: write
+      actions: read
+    uses: ./.github/workflows/android-release-runtime.yml
+    with:
+      expected_commit: ${{ inputs.apk_run_id == '' && inputs.apk_commit == '' && inputs.release_product_commit == '' && github.sha || '' }}
+      runtime_input: ${{ inputs.release_runtime_input }}
+      scene: ${{ inputs.release_runtime_scene || 'upgrade' }}
+
+  release-inputs:
+    if: github.event_name == 'workflow_dispatch' && inputs.runtime_scope == 'release-inputs'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/android-release.yml
+    with:
+      expected_commit: ${{ inputs.apk_run_id == '' && inputs.apk_commit == '' && github.sha || '' }}
+      product_commit: ${{ inputs.release_product_commit }}
+
   debug-apk:
-    if: github.event_name != 'workflow_dispatch' || inputs.apk_run_id == ''
+    if: github.event_name != 'workflow_dispatch' || (inputs.apk_run_id == '' && inputs.runtime_scope != 'lifecycle-remaining' && inputs.runtime_scope != 'lifecycle-editor-remaining' && inputs.runtime_scope != 'local-references' && inputs.runtime_scope != 'external-links' && inputs.runtime_scope != 'candidate-languages' && inputs.runtime_scope != 'auth' && inputs.runtime_scope != 'auth-recovery' && inputs.runtime_scope != 'auth-background' && inputs.runtime_scope != 'auth-certificate' && inputs.runtime_scope != 'attachments' && inputs.runtime_scope != 'attachments-remaining' && inputs.runtime_scope != 'canvas-remaining' && inputs.runtime_scope != 'editing-remaining' && inputs.runtime_scope != 'canvas-tools' && inputs.runtime_scope != 'canvas-tablet' && inputs.runtime_scope != 'document-limits' && inputs.runtime_scope != 'document-export' && inputs.runtime_scope != 'write-interruption' && inputs.runtime_scope != 'file-actions' && inputs.runtime_scope != 'file-actions-remaining' && inputs.runtime_scope != 'canvas-file-delete' && inputs.runtime_scope != 'note-search' && inputs.runtime_scope != 'canvas-properties' && inputs.runtime_scope != 'canvas-properties-remaining' && inputs.runtime_scope != 'canvas-graph' && inputs.runtime_scope != 'canvas-graph-remaining' && inputs.runtime_scope != 'canvas-motion' && inputs.runtime_scope != 'canvas-view' && inputs.runtime_scope != 'canvas-view-remaining' && inputs.runtime_scope != 'canvas-view-cold' && inputs.runtime_scope != 'offline-pending' && inputs.runtime_scope != 'offline-pending-final' && inputs.runtime_scope != 'offline-limits' && inputs.runtime_scope != 'content-transfer' && inputs.runtime_scope != 'sync-initial' && inputs.runtime_scope != 'sync-exchange' && inputs.runtime_scope != 'sync-media' && inputs.runtime_scope != 'sync-stop' && inputs.runtime_scope != 'sync-recovery' && inputs.runtime_scope != 'sync-conflicts' && inputs.runtime_scope != 'sync-revocation' && inputs.runtime_scope != 'sync-expiration' && inputs.runtime_scope != 'sync-quota' && inputs.runtime_scope != 'desktop-startup' && inputs.runtime_scope != 'desktop-pair' && inputs.runtime_scope != 'release-inputs' && inputs.runtime_scope != 'release-runtime')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -113,6 +193,7 @@ jobs:
         run: |
           pnpm --dir frontend test mobile/src
           python3 -m unittest discover -s scripts -p test_verify_android_package.py -v
+          python3 -m unittest discover -s scripts -p test_android_release_manifest.py -v
           python3 -m unittest discover -s scripts -p test_android_runtime_probe.py -v
           python3 -B -m unittest discover -s scripts -p test_android_runtime_build_origin.py -v
       - name: Freeze the checkout before compiling
@@ -150,11 +231,20 @@ jobs:
           if-no-files-found: error
 
   emulator-runtime:
+    name: ${{ matrix.scene && format('emulator-runtime ({0})', matrix.scene) || 'emulator-runtime' }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        # Independent still-pending offline scenes get separate fresh hosted runners.
+        # Every existing single-scope run keeps its original job and artifact names.
+        scene: ${{ fromJSON(inputs.runtime_scope == 'offline-pending' && '["note-search","file-actions-remaining"]' || inputs.runtime_scope == 'offline-pending-final' && '["note-search","canvas-file-delete"]' || inputs.runtime_scope == 'offline-limits' && '["document-limits","write-interruption"]' || inputs.runtime_scope == 'content-transfer' && '["canvas-remaining","document-export"]' || '[""]') }}
     needs: debug-apk
-    if: ${{ always() && !cancelled() && (needs.debug-apk.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.apk_run_id != '')) }}
+    if: ${{ always() && !cancelled() && inputs.runtime_scope != 'desktop-startup' && inputs.runtime_scope != 'desktop-pair' && inputs.runtime_scope != 'build-only' && inputs.runtime_scope != 'release-inputs' && inputs.runtime_scope != 'release-runtime' && (needs.debug-apk.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.apk_run_id != '')) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 45
     env:
+      OWNED_RUNTIME_SCOPE: ${{ matrix.scene || inputs.runtime_scope || 'all' }}
       COMPILED_SHA: ${{ inputs.apk_commit || github.sha }}
       APK_BUILD_RUN_ID: ${{ inputs.apk_run_id || github.run_id }}
       ANDROID_AVD_HOME: ${{ github.workspace }}/.build/android-runtime/avd
@@ -165,18 +255,46 @@ jobs:
         env:
           REUSE_RUN: ${{ inputs.apk_run_id }}
           REUSE_COMMIT: ${{ inputs.apk_commit }}
-          RUNTIME_SCOPE: ${{ inputs.runtime_scope || 'all' }}
+          RUNTIME_SCOPE: ${{ env.OWNED_RUNTIME_SCOPE }}
+          ORIGINAL_NATIVE_OUTCOME: ${{ inputs.sync_original_native_outcome }}
+          COLD_ORIGINALS: ${{ inputs.sync_cold_originals }}
+          SEMANTIC_PREVIEW: ${{ inputs.sync_semantic_preview }}
+          WEBVIEW_PREVIEW: ${{ inputs.sync_webview_preview }}
+          WEBVIEW_CYCLE: ${{ inputs.sync_webview_cycle }}
+          REVOCATION_REFRESH_ONLY: ${{ inputs.sync_revocation_refresh_only }}
         run: |
           python3 - <<'PY'
           import os,re
           run,commit=os.environ['REUSE_RUN'],os.environ['REUSE_COMMIT']
           scope=os.environ['RUNTIME_SCOPE']
-          assert scope in ('all','lifecycle','tablet')
+          assert scope in ('all','lifecycle','lifecycle-remaining','lifecycle-editor-remaining','local-references','external-links','candidate-languages','tablet','auth','auth-recovery','auth-background','auth-certificate','attachments','attachments-remaining','canvas-remaining','editing-remaining','canvas-tools','canvas-tablet','performance','document-limits','document-export','storage-recovery','canvas-storage-recovery','canvas-properties','canvas-properties-remaining','write-interruption','file-actions','file-actions-remaining','canvas-file-delete','note-search','canvas-graph','canvas-graph-remaining','canvas-motion','canvas-view','canvas-view-remaining','canvas-view-cold','sync-initial','sync-exchange','sync-media','sync-stop','sync-recovery','sync-conflicts','sync-revocation','sync-expiration','sync-quota')
           assert scope=='all' or bool(run), 'Partial scope requires a fixed existing APK; it is not full acceptance'
           assert bool(run)==bool(commit), 'Supply both immutable APK reuse fields together'
           if run:
             assert re.fullmatch(r'[1-9][0-9]{0,17}',run) and re.fullmatch(r'[0-9a-f]{40}',commit), 'Invalid fixed APK selection'
+          if os.environ.get('SEMANTIC_PREVIEW')=='true':
+            assert scope=='sync-conflicts' and os.environ.get('WEBVIEW_PREVIEW')!='true'
+          if os.environ.get('WEBVIEW_PREVIEW')=='true':
+            assert scope in ('sync-conflicts','sync-revocation','sync-expiration','sync-quota')
+          if os.environ.get('WEBVIEW_CYCLE')=='true':
+            assert scope=='sync-conflicts' or scope in ('sync-revocation','sync-expiration','sync-quota') and os.environ.get('WEBVIEW_PREVIEW')=='true'
+          if os.environ.get('REVOCATION_REFRESH_ONLY')=='true':
+            assert scope=='sync-revocation' and os.environ.get('WEBVIEW_PREVIEW')=='true' and os.environ.get('WEBVIEW_CYCLE')!='true'
+          if os.environ.get('ORIGINAL_NATIVE_OUTCOME')=='true':
+            assert scope=='sync-conflicts'
+            assert all(os.environ.get(key)=='true' for key in ('COLD_ORIGINALS','WEBVIEW_PREVIEW','WEBVIEW_CYCLE'))
+            import sys
+            sys.path.insert(0,'scripts')
+            from android_product_pair_clients import FixedClientError,original_outcome_client
+            try:original_outcome_client(commit,run)
+            except FixedClientError:assert False,'Original native outcome requires an admitted immutable client'
           PY
+      - name: Check remaining Canvas view contracts without executing input
+        if: inputs.runtime_scope == 'canvas-view' || inputs.runtime_scope == 'canvas-view-remaining' || inputs.runtime_scope == 'canvas-view-cold'
+        run: |
+          python3 -m pip install --disable-pip-version-check PyYAML==6.0.3
+          python3 -m unittest discover -s scripts -p 'test_android_canvas_view_*.py' -v
+          node --max-old-space-size=128 --test --test-concurrency=1 scripts/android-runtime-tests/canvas_view_expression.test.mjs
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.COMPILED_SHA }}
@@ -195,6 +313,46 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
+      - uses: actions/checkout@v7
+        if: inputs.runtime_scope == 'auth' || inputs.runtime_scope == 'auth-recovery' || inputs.runtime_scope == 'auth-background' || inputs.runtime_scope == 'auth-certificate' || inputs.runtime_scope == 'sync-initial' || inputs.runtime_scope == 'sync-exchange' || inputs.runtime_scope == 'sync-media' || inputs.runtime_scope == 'sync-stop' || inputs.runtime_scope == 'sync-recovery' || inputs.runtime_scope == 'sync-conflicts' || inputs.runtime_scope == 'sync-revocation' || inputs.runtime_scope == 'sync-expiration' || inputs.runtime_scope == 'sync-quota'
+        with:
+          repository: KiriAky107/Sync-for-OpenNexus
+          ref: 29e2e6d373ea752352981bdad05d34a7a0d9c3d9
+          path: .build/android-auth-source
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        if: inputs.runtime_scope == 'auth' || inputs.runtime_scope == 'auth-recovery' || inputs.runtime_scope == 'auth-background' || inputs.runtime_scope == 'auth-certificate' || inputs.runtime_scope == 'sync-initial' || inputs.runtime_scope == 'sync-exchange' || inputs.runtime_scope == 'sync-media' || inputs.runtime_scope == 'sync-stop' || inputs.runtime_scope == 'sync-recovery' || inputs.runtime_scope == 'sync-conflicts' || inputs.runtime_scope == 'sync-revocation' || inputs.runtime_scope == 'sync-expiration' || inputs.runtime_scope == 'sync-quota'
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
+        if: inputs.runtime_scope == 'auth' || inputs.runtime_scope == 'auth-recovery' || inputs.runtime_scope == 'auth-background' || inputs.runtime_scope == 'auth-certificate' || inputs.runtime_scope == 'sync-initial' || inputs.runtime_scope == 'sync-exchange' || inputs.runtime_scope == 'sync-media' || inputs.runtime_scope == 'sync-stop' || inputs.runtime_scope == 'sync-recovery' || inputs.runtime_scope == 'sync-conflicts' || inputs.runtime_scope == 'sync-revocation' || inputs.runtime_scope == 'sync-expiration' || inputs.runtime_scope == 'sync-quota'
+      - name: Prepare only the fixed owned HTTPS service
+        if: inputs.runtime_scope == 'auth' || inputs.runtime_scope == 'auth-recovery' || inputs.runtime_scope == 'auth-background' || inputs.runtime_scope == 'auth-certificate'
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv sync --frozen --project .build/android-auth-source
+          if [ "$OWNED_RUNTIME_SCOPE" = "auth-certificate" ]; then
+            python3 -m pip install --disable-pip-version-check PyYAML==6.0.3
+            python3 -m unittest discover -s scripts -p test_android_certificate_probe.py -v
+          fi
+          python3 -m unittest discover -s scripts -p 'test_android_auth_*.py' -v
+          mkdir -p .build/android-auth-origin-proof
+          .build/android-auth-source/.venv/bin/python scripts/android_auth_hosted.py prepare > .build/android-auth-origin-proof/origin.json
+      - name: Prepare the independent fixed Sync interoperability origin
+        if: inputs.runtime_scope == 'sync-initial' || inputs.runtime_scope == 'sync-exchange' || inputs.runtime_scope == 'sync-media' || inputs.runtime_scope == 'sync-stop' || inputs.runtime_scope == 'sync-recovery' || inputs.runtime_scope == 'sync-conflicts' || inputs.runtime_scope == 'sync-revocation' || inputs.runtime_scope == 'sync-expiration' || inputs.runtime_scope == 'sync-quota'
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv sync --frozen --project .build/android-auth-source
+          mkdir -p .build/android-sync-origin-proof
+          if [ "$OWNED_RUNTIME_SCOPE" = "sync-revocation" ] || [ "$OWNED_RUNTIME_SCOPE" = "sync-expiration" ] || [ "$OWNED_RUNTIME_SCOPE" = "sync-quota" ]; then
+            python3 -m pip install --disable-pip-version-check PyYAML==6.0.3
+            python3 -m unittest discover -s scripts -p 'test_android_sync_rejection*.py' -v
+            python3 -m unittest discover -s scripts -p 'test_android_sync_expiration.py' -v
+            python3 -m unittest discover -s scripts -p 'test_android_sync_quota.py' -v
+          fi
+          .build/android-auth-source/.venv/bin/python scripts/android_auth_hosted.py prepare --fixture ${{ inputs.runtime_scope == 'sync-quota' && 'sync-quota' || inputs.runtime_scope == 'sync-expiration' && 'sync-expiration' || 'sync' }} > .build/android-sync-origin-proof/origin.json
       - name: Prepare an exclusive hosted emulator
         shell: bash
         run: |
@@ -223,25 +381,506 @@ jobs:
           printf 'no\n' | "$manager/avdmanager" create avd --name "opennexus-ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --package 'system-images;android-36;google_apis;x86_64' --device pixel_7
           "$ANDROID_HOME/emulator/emulator" -avd "opennexus-ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" -port 5562 -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader -accel on -memory 2048 -cores 2 > .build/android-runtime/emulator.log 2>&1 &
           echo "$!" > .build/android-runtime/emulator.pid
+      - name: Check standalone readonly candidate language boundaries
+        if: env.OWNED_RUNTIME_SCOPE == 'candidate-languages'
+        run: |
+          python3 -m unittest discover -s scripts -p test_android_locale_fields.py -v
+          python3 -m unittest discover -s scripts -p test_android_candidate_readiness_probe.py -v
+      - name: Check original local reference observation boundaries
+        if: env.OWNED_RUNTIME_SCOPE == 'local-references'
+        run: |
+          python3 -m unittest discover -s scripts -p test_android_file_page_readiness.py -v
+          python3 -m unittest discover -s scripts -p test_android_reference_contract.py -v
+          python3 -m unittest discover -s scripts -p test_android_reference_probe.py -v
+          python3 -m unittest discover -s scripts -p test_android_reference_workflow.py -v
+      - name: Check owned editor title and focus readiness
+        if: env.OWNED_RUNTIME_SCOPE == 'lifecycle-editor-remaining'
+        run: python3 -m unittest discover -s scripts -p test_android_editor_readiness.py -v
+      - name: Check long-note measurement boundaries without starting a client
+        if: env.OWNED_RUNTIME_SCOPE == 'performance'
+        run: python3 -m unittest discover -s scripts -p test_android_performance_probe.py -v
+      - name: Check the remaining original property forms
+        if: env.OWNED_RUNTIME_SCOPE == 'canvas-properties' || env.OWNED_RUNTIME_SCOPE == 'canvas-properties-remaining'
+        run: |
+          python3 -m unittest discover -s scripts -p test_android_canvas_properties.py -v
+          python3 -m unittest discover -s scripts -p test_android_canvas_properties_probe.py -v
+      - name: Check bounded filesystem ownership and original recovery invariants
+        if: env.OWNED_RUNTIME_SCOPE == 'storage-recovery' || env.OWNED_RUNTIME_SCOPE == 'canvas-storage-recovery'
+        run: |
+          python3 -m unittest discover -s scripts -p test_android_storage_probe.py -v
+          python3 -m unittest discover -s scripts -p test_android_canvas_storage_probe.py -v
+      - name: Check original OS-interruption and receipt boundaries
+        if: env.OWNED_RUNTIME_SCOPE == 'write-interruption'
+        run: python3 -m unittest discover -s scripts -p test_android_atomic_probe.py -v
+      - name: Prepare the pinned same-UID observer compiler
+        if: env.OWNED_RUNTIME_SCOPE == 'write-interruption'
+        shell: bash
+        run: |
+          set -euo pipefail
+          compiler="$ANDROID_HOME/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android24-clang"
+          if [[ ! -x "$compiler" ]]; then
+            manager="$ANDROID_HOME/cmdline-tools/latest/bin"
+            if [[ -x "$manager/android" ]]; then
+              "$manager/android" --no-metrics --sdk="$ANDROID_HOME" sdk --ignore-outdated-xmls install ndk/30.0.16248370
+            else
+              "$manager/sdkmanager" --sdk_root="$ANDROID_HOME" --install 'ndk;30.0.16248370' </dev/null
+            fi
+          fi
+          test -x "$compiler"
+      - name: Check original native file boundaries and readonly ledger invariants
+        if: env.OWNED_RUNTIME_SCOPE == 'document-limits' || env.OWNED_RUNTIME_SCOPE == 'document-export'
+        run: python3 -m unittest discover -s scripts -p test_android_document_limits_probe.py -v
+      - name: Check bounded original nested-note search invariants
+        if: env.OWNED_RUNTIME_SCOPE == 'note-search'
+        run: python3 -m unittest discover -s scripts -p test_android_note_search_probe.py -v
+      - name: Check exact original graph data and native Save invariants
+        if: env.OWNED_RUNTIME_SCOPE == 'canvas-graph' || env.OWNED_RUNTIME_SCOPE == 'canvas-graph-remaining'
+        run: |
+          python3 -m unittest discover -s scripts -p test_android_canvas_graph_contract.py -v
+          python3 -m unittest discover -s scripts -p test_android_canvas_graph_probe.py -v
+      - name: Check original touch traces and motion Native invariants
+        if: env.OWNED_RUNTIME_SCOPE == 'canvas-motion'
+        run: python3 -m unittest discover -s scripts -p test_android_canvas_motion_probe.py -v
+      - name: Check original local file review and receipt invariants
+        if: env.OWNED_RUNTIME_SCOPE == 'file-actions' || env.OWNED_RUNTIME_SCOPE == 'file-actions-remaining' || env.OWNED_RUNTIME_SCOPE == 'canvas-file-delete'
+        run: python3 -m unittest discover -s scripts -p test_android_file_actions_probe.py -v
       - name: Check real APK editing, force-stop recovery, Canvas touch and system export
+        if: inputs.runtime_scope != 'auth' && inputs.runtime_scope != 'auth-recovery' && inputs.runtime_scope != 'auth-background' && inputs.runtime_scope != 'auth-certificate' && inputs.runtime_scope != 'sync-initial' && inputs.runtime_scope != 'sync-exchange' && inputs.runtime_scope != 'sync-media' && inputs.runtime_scope != 'sync-stop' && inputs.runtime_scope != 'sync-recovery' && inputs.runtime_scope != 'sync-conflicts' && inputs.runtime_scope != 'sync-revocation' && inputs.runtime_scope != 'sync-expiration' && inputs.runtime_scope != 'sync-quota'
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: >-
           python3 scripts/android_runtime_probe.py --commit "$COMPILED_SHA"
           --source-checkout .build/android-runtime/compiled-source --tools-commit "$GITHUB_SHA"
           --build-run-id "$APK_BUILD_RUN_ID"
-          --scope "${{ inputs.runtime_scope || 'all' }}"
+          --scope "${{ env.OWNED_RUNTIME_SCOPE }}"
           --bundle .build/android-runtime/package --sdk "$ANDROID_HOME"
           --output .build/android-runtime/evidence
+      - name: Check actual native HTTPS sign-in, cold resume and original auth outcomes
+        if: inputs.runtime_scope == 'auth' || inputs.runtime_scope == 'auth-recovery' || inputs.runtime_scope == 'auth-background' || inputs.runtime_scope == 'auth-certificate'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          AUTH_PROBE_SCOPE: ${{ inputs.runtime_scope == 'auth-certificate' && 'certificate' || inputs.runtime_scope == 'auth-background' && 'background' || inputs.runtime_scope == 'auth-recovery' && 'recovery' || 'all' }}
+        run: >-
+          .build/android-auth-source/.venv/bin/python scripts/android_auth_runtime.py
+          --commit "$COMPILED_SHA" --source-checkout .build/android-runtime/compiled-source
+          --tools-commit "$GITHUB_SHA" --build-run-id "$APK_BUILD_RUN_ID"
+          --bundle .build/android-runtime/package --sdk "$ANDROID_HOME"
+          --output .build/android-auth-evidence --scope "$AUTH_PROBE_SCOPE"
+      - name: Check original loaded-script observation without invoking a client
+        if: inputs.runtime_scope == 'sync-conflicts' && inputs.sync_original_native_outcome
+        run: >-
+          node --max-old-space-size=128 --test --test-concurrency=1
+          scripts/android-runtime-tests/original_compiled_scripts.test.mjs
+          scripts/android-runtime-tests/original_compiled_resources.test.mjs
+          scripts/android-runtime-tests/original_live_protocol.test.mjs
+          scripts/android-runtime-tests/original_outcome_gate.test.mjs
+          scripts/android-runtime-tests/original_outcome_controller.test.mjs
+          scripts/android-runtime-tests/original_outcome_transport.test.mjs
+          scripts/android-runtime-tests/original_outcome_bridge.test.mjs
+      - name: Install isolated tooling for the explicit original native outcome
+        if: inputs.runtime_scope == 'sync-conflicts' && inputs.sync_original_native_outcome
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .build/android-original-outcome-tool
+          python3 scripts/android_pair_crypto_requirements.py > .build/android-original-outcome-tool/crypto.requirements.txt
+          uv pip install --python .build/android-auth-source/.venv/bin/python --target .build/android-original-outcome-crypto --no-deps --require-hashes --only-binary :all: --requirement .build/android-original-outcome-tool/crypto.requirements.txt
+      - name: Check actual Android UI association and original foreground Sync exchange
+        if: inputs.runtime_scope == 'sync-initial' || inputs.runtime_scope == 'sync-exchange' || inputs.runtime_scope == 'sync-media' || inputs.runtime_scope == 'sync-stop' || inputs.runtime_scope == 'sync-recovery' || inputs.runtime_scope == 'sync-conflicts' || inputs.runtime_scope == 'sync-revocation' || inputs.runtime_scope == 'sync-expiration' || inputs.runtime_scope == 'sync-quota'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PYTHONPATH: ${{ inputs.sync_original_native_outcome && format('{0}/.build/android-original-outcome-crypto', github.workspace) || '' }}
+        run: >-
+          .build/android-auth-source/.venv/bin/python scripts/android_sync_runtime.py
+          --commit "$COMPILED_SHA" --source-checkout .build/android-runtime/compiled-source
+          --tools-commit "$GITHUB_SHA" --build-run-id "$APK_BUILD_RUN_ID"
+          --bundle .build/android-runtime/package --sdk "$ANDROID_HOME"
+          --output .build/android-sync-evidence
+          ${{ inputs.runtime_scope == 'sync-quota' && '--quota' || inputs.runtime_scope == 'sync-expiration' && '--expiration' || inputs.runtime_scope == 'sync-revocation' && '--revocation' || inputs.runtime_scope == 'sync-conflicts' && '--conflicts' || inputs.runtime_scope == 'sync-recovery' && '--recovery' || inputs.runtime_scope == 'sync-stop' && '--stop' || inputs.runtime_scope == 'sync-media' && '--media' || inputs.runtime_scope == 'sync-exchange' && '--exchange' || '' }}
+          ${{ inputs.sync_cold_originals && '--cold-originals' || '' }}
+          ${{ inputs.sync_semantic_preview && '--semantic-preview' || '' }}
+          ${{ inputs.sync_webview_preview && '--webview-preview' || '' }}
+          ${{ inputs.sync_webview_cycle && '--webview-cycle' || '' }}
+          ${{ inputs.sync_revocation_refresh_only && '--revocation-refresh-only' || '' }}
+          ${{ inputs.sync_original_native_outcome && '--original-native-outcome' || '' }}
       - name: Stop only this job's emulator
         if: always()
         run: python3 scripts/android_runtime_probe.py --sdk "$ANDROID_HOME" --stop-owned
+      - name: Stop only this job's original HTTPS origin and providers
+        if: always() && (inputs.runtime_scope == 'auth' || inputs.runtime_scope == 'auth-recovery' || inputs.runtime_scope == 'auth-background' || inputs.runtime_scope == 'auth-certificate')
+        shell: bash
+        run: |
+          mkdir -p .build/android-auth-origin-proof
+          python3 scripts/android_auth_hosted.py stop > .build/android-auth-origin-proof/cleanup.json
+      - name: Stop only this job's original Sync interoperability origin and providers
+        if: always() && (inputs.runtime_scope == 'sync-initial' || inputs.runtime_scope == 'sync-exchange' || inputs.runtime_scope == 'sync-media' || inputs.runtime_scope == 'sync-stop' || inputs.runtime_scope == 'sync-recovery' || inputs.runtime_scope == 'sync-conflicts' || inputs.runtime_scope == 'sync-revocation' || inputs.runtime_scope == 'sync-expiration' || inputs.runtime_scope == 'sync-quota')
+        shell: bash
+        run: |
+          mkdir -p .build/android-sync-origin-proof
+          python3 scripts/android_auth_hosted.py stop --fixture sync > .build/android-sync-origin-proof/cleanup.json
       - uses: actions/upload-artifact@v7
-        if: always()
+        if: always() && inputs.runtime_scope != 'auth' && inputs.runtime_scope != 'auth-recovery' && inputs.runtime_scope != 'auth-background' && inputs.runtime_scope != 'auth-certificate' && inputs.runtime_scope != 'sync-initial' && inputs.runtime_scope != 'sync-exchange' && inputs.runtime_scope != 'sync-media' && inputs.runtime_scope != 'sync-stop' && inputs.runtime_scope != 'sync-recovery' && inputs.runtime_scope != 'sync-conflicts' && inputs.runtime_scope != 'sync-revocation' && inputs.runtime_scope != 'sync-expiration' && inputs.runtime_scope != 'sync-quota'
         with:
-          name: OpenNexus-android-runtime-${{ env.COMPILED_SHA }}
+          name: ${{ matrix.scene && format('OpenNexus-android-runtime-{0}-{1}', matrix.scene, env.COMPILED_SHA) || format('OpenNexus-android-runtime-{0}', env.COMPILED_SHA) }}
           path: |
             .build/android-runtime/evidence/
             .build/android-runtime/emulator.log
             .build/android-runtime/emulator-version.txt
           if-no-files-found: warn
+      - uses: actions/upload-artifact@v7
+        if: always() && (inputs.runtime_scope == 'sync-initial' || inputs.runtime_scope == 'sync-exchange' || inputs.runtime_scope == 'sync-media' || inputs.runtime_scope == 'sync-stop' || inputs.runtime_scope == 'sync-recovery' || inputs.runtime_scope == 'sync-conflicts' || inputs.runtime_scope == 'sync-revocation' || inputs.runtime_scope == 'sync-expiration' || inputs.runtime_scope == 'sync-quota')
+        with:
+          name: OpenNexus-android-${{ inputs.runtime_scope }}-${{ env.COMPILED_SHA }}
+          # No private owner/input/session, copied databases, driver key, raw
+          # logcat or authentication screenshots are part of this evidence.
+          path: |
+            .build/android-sync-evidence/
+            .build/android-sync-origin-proof/
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v7
+        if: always() && (inputs.runtime_scope == 'auth' || inputs.runtime_scope == 'auth-recovery' || inputs.runtime_scope == 'auth-background' || inputs.runtime_scope == 'auth-certificate')
+        with:
+          name: OpenNexus-android-auth-${{ env.COMPILED_SHA }}
+          # Never upload owned-auth-*/, driver-build/, the protected input,
+          # service/tunnel logs or provider configuration.
+          path: |
+            .build/android-auth-evidence/
+            .build/android-auth-origin-proof/
+          if-no-files-found: warn
+
+  desktop-startup:
+    if: github.event_name == 'workflow_dispatch' && inputs.runtime_scope == 'desktop-startup'
+    runs-on: windows-2022
+    timeout-minutes: 25
+    env:
+      ANDROID_COMPILED_SOURCE: ${{ inputs.apk_commit }}
+      ANDROID_BUILD_RUN_ID: ${{ inputs.apk_run_id }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
+      - name: Install only the existing frozen Python environment
+        run: uv sync --frozen --directory backend
+      - name: Start the fixed packaged Desktop in a new owned hosted profile
+        run: uv run --frozen --directory backend python ../scripts/android_desktop_runtime.py
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: OpenNexus-android-desktop-startup-${{ github.sha }}
+          # No installer, app data, credentials, private handoff key or raw UI logs.
+          path: |
+            .build/android-desktop-pair/*/desktop-startup-proof.json
+            .build/android-desktop-pair/*/owner.json
+            .build/android-desktop-pair/*/extraction.json
+            .build/android-desktop-pair/*/stage-1/start-intent.json
+            .build/android-desktop-pair/*/stage-1/choose-vault-intent.json
+            .build/android-desktop-pair/*/stage-1/picker-shape.json
+            .build/android-desktop-pair/*/stage-1/picker-input.json
+            .build/android-desktop-pair/*/stage-1/picker-click-delivery.json
+            .build/android-desktop-pair/*/stage-1/picker-native-result.json
+            .build/android-desktop-pair/*/stage-1/startup.json
+            .build/android-desktop-pair/*/stage-1/unbound-Sync.json
+            .build/android-desktop-pair/*/stage-1/failure.json
+            .build/android-desktop-pair/*/stage-1/cleanup.json
+          if-no-files-found: warn
+
+  android-desktop-pair:
+    if: github.event_name == 'workflow_dispatch' && inputs.runtime_scope == 'desktop-pair'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      COMPILED_SHA: ${{ inputs.apk_commit || github.sha }}
+      APK_BUILD_RUN_ID: ${{ inputs.apk_run_id || github.run_id }}
+      ANDROID_AVD_HOME: ${{ github.workspace }}/.build/android-runtime/avd
+      ANDROID_EMULATOR_HOME: ${{ github.workspace }}/.build/android-runtime/emulator-home
+    steps:
+    - uses: actions/checkout@v7
+    - name: Validate the immutable reuse selection
+      env:
+        REUSE_RUN: ${{ inputs.apk_run_id }}
+        REUSE_COMMIT: ${{ inputs.apk_commit }}
+        RUNTIME_SCOPE: ${{ inputs.runtime_scope || 'all' }}
+      run: 'python3 - <<''PY''
+
+        import os
+
+        import sys
+
+        sys.path.insert(0,''scripts'')
+
+        from android_product_pair_clients import fixed_android_client
+
+        fixed_android_client(os.environ[''REUSE_COMMIT''],os.environ[''REUSE_RUN''])
+
+        assert os.environ[''RUNTIME_SCOPE'']==''desktop-pair''
+
+        assert os.environ[''GITHUB_RUN_ATTEMPT'']==''1''
+
+        PY
+
+        echo "PAIR_TOOLS_SHORT=${GITHUB_SHA:0:12}" >> "$GITHUB_ENV"
+
+        '
+    - uses: actions/checkout@v7
+      with:
+        ref: ${{ env.COMPILED_SHA }}
+        path: .build/android-runtime/compiled-source
+        persist-credentials: 'false'
+    - uses: actions/setup-java@v5
+      with:
+        distribution: temurin
+        java-version: '21'
+    - uses: actions/download-artifact@v8
+      with:
+        name: OpenNexus-android-debug-${{ env.COMPILED_SHA }}
+        run-id: ${{ env.APK_BUILD_RUN_ID }}
+        github-token: ${{ github.token }}
+        path: .build/android-runtime/package
+    - uses: actions/setup-node@v7
+      with:
+        node-version: '22'
+    - uses: actions/checkout@v7
+      with:
+        repository: KiriAky107/Sync-for-OpenNexus
+        ref: 29e2e6d373ea752352981bdad05d34a7a0d9c3d9
+        path: .build/android-auth-source
+        persist-credentials: 'false'
+    - uses: actions/setup-python@v7
+      with:
+        python-version: '3.13'
+    - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
+    - name: Prepare the independent fixed Sync interoperability origin
+      shell: bash
+      run: 'set -euo pipefail
+
+        uv sync --frozen --project .build/android-auth-source
+
+        mkdir -p .build/android-sync-origin-proof
+
+        .build/android-auth-source/.venv/bin/python scripts/android_auth_hosted.py prepare --fixture sync > .build/android-sync-origin-proof/origin.json
+
+        '
+    - name: Prepare an exclusive hosted emulator
+      shell: bash
+      run: "set -euo pipefail\ntest \"$GITHUB_ACTIONS\" = true\ntest \"$RUNNER_ENVIRONMENT\" = github-hosted\ntest \"$RUNNER_OS\" = Linux\nmkdir\
+        \ -p \"$ANDROID_AVD_HOME\" \"$ANDROID_EMULATOR_HOME\"\n# The headless QEMU binary still links libpulse.so.0 on the hosted image.\nsudo apt-get\
+        \ update -qq\nsudo apt-get install -y --no-install-recommends libpulse0\nmanager=\"$ANDROID_HOME/cmdline-tools/latest/bin\"\nif [[ -x \"\
+        $manager/android\" ]]; then\n  for package in platforms/android-36 build-tools/36.0.0 platform-tools emulator system-images/android-36/google_apis/x86_64;\
+        \ do\n    \"$manager/android\" --no-metrics --sdk=\"$ANDROID_HOME\" sdk --ignore-outdated-xmls install \"$package\"\n  done\nelse\n  \"\
+        $manager/sdkmanager\" --sdk_root=\"$ANDROID_HOME\" --install 'platforms;android-36' 'build-tools;36.0.0' 'platform-tools' 'emulator' 'system-images;android-36;google_apis;x86_64'\
+        \ </dev/null\nfi\ntest -c /dev/kvm\nsudo setfacl -m \"u:$(id -un):rw\" /dev/kvm\n# Use the official launcher, which configures its bundled\
+        \ library paths.\n# Running ldd directly on QEMU incorrectly reports bundled Qt/emu libraries missing.\n\"$ANDROID_HOME/emulator/emulator\"\
+        \ -version > .build/android-runtime/emulator-version.txt 2>&1\n\"$ANDROID_HOME/emulator/emulator\" -accel-check\nprintf 'no\\n' | \"$manager/avdmanager\"\
+        \ create avd --name \"opennexus-ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT\" --package 'system-images;android-36;google_apis;x86_64' --device\
+        \ pixel_7\n\"$ANDROID_HOME/emulator/emulator\" -avd \"opennexus-ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT\" -port 5562 -no-window -no-audio\
+        \ -no-snapshot -no-boot-anim -gpu swiftshader -accel on -memory 2048 -cores 2 > .build/android-runtime/emulator.log 2>&1 &\necho \"$!\"\
+        \ > .build/android-runtime/emulator.pid\n"
+    - name: Install an isolated tool overlay from existing frozen backend wheels
+      shell: bash
+      run: 'set -euo pipefail
+
+        mkdir -p .build/android-product-pair
+
+        python3 scripts/android_pair_crypto_requirements.py > .build/android-product-pair/crypto.requirements.txt
+
+        uv pip install --python .build/android-auth-source/.venv/bin/python --target .build/android-pair-crypto --no-deps --require-hashes --only-binary
+        :all: --requirement .build/android-product-pair/crypto.requirements.txt
+
+        '
+    - name: Run the actual original Android first stage
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        PYTHONPATH: ${{ github.workspace }}/.build/android-pair-crypto
+      run: .build/android-auth-source/.venv/bin/python scripts/android_product_pair_linux.py first --commit "$COMPILED_SHA" --tools-commit "$GITHUB_SHA"
+        --build-run-id "$APK_BUILD_RUN_ID" --source-checkout .build/android-runtime/compiled-source --bundle .build/android-runtime/package --sdk
+        "$ANDROID_HOME" --output .build/android-product-pair/first/evidence
+    - name: Publish sealed owned fixture
+      uses: actions/upload-artifact@v7
+      with:
+        name: onx-pair-sealed-${{ github.run_id }}-${{ env.PAIR_TOOLS_SHORT }}
+        path: .build/android-runtime/owned-auth-${{ github.run_id }}-${{ github.run_attempt }}/pair-sealed/exchange.json
+        if-no-files-found: error
+        retention-days: 14
+    - name: Run the same original Android incoming and return stage
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        PYTHONPATH: ${{ github.workspace }}/.build/android-pair-crypto
+      run: .build/android-auth-source/.venv/bin/python scripts/android_product_pair_linux.py returned --commit "$COMPILED_SHA" --tools-commit "$GITHUB_SHA"
+        --build-run-id "$APK_BUILD_RUN_ID" --source-checkout .build/android-runtime/compiled-source --bundle .build/android-runtime/package --sdk
+        "$ANDROID_HOME" --output .build/android-product-pair/returned/evidence
+    - name: Publish original Android return
+      uses: actions/upload-artifact@v7
+      with:
+        name: onx-pair-android-return-${{ github.run_id }}-${{ env.PAIR_TOOLS_SHORT }}
+        path: .build/android-runtime/owned-auth-${{ github.run_id }}-${{ github.run_attempt }}/pair-android-return/exchange.json
+        if-no-files-found: error
+        retention-days: 14
+    - name: Verify the actual original Desktop cold receipt and PG/S3 bytes
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        PYTHONPATH: ${{ github.workspace }}/.build/android-pair-crypto
+      run: .build/android-auth-source/.venv/bin/python scripts/android_product_pair_linux.py final --commit "$COMPILED_SHA" --tools-commit "$GITHUB_SHA"
+        --build-run-id "$APK_BUILD_RUN_ID" --source-checkout .build/android-runtime/compiled-source --bundle .build/android-runtime/package --sdk
+        "$ANDROID_HOME" --output .build/android-product-pair/final/evidence
+    - name: Stop only the original paired emulator
+      if: always()
+      run: python3 scripts/android_runtime_probe.py --sdk "$ANDROID_HOME" --stop-owned
+    - name: Stop only the original paired HTTPS origin and providers
+      if: always()
+      shell: bash
+      run: 'mkdir -p .build/android-sync-origin-proof
+
+        python3 scripts/android_auth_hosted.py stop --fixture sync > .build/android-sync-origin-proof/cleanup.json
+
+        '
+    - name: Preserve bounded Android pair evidence without private tools or databases
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: OpenNexus-android-product-pair-${{ env.COMPILED_SHA }}
+        path: '.build/android-product-pair/*/evidence/
+
+          .build/android-sync-origin-proof/
+
+          '
+        if-no-files-found: warn
+        retention-days: 14
+  desktop-pair:
+    if: github.event_name == 'workflow_dispatch' && inputs.runtime_scope == 'desktop-pair'
+    runs-on: windows-2022
+    timeout-minutes: 75
+    env:
+      ANDROID_COMPILED_SOURCE: ${{ inputs.apk_commit }}
+      ANDROID_BUILD_RUN_ID: ${{ inputs.apk_run_id }}
+    steps:
+    - uses: actions/checkout@v7
+    - uses: actions/setup-python@v7
+      with:
+        python-version: '3.13'
+    - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
+    - name: Install only the existing frozen Python environment
+      run: uv sync --frozen --directory backend
+    - name: Validate original pair inputs and names
+      shell: pwsh
+      run: 'if ($env:GITHUB_RUN_ATTEMPT -ne ''1'') { throw ''PAIR_FROZEN_INPUT_REFUSED'' }
+
+        python scripts/android_product_pair_clients.py "$env:ANDROID_COMPILED_SOURCE" "$env:ANDROID_BUILD_RUN_ID"
+
+        if ($LASTEXITCODE -ne 0) { throw ''PAIR_FROZEN_INPUT_REFUSED'' }
+
+        "PAIR_TOOLS_SHORT=$($env:GITHUB_SHA.Substring(0,12))" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+        '
+    - name: Prepare the original receiving key and fixed published installer
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+      run: uv run --frozen --directory backend python ../scripts/android_product_pair_desktop.py prepare
+    - name: Publish owned desktop receiving key
+      uses: actions/upload-artifact@v7
+      with:
+        name: onx-pair-recipient-${{ github.run_id }}-${{ env.PAIR_TOOLS_SHORT }}
+        path: .build/android-desktop-pair/${{ github.run_id }}/recipient/exchange.json
+        if-no-files-found: error
+        retention-days: 14
+    - name: Run actual Desktop full merge, Markdown and Canvas edit and original upload
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+      run: uv run --frozen --directory backend python ../scripts/android_product_pair_desktop.py first
+    - name: Publish original desktop outbound
+      uses: actions/upload-artifact@v7
+      with:
+        name: onx-pair-desktop-first-${{ github.run_id }}-${{ env.PAIR_TOOLS_SHORT }}
+        path: .build/android-desktop-pair/${{ github.run_id }}/desktop-first/exchange.json
+        if-no-files-found: error
+        retention-days: 14
+    - name: Cold reopen the same Desktop device and read original Android return
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+      run: uv run --frozen --directory backend python ../scripts/android_product_pair_desktop.py final
+    - name: Publish original desktop cold receipt
+      uses: actions/upload-artifact@v7
+      with:
+        name: onx-pair-desktop-final-${{ github.run_id }}-${{ env.PAIR_TOOLS_SHORT }}
+        path: .build/android-desktop-pair/${{ github.run_id }}/desktop-final/exchange.json
+        if-no-files-found: error
+        retention-days: 14
+    - name: Preserve bounded Desktop pair receipts without private key, data or raw logs
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: OpenNexus-desktop-product-pair-${{ github.sha }}
+        path: '.build/android-desktop-pair/${{ github.run_id }}/owner.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/receiving-proof.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/extraction.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/first-native-before.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/first-native.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/first-identity.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/final-native.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/sealed-origin.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/android-return-origin.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/stage-1/start-intent.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/stage-1/startup.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/stage-1/failure.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/stage-1/cleanup.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/stage-1/*-original-intent.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/stage-2/start-intent.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/stage-2/startup.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/stage-2/failure.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/stage-2/cleanup.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/stage-2/*-original-intent.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/stage-1/choose-vault-intent.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/stage-1/picker-shape.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/stage-1/picker-input.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/stage-1/picker-click-delivery.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/stage-1/picker-native-result.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/stage-1/media-input-intent.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/stage-1/actual-edit-actions.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/stage-1/source-save-observation.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/stage-2/actual-cold-read-actions.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/stage-1/account-read-*.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/stage-2/account-read-*.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/stage-1/cycle-*-observation.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/stage-2/cycle-*-observation.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/stage-2/before-cold-native.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/stage-2/after-cold-native.json
+
+          .build/android-desktop-pair/${{ github.run_id }}/stage-2/after-cold-files.json
+
+          '
+        if-no-files-found: warn
+        retention-days: 14

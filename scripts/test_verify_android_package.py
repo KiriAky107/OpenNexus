@@ -14,14 +14,76 @@ spec.loader.exec_module(module)
 
 
 class AndroidPackageBindingTests(unittest.TestCase):
+    def test_external_uri_suite_requires_both_actual_app_and_test_descriptors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);app=root/'app.apk';tests=root/'tests.apk'
+            for path,descriptor in ((app,b'Lcc/kronecker/opennexus/files/MobileFilesPluginKt;'),
+                    (tests,b'Lcc/kronecker/opennexus/files/MobileExternalUriTest;')):
+                with zipfile.ZipFile(path,'w') as archive:archive.writestr('classes.dex',descriptor)
+            result=module.verify_external_uri_tests(app,tests)
+            self.assertEqual(result['expected_tests'],2)
+            self.assertFalse(result['actual_device_tests_passed']);self.assertFalse(result['actual_OS_handoff_verified'])
+            for path in (app,tests):
+                raw=path.read_bytes()
+                with zipfile.ZipFile(path,'w') as archive:archive.writestr('classes.dex',b'unrelated')
+                with self.assertRaisesRegex(Exception,'ANDROID_EXTERNAL_URI_CLASS_MISSING'):module.verify_external_uri_tests(app,tests)
+                path.write_bytes(raw)
+
+    def test_window_insets_suite_requires_both_real_apk_class_descriptors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);app=root/'app.apk';tests=root/'tests.apk'
+            def apk(path, descriptor):
+                with zipfile.ZipFile(path,'w') as archive:archive.writestr('classes.dex',descriptor)
+            apk(app,b'Lcc/kronecker/opennexus/MobileWindowInsets;')
+            apk(tests,b'Lcc/kronecker/opennexus/MobileWindowInsetsTest;')
+            result=module.verify_window_insets_tests(app,tests)
+            self.assertEqual(result['expected_tests'],3)
+            self.assertFalse(result['actual_device_tests_passed'])
+            self.assertFalse(result['actual_keyboard_visibility_verified'])
+            for path in (app,tests):
+                original=path.read_bytes();apk(path,b'unrelated')
+                with self.assertRaisesRegex(Exception,'ANDROID_WINDOW_INSETS_CLASS_MISSING'):
+                    module.verify_window_insets_tests(app,tests)
+                path.write_bytes(original)
+
+    def test_cycle_gateway_requires_every_original_activity_and_receipt_marker_in_each_compiled_abi(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);cap=root/'frontend/mobile/src-tauri/capabilities/mobile.json';cap.parent.mkdir(parents=True)
+            cap.write_text(json.dumps({'windows':['main'],'permissions':['allow-mobile-sync-cycle']}))
+            markers=b'mobile_sync_cycle\x00SYNC_ACTIVITY_BUSY\x00SYNC_ACTIVITY_RECONCILIATION_REQUIRED\x00sync_cycle_success\x00sync_review_receipts'
+            for abi in ('arm64-v8a','x86_64'):
+                binary=root/module.MACHINES[abi][1]/'debug/libopennexus_mobile.so';binary.parent.mkdir(parents=True)
+                binary.write_bytes(b'x'*(1024*1024-4)+markers)
+            proof=module.verify_native_cycle_gateway(root,root,['arm64-v8a','x86_64'])
+            self.assertTrue(proof['present']);self.assertFalse(proof['actual_UI_or_sync_cycle_verified'])
+            self.assertFalse(proof['physical_phone_verified']);self.assertFalse(proof['token_or_general_HTTP_IPC'])
+            binary.write_bytes(markers.replace(b'sync_review_receipts',b'unrelated'))
+            with self.assertRaisesRegex(Exception,'NATIVE_CYCLE_GATEWAY_MISSING'):
+                module.verify_native_cycle_gateway(root,root,['arm64-v8a','x86_64'])
+
+    def test_cycle_gateway_refuses_remote_or_non_main_scopes_before_reading_any_native_library(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);cap=root/'frontend/mobile/src-tauri/capabilities/mobile.json';cap.parent.mkdir(parents=True)
+            for patch in [{'windows':['other']},{'remote':{'urls':['https://example.test']}},{'webviews':['other']},{'local':False},{'permissions':[]}]:
+                cap.write_text(json.dumps({'windows':['main'],'permissions':['allow-mobile-sync-cycle'],**patch}))
+                with self.assertRaisesRegex(Exception,'CYCLE_WINDOW_SCOPE_INVALID'):
+                    module.verify_native_cycle_gateway(root,root,['x86_64'])
+
     def test_all_native_commands_have_their_exact_generated_permission_inputs_before_compile(self):
         root=Path(__file__).resolve().parents[1]/'frontend/mobile/src-tauri'
         commands=re.findall(r'"(mobile_[a-z_]+)"',(root/'build.rs').read_text('utf-8'))
         self.assertEqual(len(commands),len(set(commands)))
+        capability=json.loads((root/'capabilities/mobile.json').read_text('utf-8'))
+        self.assertEqual(capability['windows'],['main'])
+        self.assertNotIn('remote',capability)
+        handler=(root/'src/lib.rs').read_text('utf-8').split('.invoke_handler(tauri::generate_handler![',1)[1].split('])',1)[0]
+        registered={part.strip().split('::')[-1] for part in handler.split(',') if part.strip()}
+        self.assertEqual(registered,set(commands))
         manifest=root/'permissions/autogenerated'
         self.assertEqual({path.stem for path in manifest.glob('*.toml')},set(commands))
         for command in commands:
             identifier=command.replace('_','-')
+            self.assertIn('allow-'+identifier,capability['permissions'])
             expected=('# Automatically generated - DO NOT EDIT!\n\n'
                 '[[permission]]\nidentifier = "allow-'+identifier+'"\n'
                 'description = "Enables the '+command+' command without any pre-configured scope."\n'
@@ -171,6 +233,17 @@ class AndroidPackageBindingTests(unittest.TestCase):
                         current + "targetSdkVersion:'36'\n"]:
             with self.assertRaisesRegex(Exception, 'ANDROID_TARGET_SDK_MISMATCH'):
                 module.package_identity(invalid, **arguments)
+
+    def test_windows_sdk_crlf_retains_exact_sdk_and_duplicate_checks(self):
+        current = "package: name='cc.kronecker.opennexus' versionCode='1' versionName='0.1.0-dev1'\r\nminSdkVersion:'24'\r\ntargetSdkVersion:'36'\r\n"
+        arguments = dict(package='cc.kronecker.opennexus', version='0.1.0-dev1', version_code=1)
+        module.package_identity(current, **arguments)
+        for value in (current + "sdkVersion:'24'\r\n", current.replace("minSdkVersion:'24'", "minSdkVersion:'26'")):
+            with self.assertRaisesRegex(Exception, 'ANDROID_MIN_SDK_MISMATCH'):
+                module.package_identity(value, **arguments)
+        for value in (current + "targetSdkVersion:'36'\r\n", current.replace("targetSdkVersion:'36'", "targetSdkVersion:'35'")):
+            with self.assertRaisesRegex(Exception, 'ANDROID_TARGET_SDK_MISMATCH'):
+                module.package_identity(value, **arguments)
 
     def test_rejects_a_different_package_or_version_despite_valid_badging(self):
         badging = "package: name='cc.kronecker.opennexus.dev' versionCode='1' versionName='0.1.0-dev1'\nsdkVersion:'24'\ntargetSdkVersion:'36'\n"

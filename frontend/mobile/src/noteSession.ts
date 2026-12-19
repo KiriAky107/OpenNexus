@@ -1,4 +1,5 @@
-import { reactive } from 'vue'
+import { reactive, ref } from 'vue'
+import { rebaseImportedImages } from './mobileMarkdown'
 import { mobileRequest } from './native'
 import type { Draft, DraftView, ImageIntent, NativeRequest, SaveIntent } from './types'
 
@@ -6,17 +7,128 @@ export function errorCode(error: unknown): string {
   return error instanceof Error ? error.message : typeof error === 'string' ? error : 'MOBILE_OPERATION_FAILED'
 }
 
-interface Capture { epoch: number; id: string; session: string; generation: number; content: string }
+interface Capture { epoch: number; id: string; session: string; path: string; generation: number; content: string }
 const knownRejection = new Set(['REVISION_CONFLICT', 'INVALID_OPERATION', 'UNSAFE_PATH', 'FILE_IDENTITY_CHANGED', 'SAVE_REQUIRES_REVIEW', 'DRAFT_SESSION_CHANGED', 'DRAFT_GENERATION_CONFLICT', 'PENDING_SAVE_REQUIRES_REVIEW', 'CANVAS_INVALID', 'CANVAS_TOO_LARGE', 'CANVAS_TOO_COMPLEX'])
+
+interface SaveRefreshFailure {
+  outcome: 'committed' | 'rejected' | 'cancelled' | 'unconfirmed'
+  reason: string
+  code: string
+}
+
+type SavePayload = Pick<SaveIntent, 'draft_id' | 'file_id' | 'path' | 'expected' | 'generation' | 'content'>
+
+function matchesSave(result: SaveIntent, frozen: SavePayload) {
+  return result.draft_id === frozen.draft_id && result.file_id === frozen.file_id
+    && result.path === frozen.path && result.expected === frozen.expected
+    && result.generation === frozen.generation && result.content === frozen.content
+}
+
+function requireSaveState(result: SaveIntent, states: SaveIntent['state'][]) {
+  if (!result || typeof result.operation_id !== 'string' || !result.operation_id.trim()
+    || !states.includes(result.state)
+    || (result.error !== null && (result.state === 'committed' || typeof result.error !== 'string'))) {
+    throw new Error('MOBILE_SAVE_NOT_CONFIRMED')
+  }
+}
+
+function requireSaveReceipt(result: SaveIntent, frozen: SavePayload, states: SaveIntent['state'][], id?: string) {
+  requireSaveState(result, states)
+  if ((id !== undefined && result.operation_id !== id) || !matchesSave(result, frozen)) {
+    throw Error('MOBILE_SAVE_NOT_CONFIRMED')
+  }
+}
+
+// The pending list has no text, generation or file identity. Bind the checkout to
+// the observed receipt before installing its draft or enabling recovery controls.
+export function reviewListedSave(result: SaveIntent) {
+  const invalid = 'MOBILE_SAVE_NOT_CONFIRMED'
+  if (!result || !Number.isSafeInteger(result.generation) || result.generation < 1
+    || typeof result.content !== 'string' || typeof result.expected !== 'string'
+    || (result.file_id === null ? result.expected !== ''
+      : typeof result.file_id !== 'string' || !result.file_id.trim() || !/^[a-f0-9]{64}$/.test(result.expected))) {
+    throw Error(invalid)
+  }
+  requireSaveState(result, ['prepared', 'committed', 'cancelled', 'rejected'])
+  const original = { ...result }
+  return (view: DraftView) => {
+    const draft = view.draft
+    if (view.pending_image != null || (original.file_id !== null && draft.file_id !== original.file_id)
+      || (draft.generation === original.generation && draft.content !== original.content)) throw Error(invalid)
+    if (original.state !== 'prepared') {
+      if (view.pending_save !== null || (original.state === 'committed'
+        && (!draft.file_id || draft.saved_generation < original.generation))) throw Error(invalid)
+      return
+    }
+    if (!view.pending_save || draft.file_id !== original.file_id || draft.base_hash !== original.expected
+      || draft.saved_generation >= original.generation) throw Error(invalid)
+    requireSaveReceipt(view.pending_save, original, ['prepared'], original.operation_id)
+  }
+}
+
+interface DraftReview { active: () => boolean; validate?: (view: DraftView) => void }
+type Checkout = { kind: 'open_note'; file_id: string } | { kind: 'open_draft'; draft_id: string } | { kind: 'create_draft'; path: string; content?: string }
+
+function belongsToDraft(draft: Draft, pending: SaveIntent) {
+  return pending && pending.state === 'prepared' && typeof pending.operation_id === 'string' && !!pending.operation_id.trim()
+    && (pending.error === null || typeof pending.error === 'string')
+    && pending.draft_id === draft.id && pending.file_id === draft.file_id && pending.path === draft.path
+    && pending.expected === draft.base_hash && Number.isSafeInteger(pending.generation)
+    && pending.generation > draft.saved_generation && pending.generation <= draft.generation
+    && typeof pending.content === 'string'
+    && (pending.generation !== draft.generation || pending.content === draft.content)
+}
+
+// Mirrors mobile_drafts::EMPTY_CANVAS when CreateDraft omits content.
+const emptyCanvas = '{\n  "nodes": [],\n  "edges": []\n}\n'
+
+function requireFreshDraft(view: DraftView, previous: Capture | null, path: string, content: string) {
+  const draft = view?.draft
+  if (!draft || typeof draft.id !== 'string' || !draft.id.trim() || draft.id === previous?.id
+    || typeof draft.edit_session !== 'string' || !draft.edit_session.trim() || draft.edit_session === previous?.session
+    || draft.path !== path || draft.content !== content || draft.file_id !== null || draft.base_hash !== ''
+    || draft.generation !== 1 || draft.saved_generation !== 0 || view.current !== null || view.current_error !== null
+    || view.pending_save !== null || view.pending_mutation !== null || view.pending_image != null) {
+    throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
+  }
+}
+
+function requireCheckout(target: Checkout, view: DraftView, previous: Capture | null) {
+  if (target.kind === 'create_draft') {
+    return requireFreshDraft(view, previous, target.path, target.content ?? (/\.canvas$/i.test(target.path) ? emptyCanvas : ''))
+  }
+  const { draft, pending_save } = view
+  // A recovered dirty draft can have an older path and base hash than the file on disk.
+  if (!draft || typeof draft.id !== 'string' || !draft.id.trim()
+    || (draft.file_id !== null && (typeof draft.file_id !== 'string' || !draft.file_id.trim()))
+    || (target.kind === 'open_note' && draft.file_id !== target.file_id)
+    || (target.kind === 'open_draft' && draft.id !== target.draft_id)
+    || typeof draft.edit_session !== 'string' || !draft.edit_session.trim()
+    || typeof draft.path !== 'string' || !draft.path.trim() || typeof draft.base_hash !== 'string'
+    || typeof draft.content !== 'string' || !Number.isSafeInteger(draft.generation)
+    || !Number.isSafeInteger(draft.saved_generation) || draft.saved_generation < 0
+    || draft.saved_generation > draft.generation) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+  if (pending_save !== null && !belongsToDraft(draft, pending_save)) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
+}
 
 export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   const state = reactive({
     view: null as DraftView | null, content: '', generation: 0, persistedGeneration: 0, savedGeneration: 0,
-    loading: false, saving: false, persisting: false, composing: false, error: '',
-    pendingSave: null as SaveIntent | null, unknownSave: false,
+    loading: false, saving: false, checkingSave: false, persisting: false, composing: false, error: '',
+    pendingSave: null as SaveIntent | null, unknownSave: false, saveRefreshError: null as SaveRefreshFailure | null,
   })
-  let epoch = 0, navigation = 0, disposed = false
+  // A new checkout owns a fresh editor even if the host reuses its draft keys.
+  const epoch = ref(0)
+  let navigation = 0, disposed = false
   let feedback = 0
+  // Keep the clicked version until a lost prepare response is reconciled, even after later edits.
+  let unconfirmedPrepare: SavePayload | null = null
+  // The last acknowledged draft can differ from both the open view and live input.
+  let persistedContent = ''
+  function rememberDraft(generation: number, content: string) {
+    state.persistedGeneration = generation
+    persistedContent = content
+  }
   let timer: ReturnType<typeof setTimeout> | undefined
   let tail: Promise<unknown> = Promise.resolve()
   function enqueue<T>(action: () => Promise<T>): Promise<T> {
@@ -26,35 +138,52 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   }
   function capture(): Capture | null {
     const draft = state.view?.draft
-    return draft ? { epoch, id: draft.id, session: draft.edit_session, generation: state.generation, content: state.content } : null
+    return draft ? { epoch: epoch.value, id: draft.id, session: draft.edit_session, path: draft.path, generation: state.generation, content: state.content } : null
   }
   function current(c: Capture): boolean {
     const view = state.view
-    return !disposed && Boolean(view && c.epoch === epoch && c.id === view.draft.id && c.session === view.draft.edit_session)
+    return !disposed && Boolean(view && c.epoch === epoch.value && c.id === view.draft.id && c.session === view.draft.edit_session)
+  }
+  // A draft receipt confirms the captured edit only. Navigation can outlive that edit.
+  function requireUnchanged(c: Capture | null) {
+    if (state.composing) throw new Error('INPUT_COMPOSITION_ACTIVE')
+    if (!c && !state.view) return
+    if (!c || !current(c) || state.generation !== c.generation || state.content !== c.content) {
+      throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
+    }
   }
   function clearError() { state.error = ''; feedback++ }
   function reportError(code: string) { state.error = code; feedback++ }
   function fail(c: Capture, error: unknown) { if (current(c)) reportError(errorCode(error)) }
   function stopTimer() { if (timer) { clearTimeout(timer); timer = undefined } }
-  function applyView(view: DraftView) {
-    epoch++
+  function applyView(response: DraftView) {
+    const view = { ...response, draft: { ...response.draft }, pending_save: response.pending_save && { ...response.pending_save } }
+    epoch.value++
+    unconfirmedPrepare = null
     state.view = view; state.content = view.draft.content; state.generation = view.draft.generation
-    state.persistedGeneration = view.draft.generation; state.savedGeneration = view.draft.saved_generation
+    rememberDraft(view.draft.generation, view.draft.content)
+    state.savedGeneration = view.draft.saved_generation
     state.pendingSave = view.pending_save; state.unknownSave = Boolean(view.pending_save)
+    state.saveRefreshError = null
     clearError(); state.composing = false
   }
-  async function persist(c: Capture): Promise<Draft> {
-    const owner = feedback
-    if (current(c)) state.persisting = true
+  async function persist(c: Capture, owner: number) {
+    if (!current(c)) throw new Error('DRAFT_SESSION_CHANGED')
+    state.persisting = true
     try {
       const result = await rpc<Draft>({ kind: 'persist_draft', draft_id: c.id, edit_session: c.session, generation: c.generation, content: c.content })
+      if (!result || result.id !== c.id || result.edit_session !== c.session || result.path !== c.path
+        || result.generation !== c.generation || result.content !== c.content) {
+        throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
+      }
       if (current(c)) {
-        state.persistedGeneration = Math.max(state.persistedGeneration, result.generation)
+        if (c.generation >= state.persistedGeneration) rememberDraft(c.generation, c.content)
         if (state.error && feedback === owner) clearError()
       }
-      return result
-    } catch (error) { fail(c, error); throw error }
-    finally { if (current(c)) state.persisting = false }
+    } catch (error) {
+      if (feedback === owner || !state.error) fail(c, error)
+      throw error
+    } finally { if (current(c)) state.persisting = false }
   }
   function schedule() {
     stopTimer()
@@ -70,135 +199,295 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     if (state.composing) throw new Error('INPUT_COMPOSITION_ACTIVE')
     const c = capture()
     if (!c) return
+    const owner = feedback
     await enqueue(async () => {
       if (current(c) && c.generation <= state.persistedGeneration) return
-      await persist(c)
+      await persist(c, owner)
     })
   }
-  async function open(action: () => Promise<DraftView>) {
-    const request = ++navigation
+  async function open(target: Checkout, review?: DraftReview, rescueCopy = false) {
+    const request = ++navigation, previous = capture(), owner = feedback
+    const currentRequest = () => !disposed && request === navigation && (!review || review.active())
     state.loading = true
     try {
-      await flush()
-      const view = await enqueue(action)
-      if (!disposed && request === navigation) applyView(view)
+      try { await flush() } catch (error) {
+        // Only an explicit rescue copy may preserve RAM input after losing the original lease.
+        if (!rescueCopy || target.kind !== 'create_draft' || target.content === undefined
+          || !['DRAFT_SESSION_CHANGED', 'DRAFT_NOT_FOUND'].includes(errorCode(error))) throw error
+      }
+      const view = await enqueue(async () => {
+        if (!currentRequest()) return
+        requireUnchanged(previous)
+        return rpc<DraftView>({ ...target })
+      })
+      if (currentRequest()) {
+        if (!view) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+        requireUnchanged(previous)
+        review?.validate?.(view)
+        requireCheckout(target, view, previous)
+        applyView(view)
+      }
     } catch (error) {
-      if (!disposed && request === navigation) reportError(errorCode(error))
+      if (currentRequest() && (feedback === owner || !state.error)) reportError(errorCode(error))
       throw error
     } finally { if (!disposed && request === navigation) state.loading = false }
   }
-  async function refresh(c: Capture) {
+  function matchesPending(draft: Draft, pending: SaveIntent | null) {
+    const original = state.pendingSave
+    if (pending === null) {
+      // A definite rejection may remove the intent without advancing the saved version.
+      return !original || !state.unknownSave || draft.saved_generation === original.generation
+    }
+    if (!belongsToDraft(draft, pending)) return false
+    // A lost prepare response can leave the editor without an operation ID.
+    if (!original) return state.unknownSave && !!unconfirmedPrepare && matchesSave(pending, unconfirmedPrepare)
+    return pending.operation_id === original.operation_id && matchesSave(pending, original)
+  }
+  async function refresh(c: Capture, source: 'status' | 'image' | 'cancel-image' = 'status') {
     const result = await rpc<DraftView>({ kind: 'draft_status', draft_id: c.id })
     if (!current(c)) return
-    if (result.draft.edit_session !== c.session) throw new Error('DRAFT_SESSION_CHANGED')
-    // Never copy server text over newer in-memory input.
+    const draft = result?.draft, fileId = state.view?.draft.file_id
+    if (!draft || draft.edit_session !== c.session) throw new Error('DRAFT_SESSION_CHANGED')
+    // A status read may confirm the captured text, never typing that happened during the read.
+    const matchesText = draft.generation === state.persistedGeneration
+      ? draft.content === persistedContent
+      : draft.generation > state.persistedGeneration && draft.generation === c.generation && draft.content === c.content
+    if (draft.id !== c.id || draft.path !== c.path || (fileId !== null && draft.file_id !== fileId)
+      || !matchesText || (source === 'image' && draft.generation !== c.generation)
+      || !Number.isSafeInteger(draft.saved_generation)
+      || (draft.saved_generation !== state.savedGeneration && draft.saved_generation !== state.pendingSave?.generation)
+      || draft.saved_generation < state.savedGeneration || draft.saved_generation > draft.generation
+      || !matchesPending(draft, result.pending_save)) throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
+    // Image completion never saves the file or changes its identity. A cancellation
+    // cannot acknowledge edits that have not received a draft write receipt.
+    if (source !== 'status' && (draft.file_id !== fileId || draft.base_hash !== state.view?.draft.base_hash
+      || draft.saved_generation !== state.savedGeneration || result.pending_image !== null
+      || result.pending_mutation !== null || result.pending_save !== null
+      || (source === 'cancel-image' && draft.generation !== state.persistedGeneration))) {
+      throw new Error('MOBILE_IMAGE_NOT_CONFIRMED')
+    }
     state.view = result
-    state.persistedGeneration = Math.max(state.persistedGeneration, result.draft.generation)
+    rememberDraft(draft.generation, draft.content)
+    if (source !== 'status') return
+    unconfirmedPrepare = null
     state.savedGeneration = result.draft.saved_generation
     state.pendingSave = result.pending_save; state.unknownSave = Boolean(result.pending_save)
+    state.saveRefreshError = null
+  }
+  // The operation and the subsequent status read have independent outcomes.
+  // An RPC error alone cannot tell us whether the host retained a prepared intent.
+  async function refreshAfterSave(c: Capture, outcome: SaveRefreshFailure['outcome'], reason = '') {
+    try {
+      await refresh(c)
+    } catch (error) {
+      if (current(c)) state.saveRefreshError = { outcome, reason, code: errorCode(error) }
+      if (outcome === 'rejected' || outcome === 'cancelled') throw error
+    }
+  }
+  function saveBusy() { return state.loading || state.saving || state.checkingSave }
+  function saveUnsettled() {
+    return saveBusy() || state.unknownSave || Boolean(state.pendingSave || state.saveRefreshError)
   }
   async function save() {
     if (state.composing) throw new Error('INPUT_COMPOSITION_ACTIVE')
     const c = capture()
-    if (!c || state.saving) return
-    if (state.pendingSave) throw new Error('PENDING_SAVE_REQUIRES_REVIEW')
+    if (!c || saveBusy() || state.saveRefreshError) return
+    if (state.pendingSave || state.unknownSave) throw new Error('PENDING_SAVE_REQUIRES_REVIEW')
     if (state.generation === state.savedGeneration && state.view?.draft.file_id) return
     stopTimer(); state.saving = true; clearError()
+    const owner = feedback
     return enqueue(async () => {
-      let phase: 'persist' | 'prepare' | 'apply' | 'refresh' = 'persist'
+      let phase: 'persist' | 'prepare' | 'apply' = 'persist'
       try {
-        await persist(c)
+        await persist(c, owner)
+        const draft = state.view?.draft
+        if (!draft || !current(c)) throw new Error('DRAFT_SESSION_CHANGED')
+        const frozen = { draft_id: c.id, file_id: draft.file_id, path: c.path, expected: draft.base_hash,
+          generation: c.generation, content: c.content }
         phase = 'prepare'
-        let intent = await rpc<SaveIntent>({ kind: 'prepare_save', draft_id: c.id, edit_session: c.session, generation: c.generation })
-        if (current(c)) state.pendingSave = intent
-        phase = 'apply'
-        if (intent.state !== 'committed') intent = await rpc<SaveIntent>({ kind: 'apply_save', operation_id: intent.operation_id })
-        if (intent.state !== 'committed') throw new Error('MOBILE_SAVE_NOT_CONFIRMED')
-        if (current(c)) { state.savedGeneration = intent.generation; state.pendingSave = null; state.unknownSave = false }
-        phase = 'refresh'
-        await refresh(c)
-      } catch (error) {
-        if (current(c)) {
-          reportError(errorCode(error))
-          if (phase === 'apply' || phase === 'prepare') state.unknownSave = !knownRejection.has(state.error)
+        unconfirmedPrepare = frozen
+        const intent = await rpc<SaveIntent>({ kind: 'prepare_save', draft_id: c.id, edit_session: c.session, generation: c.generation })
+        requireSaveReceipt(intent, frozen, ['prepared', 'committed'])
+        if (!current(c)) return
+        unconfirmedPrepare = null
+        if (intent.state === 'prepared') {
+          const id = intent.operation_id
+          state.pendingSave = { ...intent }
+          if (intent.error !== null) throw new Error('PENDING_SAVE_REQUIRES_REVIEW')
+          phase = 'apply'
+          const result = await rpc<SaveIntent>({ kind: 'apply_save', operation_id: id })
+          requireSaveReceipt(result, frozen, ['committed'], id)
+          if (!current(c)) return
         }
-        if (phase === 'apply' && knownRejection.has(errorCode(error))) await refresh(c).catch(() => undefined)
+        state.savedGeneration = c.generation; state.pendingSave = null; state.unknownSave = false
+        await refreshAfterSave(c, 'committed')
+      } catch (error) {
+        if (current(c) && phase !== 'persist') {
+          const code = errorCode(error)
+          if (feedback === owner || !state.error) reportError(code)
+          state.unknownSave = !knownRejection.has(code)
+          if (!state.unknownSave) unconfirmedPrepare = null
+        }
+        if (current(c) && phase === 'apply' && knownRejection.has(errorCode(error))) {
+          await refreshAfterSave(c, 'unconfirmed', errorCode(error))
+        }
         throw error
       } finally { if (current(c)) state.saving = false }
     })
   }
   async function checkResult() {
-    const c = capture(); if (!c) return
+    const c = capture(); if (!c || saveBusy()) return
+    // Block overlapping decisions before enqueueing the read, without blocking typing or draft writes.
+    state.checkingSave = true
+    const owner = feedback
     return enqueue(async () => {
-      const owner = feedback
-      try { await refresh(c); if (current(c) && feedback === owner) clearError() }
-      catch (error) { fail(c, error); throw error }
+      const recoveringSavedView = state.saveRefreshError
+      try {
+        if (!current(c)) return
+        await refresh(c)
+        if (!current(c)) return
+        if (recoveringSavedView) {
+          if (recoveringSavedView.reason && !state.error && !state.pendingSave) reportError(recoveringSavedView.reason)
+        } else if (feedback === owner) clearError()
+      } catch (error) {
+        if (current(c) && recoveringSavedView) state.saveRefreshError = { ...recoveringSavedView, code: errorCode(error) }
+        else if (feedback === owner || !state.error) fail(c, error)
+        throw error
+      } finally { state.checkingSave = false }
     })
   }
   async function acceptImage(intent: ImageIntent, updateEditor: () => boolean) {
     const c = capture()
-    if (!c || c.id !== intent.draft_id || intent.state !== 'committed') throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
+    if (!c || c.id !== intent.draft_id || c.path !== intent.path) throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
+    if (intent.state === 'cancelled') return enqueue(() => refresh(c, 'cancel-image'))
+    if (intent.state !== 'committed') throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
     if (state.content !== intent.content_after || state.generation !== intent.generation + 1) {
       if (state.content !== intent.content_before || state.generation !== intent.generation || !updateEditor()) throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
     }
+    const inserted = capture()
+    if (!inserted || !current(c) || inserted.generation !== intent.generation + 1 || inserted.content !== intent.content_after) {
+      throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
+    }
     stopTimer()
-    await enqueue(() => refresh(c))
+    await enqueue(() => refresh(inserted, 'image'))
   }
   async function original(action: 'apply_save' | 'cancel_save') {
-    const c = capture(), id = state.pendingSave?.operation_id
-    if (!c || !id || state.saving) return
+    const c = capture(), pending = state.pendingSave
+    if (!c || !pending || saveBusy() || state.saveRefreshError) return
+    const frozen = { ...pending }, id = frozen.operation_id
     state.saving = true; clearError()
+    const owner = feedback
     return enqueue(async () => {
+      let receivedResult = false
       try {
-        // Always observe the original before an explicit original-content retry/cancel.
+        if (!current(c) || state.pendingSave?.operation_id !== id) return
+        const draft = state.view!.draft
+        if (frozen.draft_id !== c.id || frozen.path !== c.path || frozen.file_id !== draft.file_id
+          || frozen.expected !== draft.base_hash || typeof id !== 'string' || !id.trim()
+          || frozen.state !== 'prepared') throw new Error('MOBILE_SAVE_NOT_CONFIRMED')
         let result = await rpc<SaveIntent>({ kind: 'observe_save', operation_id: id })
-        if (result.state !== 'committed') result = await rpc<SaveIntent>({ kind: action, operation_id: id })
-        if (current(c)) {
-          state.pendingSave = result.state === 'prepared' ? result : null
-          state.unknownSave = result.state === 'prepared'
-          if (result.state === 'committed') state.savedGeneration = result.generation
+        requireSaveReceipt(result, frozen, ['prepared', 'committed', 'cancelled', 'rejected'], id)
+        if (!current(c)) return
+        if (result.state === 'prepared' || result.state === 'committed') {
+          const persisted = { ...draft, generation: state.persistedGeneration, content: persistedContent }
+          if (!matchesPending(persisted, frozen)) throw new Error('MOBILE_SAVE_NOT_CONFIRMED')
         }
-        await refresh(c)
+        if (result.state === 'prepared') {
+          result = await rpc<SaveIntent>({ kind: action, operation_id: id })
+          requireSaveReceipt(result, frozen, action === 'apply_save' ? ['committed'] : ['cancelled', 'committed', 'rejected'], id)
+          if (!current(c)) return
+        }
+        receivedResult = true
+        state.pendingSave = null
+        state.unknownSave = false
+        if (result.state === 'committed') state.savedGeneration = frozen.generation
+        if (result.state === 'rejected') {
+          const reason = result.error ?? 'SAVE_REQUIRES_REVIEW'
+          await refreshAfterSave(c, 'rejected', reason)
+          if (current(c) && (feedback === owner || !state.error)) reportError(reason)
+        } else {
+          await refreshAfterSave(c, result.state === 'committed' ? 'committed' : 'cancelled')
+        }
       } catch (error) {
-        fail(c, error)
-        if (current(c)) state.unknownSave = !knownRejection.has(errorCode(error))
-        if (knownRejection.has(errorCode(error))) await refresh(c).catch(() => undefined)
+        if (!receivedResult) {
+          if (feedback === owner || !state.error) fail(c, error)
+          const rejected = knownRejection.has(errorCode(error))
+          if (current(c)) state.unknownSave = !rejected
+          if (current(c) && rejected) await refreshAfterSave(c, 'unconfirmed', errorCode(error))
+        }
         throw error
       }
       finally { if (current(c)) state.saving = false }
     })
   }
   async function close() {
+    const previous = capture()
     await flush()
-    navigation++; epoch++; state.view = null; state.content = ''; clearError()
+    requireUnchanged(previous)
+    clearView()
   }
-  async function closeAfterDiscard(id: string) {
-    stopTimer(); await tail
-    if (state.view?.draft.id !== id) return
-    navigation++; epoch++; state.view = null; state.content = ''; clearError()
+  function clearView() {
+    stopTimer()
+    unconfirmedPrepare = null
+    navigation++; epoch.value++; state.loading = false; state.view = null; state.content = ''; persistedContent = ''; clearError()
   }
-  async function copy(path: string) {
+  function reviewDiscard() {
+    const c = capture(), draft = state.view?.draft
+    if (!c || !draft) return
+    const revision = navigation, saved = state.savedGeneration, base = draft.base_hash, file = draft.file_id
+    let consumed = false
+    return async (active: () => boolean) => {
+      if (consumed) throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
+      consumed = true
+      function checkReview() {
+        requireUnchanged(c)
+        if (!active() || navigation !== revision || saveBusy() || state.saveRefreshError
+          || state.savedGeneration !== saved || state.view?.draft.base_hash !== base || state.view?.draft.file_id !== file) {
+          throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
+        }
+        if (state.pendingSave || state.unknownSave) throw new Error('PENDING_SAVE_REQUIRES_REVIEW')
+      }
+      // Serialize with writes already in flight. Do not flush text just to discard it.
+      await enqueue(async () => {
+        checkReview()
+        const status = await rpc<DraftView>({ kind: 'draft_status', draft_id: c.id })
+        checkReview()
+        const stored = status?.draft
+        if (!stored || stored.id !== c.id || stored.edit_session !== c.session || stored.path !== c.path
+          || stored.file_id !== file || stored.base_hash !== base || stored.saved_generation !== saved
+          || stored.generation !== state.persistedGeneration || stored.content !== persistedContent) {
+          throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
+        }
+        if (status.pending_save !== null) throw new Error('PENDING_SAVE_REQUIRES_REVIEW')
+        if (status.pending_image !== null) throw new Error('PENDING_IMAGE_REQUIRES_REVIEW')
+        if (status.pending_mutation !== null) throw new Error('OPERATION_RECOVERY_REQUIRED')
+        const generation = stored.generation
+        const receipt = await rpc<{ discarded: boolean; draft_id: string; edit_session: string; generation: number }>({
+          kind: 'discard_draft', draft_id: c.id, edit_session: c.session, generation,
+          saved_generation: saved, path: c.path, file_id: file, base_hash: base,
+        })
+        checkReview()
+        if (receipt?.discarded !== true || receipt.draft_id !== c.id || receipt.edit_session !== c.session
+          || receipt.generation !== generation) throw new Error('MOBILE_DISCARD_NOT_CONFIRMED')
+        clearView()
+      })
+    }
+  }
+  async function copy(path: string, active?: () => boolean) {
     const c = capture(); if (!c) return
     if (state.composing) throw new Error('INPUT_COMPOSITION_ACTIVE')
-    stopTimer()
-    // The user explicitly asked for a new copy. Preserve RAM text even when the old lease is invalid.
-    const request = ++navigation
-    state.loading = true
-    try {
-      await flush().catch(error => {
-        if (!['DRAFT_SESSION_CHANGED', 'DRAFT_NOT_FOUND'].includes(errorCode(error))) throw error
-      })
-      const view = await enqueue(() => rpc<DraftView>({ kind: 'create_draft', path, content: c.content }))
-      if (current(c) && request === navigation) applyView(view)
-    } catch (error) { fail(c, error); throw error }
-    finally { if (!disposed && request === navigation) state.loading = false }
+    const content = /\.canvas$/i.test(c.path)
+      ? c.content
+      : rebaseImportedImages(c.content, c.path, path) ?? c.content
+    await open({ kind: 'create_draft', path, content }, active && { active }, true)
   }
-  function dispose() { disposed = true; navigation++; epoch++; stopTimer() }
+  function dispose() { disposed = true; navigation++; epoch.value++; stopTimer() }
   return {
-    state, edit, flush, save, checkResult, acceptImage, close, closeAfterDiscard, copy, dispose, clearError, reportError,
-    openNote: (file_id: string) => open(() => rpc<DraftView>({ kind: 'open_note', file_id })),
-    openDraft: (draft_id: string) => open(() => rpc<DraftView>({ kind: 'open_draft', draft_id })),
-    create: (path: string, content?: string) => open(() => rpc<DraftView>({ kind: 'create_draft', path, ...(content === undefined ? {} : { content }) })),
+    get viewEpoch() { return epoch.value },
+    state, edit, flush, save, saveBusy, saveUnsettled, checkResult, acceptImage, close, reviewDiscard, copy, dispose, clearError, reportError,
+    openNote: (file_id: string, review?: DraftReview) => open({ kind: 'open_note', file_id }, review),
+    openDraft: (draft_id: string, review?: DraftReview) => open({ kind: 'open_draft', draft_id }, review),
+    create: (path: string, content?: string, active?: () => boolean) => open({ kind: 'create_draft', path, ...(content === undefined ? {} : { content }) }, active && { active }),
     retryOriginal: () => original('apply_save'), cancelOriginal: () => original('cancel_save'),
     compositionStart: () => { state.composing = true; stopTimer() },
     compositionEnd: () => { state.composing = false; schedule() },

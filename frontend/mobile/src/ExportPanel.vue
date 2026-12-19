@@ -6,14 +6,18 @@ import { errorText, text, type Language } from './locale'
 import type { ExportDelivery, ExportReceipt, Page } from './types'
 const props = defineProps<{ language: Language }>()
 const emit = defineEmits<{ close: []; language: [value: Language] }>()
+const pageSize = 20
 const copy = computed(() => text(props.language)), page = ref<Page<ExportReceipt>>({items:[],total:0}), offset = ref(0)
 const snapshot = ref<ExportReceipt | null>(null), delivery = ref<ExportDelivery | null>(null)
 const busy = ref(false), error = ref(''), checking = ref(false)
 let disposed = false, revision = 0
 const number = (value: number) => new Intl.NumberFormat(props.language).format(value)
 const date = (value: number) => new Intl.DateTimeFormat(props.language,{dateStyle:'medium',timeStyle:'short'}).format(new Date(value))
-async function load() {
-  page.value = await mobileRequest<Page<ExportReceipt>>({kind:'list_exports',offset:offset.value,limit:20})
+async function load(requestedOffset = offset.value) {
+  const result = await mobileRequest<Page<ExportReceipt>>({ kind: 'list_exports', offset: requestedOffset, limit: pageSize })
+  if (disposed) return
+  page.value = result
+  offset.value = requestedOffset
 }
 async function perform(action: (current: () => boolean) => Promise<void>) {
   if (busy.value) return
@@ -22,20 +26,27 @@ async function perform(action: (current: () => boolean) => Promise<void>) {
   try { await action(current) } catch (cause) { if (current()) error.value = errorCode(cause) }
   finally { if (current()) busy.value = false }
 }
+function clearSnapshot() {
+  snapshot.value = null
+  delivery.value = null
+  checking.value = false
+}
 async function select(value: ExportReceipt) {
   await perform(async current => {
+    clearSnapshot()
     const original = await mobileRequest<ExportReceipt>({kind:'export_status',ticket:value.ticket})
     if (!current()) return
-    snapshot.value = original;delivery.value = null;checking.value = true
+    snapshot.value = original;checking.value = true
     const result = await mobileExportDelivery(original.ticket)
     if (current()) { delivery.value=result;checking.value=false }
   })
 }
 async function freeze() {
   await perform(async current => {
+    clearSnapshot()
     try {
       const result=await mobileRequest<ExportReceipt>({kind:'prepare_export'})
-      if (current()) { snapshot.value=result;delivery.value={ticket:result.ticket,state:'not_started'};checking.value=false }
+      if (current()) { snapshot.value=result;delivery.value={ticket:result.ticket,state:'not_started'} }
     } catch (cause) {
       // A lost preparation reply is recovered from the original sealed tickets, never auto-prepared again.
       await load();throw cause
@@ -51,17 +62,24 @@ async function check() {
   })
 }
 async function save() {
-  const original=snapshot.value;if (!original || checking.value) return
+  const original = snapshot.value, reviewed = delivery.value
+  if (!original || !reviewed || checking.value) return
   await perform(async current => {
-    // Preserve an unknown original before asking for an explicitly new destination.
-    const observed=await mobileExportDelivery(original.ticket,delivery.value?.delivery_id)
+    const observed = await mobileExportDelivery(original.ticket, reviewed.delivery_id)
     if (!current()) return
-    delivery.value=observed
-    const result=await mobileSaveExport(original.ticket)
-    if (current()) delivery.value=result
+    delivery.value = observed
+    if (observed.state !== reviewed.state || observed.delivery_id !== reviewed.delivery_id) return
+
+    // Until the picker replies, a result check must look up this ticket's latest attempt.
+    checking.value = true
+    delivery.value = null
+    const result = await mobileSaveExport(original.ticket)
+    if (current()) { delivery.value = result; checking.value = false }
   })
 }
-async function turn(delta: number) { await perform(async () => { offset.value=Math.max(0,offset.value+20*delta);await load() }) }
+async function turn(delta: number) {
+  await perform(() => load(Math.max(0, offset.value + pageSize * delta)))
+}
 onMounted(() => { void perform(async () => { await load() }) })
 onBeforeUnmount(() => { disposed=true;revision++ })
 defineExpose({ handleBack() { if (!busy.value) emit('close'); return true } })
@@ -90,7 +108,7 @@ defineExpose({ handleBack() { if (!busy.value) emit('close'); return true } })
       <h3>{{ copy.preparedExports }}</h3>
       <button v-for="value in page.items" :key="value.ticket" class="note-row" :disabled="busy" @click="select(value)"><strong>{{ value.filename }}</strong><span>{{ number(value.file_count) }} · {{ number(value.size) }} B</span><code>{{ value.sha256 }}</code></button>
       <p v-if="!busy && !page.total">{{ copy.noExports }}</p>
-      <nav v-if="page.total>20" class="pagination"><button class="quiet" :disabled="busy || offset===0" @click="turn(-1)">{{ copy.previous }}</button><span>{{ number(offset+1) }} / {{ number(page.total) }}</span><button class="quiet" :disabled="busy || offset+20>=page.total" @click="turn(1)">{{ copy.next }}</button></nav>
+      <nav v-if="page.total > pageSize" class="pagination"><button class="quiet" :disabled="busy || offset===0" @click="turn(-1)">{{ copy.previous }}</button><span>{{ number(offset+1) }} / {{ number(page.total) }}</span><button class="quiet" :disabled="busy || offset + pageSize >= page.total" @click="turn(1)">{{ copy.next }}</button></nav>
     </section>
   </div>
 </template>

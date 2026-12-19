@@ -33,13 +33,25 @@ pub mod handwriting;
 pub mod mobile_drafts;
 pub mod mobile_export;
 #[cfg(feature = "sync-http")]
+pub mod mobile_sync_activity;
+#[cfg(feature = "sync-http")]
+pub mod mobile_sync_association;
+#[cfg(feature = "sync-http")]
 pub mod mobile_sync_auth;
 #[cfg(feature = "sync-http")]
+pub mod mobile_sync_binding;
+#[cfg(feature = "sync-http")]
 pub mod mobile_sync_commands;
+#[cfg(feature = "sync-http")]
+pub mod mobile_sync_cycle;
 #[cfg(feature = "sync-http")]
 pub mod mobile_sync_foreground;
 #[cfg(feature = "sync-http")]
 pub mod mobile_sync_session;
+#[cfg(feature = "sync-http")]
+mod mobile_sync_transfer;
+#[cfg(feature = "sync-http")]
+pub mod mobile_sync_vaults;
 pub mod mobile_workspace;
 #[cfg(feature = "sync-http")]
 pub mod native_ai;
@@ -59,6 +71,8 @@ pub mod sync_auth;
 pub mod sync_capabilities;
 #[cfg(feature = "sync-http")]
 pub mod sync_client;
+#[cfg(feature = "sync-http")]
+pub mod sync_cycle;
 pub mod sync_discovery;
 #[cfg(feature = "sync-e2ee-prototype")]
 pub mod sync_e2ee_prototype;
@@ -66,14 +80,19 @@ pub mod sync_inbox;
 pub mod sync_initial;
 pub mod sync_progress;
 pub mod sync_resolution;
+#[cfg(test)]
+mod sync_resolution_checked_tests;
 pub mod sync_review;
 #[cfg(test)]
 mod sync_review_tests;
 pub mod sync_state;
 #[cfg(feature = "sync-http")]
 pub mod sync_tls;
+#[cfg(feature = "sync-http")]
+mod sync_transfer_io;
 pub mod workspace;
 pub mod workspace_broker;
+mod workspace_commit;
 
 pub mod sync_retry;
 

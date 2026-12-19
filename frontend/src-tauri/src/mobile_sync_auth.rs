@@ -197,6 +197,36 @@ pub struct Auth<S: SecretStore> {
     journal: Journal,
     store: S,
 }
+
+/// Created only after the selected native record and session have been checked.
+/// It cannot be constructed from a WebView request or deserialized metadata.
+pub struct AuthenticatedDevice {
+    scope: Scope,
+    device: String,
+    selection: Selection,
+    lease: Lease,
+}
+impl AuthenticatedDevice {
+    pub(crate) fn scope(&self) -> &Scope {
+        &self.scope
+    }
+    pub(crate) fn device(&self) -> &str {
+        &self.device
+    }
+    pub(crate) fn selection(&self) -> &Selection {
+        &self.selection
+    }
+    pub fn workspace(
+        self,
+        engine: std::sync::Arc<std::sync::Mutex<Option<crate::mobile_workspace::MobileWorkspace>>>,
+    ) -> crate::mobile_sync_foreground::ScopedWorkspace {
+        crate::mobile_sync_foreground::ScopedWorkspace::authenticated(
+            engine,
+            self.lease.clone(),
+            self,
+        )
+    }
+}
 impl<S: SecretStore> Auth<S> {
     pub fn open(private_root: &Path, store: S) -> Result<Self> {
         Ok(Self {
@@ -326,7 +356,28 @@ impl<S: SecretStore> Auth<S> {
         F: FnOnce(SyncClient) -> Fut + Send,
         Fut: Future<Output = Result<T>> + Send,
     {
-        let client = lease.with_current(|| {
+        self.authorized_device(
+            lease,
+            scope,
+            expected_operation,
+            now,
+            move |client, _device| action(client),
+        )
+        .await
+    }
+    pub async fn authorized_device<T: Send, F, Fut>(
+        &mut self,
+        lease: &Lease,
+        scope: &Scope,
+        expected_operation: &str,
+        now: u64,
+        action: F,
+    ) -> Result<T>
+    where
+        F: FnOnce(SyncClient, AuthenticatedDevice) -> Fut + Send,
+        Fut: Future<Output = Result<T>> + Send,
+    {
+        let (client, device) = lease.with_current(|| {
             let intent = self
                 .journal
                 .current(scope)?
@@ -335,6 +386,10 @@ impl<S: SecretStore> Auth<S> {
                 })
                 .ok_or_else(|| SyncError::new("SYNC_AUTH_RECONCILIATION_REQUIRED"))?;
             self.journal.require_selected(&intent)?;
+            let selection = self
+                .journal
+                .selection()?
+                .ok_or_else(|| SyncError::new("SYNC_AUTH_SELECTION_CHANGED"))?;
             let record = self
                 .load(&intent)?
                 .ok_or_else(|| SyncError::new("SYNC_LOGIN_REQUIRED"))?;
@@ -347,13 +402,23 @@ impl<S: SecretStore> Auth<S> {
             if record.expires_at <= now {
                 return Err(SyncError::new("SYNC_SESSION_EXPIRED"));
             }
-            SyncClient::new(
+            let client = SyncClient::new(
                 scope.endpoint(),
                 Zeroizing::new(record.session.access_token.clone()),
                 false,
-            )
+            )?
+            .with_foreground(lease.clone());
+            Ok((
+                client,
+                AuthenticatedDevice {
+                    scope: scope.clone(),
+                    device: record.session.device_id.clone(),
+                    selection,
+                    lease: lease.clone(),
+                },
+            ))
         })?;
-        lease.guard(action(client)).await
+        lease.guard(action(client, device)).await
     }
     fn accept(&mut self, lease: &Lease, id: &str, reply: Reply, now: u64) -> Result<State> {
         lease.with_current(|| {
@@ -1721,6 +1786,1286 @@ mod tests {
             })
             .await;
         assert_eq!(late.err().unwrap().code, "SYNC_FOREGROUND_CHANGED");
+    }
+
+    #[tokio::test]
+    async fn native_initial_preview_uses_the_original_device_scope_and_refuses_other_vaults_or_stale_leases(
+    ) {
+        use crate::sync_client::WorkspaceAccess;
+        let root = tempfile::tempdir().unwrap();
+        let remote = Remote::default();
+        remote
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(reply("device-a", "first")));
+        let (foreground, lease) = lease();
+        let scope = scope();
+        let operation = id();
+        let mut auth = Auth::open(root.path(), MemoryStore::default()).unwrap();
+        auth.login(&lease, login(&operation, &scope), &remote, 100)
+            .await
+            .unwrap();
+        let engine = Arc::new(Mutex::new(Some(
+            crate::mobile_workspace::MobileWorkspace::open(root.path()).unwrap(),
+        )));
+        let snapshot = crate::sync_initial::Snapshot {
+            boundary: 0,
+            items: vec![],
+        };
+        let (vault, fingerprint) = engine
+            .access(|ws| {
+                ws.write("original.md", "", b"original\r\n", "local")?;
+                Ok((
+                    ws.vault_id.clone(),
+                    ws.sync_preview(scope.endpoint(), "remote", scope.account(), &snapshot)?
+                        .fingerprint,
+                ))
+            })
+            .unwrap();
+        let owned = engine.clone();
+        let port = auth
+            .authorized_device(
+                &lease,
+                &scope,
+                &operation,
+                101,
+                move |_, device| async move { Ok(device.workspace(owned)) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            port.initial_preview(&vault, "remote", &snapshot)
+                .unwrap()
+                .fingerprint,
+            fingerprint
+        );
+        assert_eq!(
+            port.initial_preview("different-vault", "remote", &snapshot)
+                .err()
+                .unwrap()
+                .code,
+            "VAULT_CHANGED"
+        );
+        assert_eq!(
+            lease
+                .workspace(engine.clone())
+                .initial_preview(&vault, "remote", &snapshot)
+                .err()
+                .unwrap()
+                .code,
+            "SYNC_AUTH_RECONCILIATION_REQUIRED"
+        );
+        foreground.on_stop();
+        assert_eq!(
+            port.initial_preview(&vault, "remote", &snapshot)
+                .err()
+                .unwrap()
+                .code,
+            "SYNC_FOREGROUND_CHANGED"
+        );
+        engine
+            .access(|ws| {
+                assert!(ws.sync_binding()?.is_none());
+                assert_eq!(ws.read("original.md")?.content.as_bytes(), b"original\r\n");
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(remote.logins.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn native_initial_binding_refuses_stale_selection_and_resumes_its_original_after_background(
+    ) {
+        use crate::{mobile_sync_binding::Request, sync_client::WorkspaceAccess};
+        let root = tempfile::tempdir().unwrap();
+        let remote = Remote::default();
+        remote
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(reply("device-a", "first")));
+        let (foreground, lease) = lease();
+        let scope = scope();
+        let operation = id();
+        let mut auth = Auth::open(root.path(), MemoryStore::default()).unwrap();
+        auth.login(&lease, login(&operation, &scope), &remote, 100)
+            .await
+            .unwrap();
+        let engine = Arc::new(Mutex::new(Some(
+            crate::mobile_workspace::MobileWorkspace::open(root.path()).unwrap(),
+        )));
+        let snapshot = crate::sync_initial::Snapshot {
+            boundary: 0,
+            items: vec![],
+        };
+        let (vault, fingerprint) = engine
+            .access(|ws| {
+                ws.write("original.md", "", b"original\r\n", "local")?;
+                Ok((
+                    ws.vault_id.clone(),
+                    ws.sync_preview(scope.endpoint(), "remote", scope.account(), &snapshot)?
+                        .fingerprint,
+                ))
+            })
+            .unwrap();
+        let request = Request {
+            operation_id: id(),
+            local_vault: vault,
+            remote_vault: "remote".into(),
+            selection: auth.selection(&lease).unwrap().unwrap(),
+            preview_fingerprint: fingerprint,
+        };
+        let owned = engine.clone();
+        let port = auth
+            .authorized_device(
+                &lease,
+                &scope,
+                &operation,
+                101,
+                move |_, device| async move { Ok(device.workspace(owned)) },
+            )
+            .await
+            .unwrap();
+        let mut wrong = request.clone();
+        wrong.selection.revision += 1;
+        assert_eq!(
+            port.begin_initial_binding(&wrong).err().unwrap().code,
+            "SYNC_AUTH_SELECTION_CHANGED"
+        );
+        assert!(port
+            .initial_binding_operation(&request.operation_id)
+            .unwrap()
+            .is_none());
+        let ticket = port
+            .begin_initial_binding(&request)
+            .unwrap()
+            .ticket
+            .unwrap();
+        auth.store.fail_read.store(true, Ordering::SeqCst);
+        assert_eq!(
+            crate::mobile_sync_binding::operation(
+                &mut auth,
+                &lease,
+                &request.selection,
+                &engine,
+                &request.operation_id
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .attempt_revision,
+            1
+        );
+        assert_eq!(
+            crate::mobile_sync_binding::pending(
+                &mut auth,
+                &lease,
+                &request.selection,
+                &engine,
+                None,
+                20
+            )
+            .await
+            .unwrap()
+            .items
+            .len(),
+            1
+        );
+        assert!(
+            auth.store.fail_read.swap(false, Ordering::SeqCst),
+            "Metadata recovery decrypted credentials"
+        );
+        foreground.on_stop();
+        assert_eq!(
+            port.commit_initial_binding(ticket, &snapshot)
+                .err()
+                .unwrap()
+                .code,
+            "SYNC_FOREGROUND_CHANGED"
+        );
+        assert!(engine.access(|ws| ws.sync_binding()).unwrap().is_none());
+        foreground.on_start();
+        let current = foreground.lease().unwrap();
+        let owned = engine.clone();
+        let port = auth
+            .authorized_device(
+                &current,
+                &scope,
+                &operation,
+                102,
+                move |_, device| async move { Ok(device.workspace(owned)) },
+            )
+            .await
+            .unwrap();
+        let original = port
+            .initial_binding_operation(&request.operation_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(original.attempt_revision, 1);
+        assert_eq!(
+            port.pending_initial_bindings(None, 20).unwrap().items.len(),
+            1
+        );
+        let resumed = port
+            .resume_initial_binding(&request, original.attempt_revision)
+            .unwrap()
+            .ticket
+            .unwrap();
+        let binding = port.commit_initial_binding(resumed, &snapshot).unwrap();
+        assert_eq!(
+            port.initial_binding_operation(&request.operation_id)
+                .unwrap()
+                .unwrap()
+                .binding
+                .unwrap()
+                .id,
+            binding.id
+        );
+        assert!(port
+            .begin_initial_binding(&request)
+            .unwrap()
+            .ticket
+            .is_none());
+        assert_eq!(
+            engine
+                .access(|ws| ws.read("original.md"))
+                .unwrap()
+                .content
+                .as_bytes(),
+            b"original\r\n"
+        );
+        assert_eq!(remote.logins.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn authenticated_device_port_is_bound_to_its_original_native_lease_and_issuing_device() {
+        use crate::sync_client::WorkspaceAccess;
+        let root = tempfile::tempdir().unwrap();
+        let store = MemoryStore::default();
+        let remote = Remote::default();
+        remote.replies.lock().unwrap().extend([
+            Ok(reply("device-a", "first")),
+            Ok(reply("device-b", "second")),
+        ]);
+        let (foreground, lease) = lease();
+        let scope = scope();
+        let first = id();
+        let second = id();
+        let mut auth = Auth::open(root.path(), store).unwrap();
+        auth.login(&lease, login(&first, &scope), &remote, 100)
+            .await
+            .unwrap();
+        let engine = Arc::new(Mutex::new(Some(
+            crate::mobile_workspace::MobileWorkspace::open(root.path()).unwrap(),
+        )));
+        let (binding, job) = engine
+            .access(|ws| {
+                ws.write("original.md", "", b"retained-original", "local")?;
+                let binding =
+                    ws.sync_bind_empty(scope.endpoint(), "owned-vault", scope.account())?;
+                let job = ws.sync_next(&binding.id)?.unwrap();
+                Ok((binding, job))
+            })
+            .unwrap();
+        let first_engine = engine.clone();
+        let original_port = auth
+            .authorized_device(&lease, &scope, &first, 101, move |_, device| async move {
+                Ok(device.workspace(first_engine))
+            })
+            .await
+            .unwrap();
+        original_port.start_attempt(&job).unwrap();
+        foreground.invalidate_identity();
+        let current = foreground.lease().unwrap();
+        let disconnect = id();
+        auth.local_disconnect(&current, existing(&disconnect, &first, &scope), 102)
+            .unwrap();
+        auth.login(&current, login(&second, &scope), &remote, 103)
+            .await
+            .unwrap();
+        assert_eq!(
+            original_port.start_attempt(&job).unwrap_err().code,
+            "SYNC_FOREGROUND_CHANGED"
+        );
+        let next_engine = engine.clone();
+        let next = auth
+            .authorized_device(
+                &current,
+                &scope,
+                &second,
+                104,
+                move |_, device| async move { Ok(device.workspace(next_engine)) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            next.start_attempt(&job).unwrap_err().code,
+            "SYNC_OPERATION_DEVICE_CHANGED"
+        );
+        assert_eq!(
+            engine.access(|ws| ws.sync_attempts(&binding.id)).unwrap()[0]["attempts"],
+            1
+        );
+        assert_eq!(
+            engine
+                .access(|ws| ws.sync_next(&binding.id))
+                .unwrap()
+                .unwrap()
+                .operation_id,
+            job.operation_id
+        );
+        assert_eq!(
+            engine.access(|ws| ws.read("original.md")).unwrap().content,
+            "retained-original"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_sync_discovery_uses_the_issuing_device_and_refuses_a_backgrounded_original() {
+        use crate::sync_client::WorkspaceAccess;
+        let root = tempfile::tempdir().unwrap();
+        let remote = Remote::default();
+        remote
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(reply("device-a", "first")));
+        let (foreground, lease) = lease();
+        let scope = scope();
+        let operation = id();
+        let mut auth = Auth::open(root.path(), MemoryStore::default()).unwrap();
+        auth.login(&lease, login(&operation, &scope), &remote, 100)
+            .await
+            .unwrap();
+        let engine = Arc::new(Mutex::new(Some(
+            crate::mobile_workspace::MobileWorkspace::open(root.path()).unwrap(),
+        )));
+        let binding = engine
+            .access(|ws| ws.sync_bind_empty(scope.endpoint(), "owned-vault", scope.account()))
+            .unwrap();
+        let owned = engine.clone();
+        let port = auth
+            .authorized_device(
+                &lease,
+                &scope,
+                &operation,
+                101,
+                move |_, device| async move { Ok(device.workspace(owned)) },
+            )
+            .await
+            .unwrap();
+        // The new file bypasses local save/index callbacks, like an external
+        // edit. Discovery must prepare and publish its actual original bytes.
+        let vault_root = engine
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .workspace
+            .root
+            .clone();
+        std::fs::write(vault_root.join("original.md"), b"owned original\r\n").unwrap();
+        assert_eq!(port.discover(&binding.id).await.unwrap(), 1);
+        let changes = engine.access(|ws| Ok(ws.db.total_changes())).unwrap();
+        foreground.on_stop();
+        assert_eq!(
+            port.discover(&binding.id).await.unwrap_err().code,
+            "SYNC_FOREGROUND_CHANGED"
+        );
+        assert_eq!(
+            engine.access(|ws| Ok(ws.db.total_changes())).unwrap(),
+            changes
+        );
+        assert_eq!(
+            std::fs::read(vault_root.join("original.md")).unwrap(),
+            b"owned original\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_sync_capture_preserves_original_queue_and_refuses_background_or_wrong_binding()
+    {
+        use crate::sync_client::WorkspaceAccess;
+        let root = tempfile::tempdir().unwrap();
+        let remote = Remote::default();
+        remote
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(reply("device-a", "first")));
+        let (foreground, lease) = lease();
+        let scope = scope();
+        let operation = id();
+        let mut auth = Auth::open(root.path(), MemoryStore::default()).unwrap();
+        auth.login(&lease, login(&operation, &scope), &remote, 100)
+            .await
+            .unwrap();
+        let engine = Arc::new(Mutex::new(Some(
+            crate::mobile_workspace::MobileWorkspace::open(root.path()).unwrap(),
+        )));
+        let binding = engine
+            .access(|ws| ws.sync_bind_download(scope.endpoint(), "owned-vault", scope.account()))
+            .unwrap();
+        let owned = engine.clone();
+        let port = auth
+            .authorized_device(
+                &lease,
+                &scope,
+                &operation,
+                101,
+                move |_, device| async move { Ok(device.workspace(owned)) },
+            )
+            .await
+            .unwrap();
+        let save = id();
+        engine
+            .access(|ws| {
+                ws.write_operation("original.md", "", b"owned original\r\n", "local", &save)
+            })
+            .unwrap();
+        let before = engine.access(|ws| Ok(ws.db.total_changes())).unwrap();
+        assert_eq!(
+            port.capture("different-original-binding")
+                .await
+                .unwrap_err()
+                .code,
+            "SYNC_AUTH_IDENTITY_CHANGED"
+        );
+        assert_eq!(
+            engine.access(|ws| Ok(ws.db.total_changes())).unwrap(),
+            before
+        );
+        port.capture(&binding.id).await.unwrap();
+        let job = engine
+            .access(|ws| ws.sync_next(&binding.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.operation_id, save);
+        assert!(job.base_revision.is_none());
+        assert!(engine
+            .access(|ws| ws.sync_attempts(&binding.id))
+            .unwrap()
+            .is_empty());
+        let later = id();
+        engine
+            .access(|ws| ws.write_operation("later.md", "", b"retained pending", "local", &later))
+            .unwrap();
+        let before = engine.access(|ws| Ok(ws.db.total_changes())).unwrap();
+        foreground.on_stop();
+        assert_eq!(
+            port.capture(&binding.id).await.unwrap_err().code,
+            "SYNC_FOREGROUND_CHANGED"
+        );
+        assert_eq!(
+            engine.access(|ws| Ok(ws.db.total_changes())).unwrap(),
+            before
+        );
+        engine
+            .access(|ws| {
+                let state: String = ws.db.query_row(
+                    "SELECT state FROM outbox WHERE operation_id=?1",
+                    [&later],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(state, "pending");
+                assert_eq!(ws.sync_binding()?.unwrap().cursor, 0);
+                assert_eq!(ws.read("original.md")?.content, "owned original\r\n");
+                assert_eq!(ws.read("later.md")?.content, "retained pending");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_sync_incoming_workers_use_original_binding_and_refuse_stopped_epochs() {
+        use crate::sync_client::WorkspaceAccess;
+        let root = tempfile::tempdir().unwrap();
+        let remote = Remote::default();
+        remote
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(reply("device-a", "first")));
+        let (foreground, lease) = lease();
+        let scope = scope();
+        let operation = id();
+        let mut auth = Auth::open(root.path(), MemoryStore::default()).unwrap();
+        auth.login(&lease, login(&operation, &scope), &remote, 100)
+            .await
+            .unwrap();
+        let engine = Arc::new(Mutex::new(Some(
+            crate::mobile_workspace::MobileWorkspace::open(root.path()).unwrap(),
+        )));
+        let binding = engine
+            .access(|ws| ws.sync_bind_download(scope.endpoint(), "owned-vault", scope.account()))
+            .unwrap();
+        let owned = engine.clone();
+        let port = auth
+            .authorized_device(
+                &lease,
+                &scope,
+                &operation,
+                101,
+                move |_, device| async move { Ok(device.workspace(owned)) },
+            )
+            .await
+            .unwrap();
+        let mut revision = crate::sync_inbox::RemoteRevision {
+            vault_id: "owned-vault".into(),
+            sequence: 1,
+            base_revision: 0,
+            file_id: id(),
+            path: "incoming.md".into(),
+            operation: "put".into(),
+            hash: Some(
+                engine
+                    .access(|ws| ws.sync_store_bytes(b"first original"))
+                    .unwrap(),
+            ),
+            size: 14,
+            operation_id: id(),
+        };
+        engine
+            .access(|ws| ws.sync_set_boundary(&binding.id, 1))
+            .unwrap();
+        let before = engine.access(|ws| Ok(ws.db.total_changes())).unwrap();
+        assert_eq!(
+            port.stage_revision("another-binding", &revision)
+                .await
+                .unwrap_err()
+                .code,
+            "SYNC_AUTH_IDENTITY_CHANGED"
+        );
+        assert_eq!(
+            engine.access(|ws| Ok(ws.db.total_changes())).unwrap(),
+            before
+        );
+        port.stage_revision(&binding.id, &revision).await.unwrap();
+        assert!(port.apply_pending(&binding.id).await.unwrap());
+        revision.sequence = 2;
+        revision.base_revision = 1;
+        revision.operation_id = id();
+        revision.hash = Some(
+            engine
+                .access(|ws| ws.sync_store_bytes(b"next original"))
+                .unwrap(),
+        );
+        revision.size = 13;
+        engine
+            .access(|ws| ws.sync_set_boundary(&binding.id, 2))
+            .unwrap();
+        port.stage_revision(&binding.id, &revision).await.unwrap();
+        let before = engine.access(|ws| Ok(ws.db.total_changes())).unwrap();
+        foreground.on_stop();
+        assert_eq!(
+            port.apply_pending(&binding.id).await.unwrap_err().code,
+            "SYNC_FOREGROUND_CHANGED"
+        );
+        assert_eq!(
+            port.stage_revision(&binding.id, &revision)
+                .await
+                .unwrap_err()
+                .code,
+            "SYNC_FOREGROUND_CHANGED"
+        );
+        assert_eq!(
+            port.resume_resolutions(&binding.id).await.unwrap_err().code,
+            "SYNC_FOREGROUND_CHANGED"
+        );
+        assert_eq!(
+            engine.access(|ws| Ok(ws.db.total_changes())).unwrap(),
+            before
+        );
+        foreground.on_start();
+        assert_eq!(
+            port.apply_pending(&binding.id).await.unwrap_err().code,
+            "SYNC_FOREGROUND_CHANGED"
+        );
+        let owned = engine.clone();
+        let current = auth
+            .authorized_device(
+                &foreground.lease().unwrap(),
+                &scope,
+                &operation,
+                102,
+                move |_, device| async move { Ok(device.workspace(owned)) },
+            )
+            .await
+            .unwrap();
+        assert!(current.apply_pending(&binding.id).await.unwrap());
+        engine
+            .access(|ws| {
+                assert_eq!(ws.sync_binding()?.unwrap().cursor, 2);
+                assert_eq!(ws.read("incoming.md")?.content, "next original");
+                assert_eq!(ws.entry("incoming.md")?.unwrap().file_id, revision.file_id);
+                assert_eq!(
+                    ws.db
+                        .query_row("SELECT COUNT(*) FROM sync_inbox", [], |r| r
+                            .get::<_, i64>(0))?,
+                    2
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_sync_original_commit_body_and_ack_require_the_issuing_foreground() {
+        use crate::sync_client::WorkspaceAccess;
+        let root = tempfile::tempdir().unwrap();
+        let remote = Remote::default();
+        remote
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(reply("device-a", "first")));
+        let (foreground, lease) = lease();
+        let scope = scope();
+        let operation = id();
+        let mut auth = Auth::open(root.path(), MemoryStore::default()).unwrap();
+        auth.login(&lease, login(&operation, &scope), &remote, 100)
+            .await
+            .unwrap();
+        let engine = Arc::new(Mutex::new(Some(
+            crate::mobile_workspace::MobileWorkspace::open(root.path()).unwrap(),
+        )));
+        let binding = engine
+            .access(|ws| ws.sync_bind_download(scope.endpoint(), "owned-vault", scope.account()))
+            .unwrap();
+        let owned = engine.clone();
+        let port = auth
+            .authorized_device(
+                &lease,
+                &scope,
+                &operation,
+                101,
+                move |_, device| async move { Ok(device.workspace(owned)) },
+            )
+            .await
+            .unwrap();
+        let save = id();
+        engine
+            .access(|ws| ws.write_operation("original.md", "", b"original bytes", "local", &save))
+            .unwrap();
+        port.capture(&binding.id).await.unwrap();
+        let job = engine
+            .access(|ws| ws.sync_next(&binding.id))
+            .unwrap()
+            .unwrap();
+        let body = port.commit_payload(&job).await.unwrap();
+        assert_eq!(body["operation_id"], save);
+        let mut response = body.clone();
+        response["hash"] = body["content_hash"].clone();
+        response["vault_id"] = serde_json::json!(binding.remote_vault);
+        response["sequence"] = serde_json::json!(1);
+        let before = engine.access(|ws| Ok(ws.db.total_changes())).unwrap();
+        foreground.on_stop();
+        assert_eq!(
+            port.commit_payload(&job).await.unwrap_err().code,
+            "SYNC_FOREGROUND_CHANGED"
+        );
+        assert_eq!(
+            port.acknowledge(&job, &response).await.unwrap_err().code,
+            "SYNC_FOREGROUND_CHANGED"
+        );
+        assert_eq!(
+            engine.access(|ws| Ok(ws.db.total_changes())).unwrap(),
+            before
+        );
+        foreground.on_start();
+        let owned = engine.clone();
+        let current = auth
+            .authorized_device(
+                &foreground.lease().unwrap(),
+                &scope,
+                &operation,
+                102,
+                move |_, device| async move { Ok(device.workspace(owned)) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(current.commit_payload(&job).await.unwrap(), body);
+        current.acknowledge(&job, &response).await.unwrap();
+        engine
+            .access(|ws| {
+                assert!(ws.sync_next(&binding.id)?.is_none());
+                assert_eq!(ws.read("original.md")?.content, "original bytes");
+                assert_eq!(ws.sync_binding()?.unwrap().cursor, 0);
+                let state: String = ws.db.query_row(
+                    "SELECT state FROM sync_jobs WHERE operation_id=?1",
+                    [&save],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(state, "acked");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_sync_resume_keeps_frozen_choice_digest_and_original_ids() {
+        use crate::sync_client::WorkspaceAccess;
+        let root = tempfile::tempdir().unwrap();
+        let remote = Remote::default();
+        remote
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(reply("device-a", "first")));
+        let (foreground, lease) = lease();
+        let scope = scope();
+        let operation = id();
+        let mut auth = Auth::open(root.path(), MemoryStore::default()).unwrap();
+        auth.login(&lease, login(&operation, &scope), &remote, 100)
+            .await
+            .unwrap();
+        let engine = Arc::new(Mutex::new(Some(
+            crate::mobile_workspace::MobileWorkspace::open(root.path()).unwrap(),
+        )));
+        let binding = engine
+            .access(|ws| ws.sync_bind_download(scope.endpoint(), "owned-vault", scope.account()))
+            .unwrap();
+        let owned = engine.clone();
+        let port = auth
+            .authorized_device(
+                &lease,
+                &scope,
+                &operation,
+                101,
+                move |_, device| async move { Ok(device.workspace(owned)) },
+            )
+            .await
+            .unwrap();
+        use crate::workspace_commit::CommitGuard;
+        struct Freeze(std::cell::Cell<bool>);
+        impl CommitGuard for Freeze {
+            fn check(&self) -> crate::workspace::Result<()> {
+                if self.0.get() {
+                    Err(crate::workspace::HostError::new("SYNC_FOREGROUND_CHANGED"))
+                } else {
+                    Ok(())
+                }
+            }
+            fn commit(&self, tx: rusqlite::Transaction<'_>) -> crate::workspace::Result<()> {
+                self.check()?;
+                tx.commit()?;
+                self.0.set(true);
+                Ok(())
+            }
+        }
+        let mut revision = crate::sync_inbox::RemoteRevision {
+            vault_id: "owned-vault".into(),
+            sequence: 1,
+            base_revision: 0,
+            file_id: id(),
+            path: "original.md".into(),
+            operation: "put".into(),
+            hash: Some(engine.access(|ws| ws.sync_store_bytes(b"base")).unwrap()),
+            size: 4,
+            operation_id: id(),
+        };
+        engine
+            .access(|ws| ws.sync_set_boundary(&binding.id, 1))
+            .unwrap();
+        port.stage_revision(&binding.id, &revision).await.unwrap();
+        port.apply_pending(&binding.id).await.unwrap();
+        engine
+            .access(|ws| {
+                ws.write(
+                    "original.md",
+                    revision.hash.as_ref().unwrap(),
+                    b"local",
+                    "local",
+                )
+            })
+            .unwrap();
+        revision.sequence = 2;
+        revision.base_revision = 1;
+        revision.operation_id = id();
+        revision.hash = Some(
+            engine
+                .access(|ws| ws.sync_store_bytes(b"incoming"))
+                .unwrap(),
+        );
+        revision.size = 8;
+        engine
+            .access(|ws| ws.sync_set_boundary(&binding.id, 2))
+            .unwrap();
+        port.stage_revision(&binding.id, &revision).await.unwrap();
+        port.apply_pending(&binding.id).await.unwrap();
+        engine
+            .access(|ws| {
+                assert_eq!(
+                    ws.sync_resolve_checked(
+                        &binding.id,
+                        2,
+                        "copy",
+                        "copy.md",
+                        &crate::workspace::hash(b"local"),
+                        &Freeze(std::cell::Cell::new(false))
+                    )
+                    .unwrap_err()
+                    .code,
+                    "SYNC_FOREGROUND_CHANGED"
+                );
+                Ok(())
+            })
+            .unwrap();
+        let original: Vec<String> = engine.access(|ws| {
+            Ok(ws.db.query_row("SELECT operation_id,rename_id,copy_id,retire_id,restore_id FROM sync_resolutions", [],
+                |r| (0..5).map(|i| r.get(i)).collect())?)
+        }).unwrap();
+        let before = engine.access(|ws| Ok(ws.db.total_changes())).unwrap();
+        foreground.on_stop();
+        assert_eq!(
+            port.resume_resolutions(&binding.id).await.unwrap_err().code,
+            "SYNC_FOREGROUND_CHANGED"
+        );
+        assert_eq!(
+            engine.access(|ws| Ok(ws.db.total_changes())).unwrap(),
+            before
+        );
+        foreground.on_start();
+        let owned = engine.clone();
+        let current = auth
+            .authorized_device(
+                &foreground.lease().unwrap(),
+                &scope,
+                &operation,
+                102,
+                move |_, device| async move { Ok(device.workspace(owned)) },
+            )
+            .await
+            .unwrap();
+        current.resume_resolutions(&binding.id).await.unwrap();
+        engine.access(|ws| {
+            let after: Vec<String> = ws.db.query_row("SELECT operation_id,rename_id,copy_id,retire_id,restore_id FROM sync_resolutions", [],
+                |r| (0..5).map(|i| r.get(i)).collect())?;
+            assert_eq!(after, original);
+            assert_eq!(ws.read("original.md")?.content, "incoming");
+            assert_eq!(ws.read("copy.md")?.content, "local");
+            assert!(ws.sync_conflicts(&binding.id)?.is_empty());
+            Ok(())
+        }).unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_sync_authenticated_client_retains_issuing_epoch_after_action_returns() {
+        let root = tempfile::tempdir().unwrap();
+        let remote = Remote::default();
+        remote
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(reply("device-a", "first")));
+        let (foreground, lease) = lease();
+        let scope = scope();
+        let operation = id();
+        let mut auth = Auth::open(root.path(), MemoryStore::default()).unwrap();
+        auth.login(&lease, login(&operation, &scope), &remote, 100)
+            .await
+            .unwrap();
+        let client = auth
+            .authorized_device(&lease, &scope, &operation, 101, |client, _| async move {
+                Ok(client)
+            })
+            .await
+            .unwrap();
+        foreground.on_stop();
+        foreground.on_start();
+        assert_eq!(
+            client
+                .json(reqwest::Method::GET, "sync/v1/handshake?protocol=1", None)
+                .await
+                .unwrap_err()
+                .code,
+            "SYNC_FOREGROUND_CHANGED"
+        );
+        assert_eq!(remote.logins.load(Ordering::SeqCst), 1);
+        assert_eq!(remote.refreshes.load(Ordering::SeqCst), 0);
+        assert_eq!(remote.logouts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn native_sync_cycle_status_requires_full_selection_and_does_not_modify_original_queue() {
+        use crate::mobile_sync_cycle::{execute, Request, Response};
+        use crate::sync_client::WorkspaceAccess;
+        let root = tempfile::tempdir().unwrap();
+        let remote = Remote::default();
+        remote
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(reply("device-a", "first")));
+        let (foreground, lease) = lease();
+        let scope = scope();
+        let operation = id();
+        let mut auth = Auth::open(root.path(), MemoryStore::default()).unwrap();
+        auth.login(&lease, login(&operation, &scope), &remote, 100)
+            .await
+            .unwrap();
+        let engine = Arc::new(Mutex::new(Some(
+            crate::mobile_workspace::MobileWorkspace::open(root.path()).unwrap(),
+        )));
+        let binding = engine
+            .access(|ws| ws.sync_bind_download(scope.endpoint(), "owned-vault", scope.account()))
+            .unwrap();
+        let target = crate::mobile_sync_cycle::Target {
+            expected: auth.selection(&lease).unwrap().unwrap(),
+            vault_id: engine.access(|ws| Ok(ws.vault_id.clone())).unwrap(),
+            binding_id: binding.id.clone(),
+        };
+        engine
+            .access(|ws| ws.write("original.md", "", b"original local", "local"))
+            .unwrap();
+        let before = engine.access(|ws| Ok(ws.db.total_changes())).unwrap();
+        let reply = execute(
+            &mut auth,
+            &lease,
+            engine.clone(),
+            Request::Status {
+                target: target.clone(),
+                after: 0,
+                limit: 20,
+            },
+            101,
+            Arc::new(|_| panic!("Metadata status started a cycle")),
+        )
+        .await
+        .unwrap();
+        let Response::Status { status } = reply else {
+            panic!("Expected status")
+        };
+        assert_eq!(status.pending_outbox, 1);
+        assert_eq!(status.binding.id, binding.id);
+        assert_eq!(status.binding.cursor, 0);
+        let metadata = serde_json::to_string(&status).unwrap();
+        for secret in ["access_token", "refresh_token", "owned-original-password"] {
+            assert!(!metadata.contains(secret));
+        }
+        let mut stale = target.clone();
+        stale.expected.revision += 1;
+        assert_eq!(
+            execute(
+                &mut auth,
+                &lease,
+                engine.clone(),
+                Request::Status {
+                    target: stale,
+                    after: 0,
+                    limit: 20
+                },
+                101,
+                Arc::new(|_| panic!("Stale selection started work"))
+            )
+            .await
+            .err()
+            .unwrap()
+            .code,
+            "SYNC_AUTH_SELECTION_CHANGED"
+        );
+        assert_eq!(
+            engine.access(|ws| Ok(ws.db.total_changes())).unwrap(),
+            before
+        );
+        assert_eq!(
+            engine.access(|ws| ws.read("original.md")).unwrap().content,
+            "original local"
+        );
+        assert_eq!(remote.logins.load(Ordering::SeqCst), 1);
+        assert_eq!(remote.refreshes.load(Ordering::SeqCst), 0);
+        foreground.on_stop();
+        assert_eq!(
+            execute(
+                &mut auth,
+                &lease,
+                engine.clone(),
+                Request::Status {
+                    target,
+                    after: 0,
+                    limit: 20
+                },
+                101,
+                Arc::new(|_| panic!("Stopped request started work"))
+            )
+            .await
+            .err()
+            .unwrap()
+            .code,
+            "SYNC_FOREGROUND_CHANGED"
+        );
+        assert_eq!(
+            engine.access(|ws| Ok(ws.db.total_changes())).unwrap(),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn native_sync_cycle_review_resolve_and_original_query_preserve_dirty_draft_and_receipts()
+    {
+        use crate::mobile_sync_cycle::{execute, Request, Response};
+        use crate::sync_client::WorkspaceAccess;
+        let root = tempfile::tempdir().unwrap();
+        let remote = Remote::default();
+        remote
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(reply("device-a", "first")));
+        let (foreground, lease) = lease();
+        let scope = scope();
+        let operation = id();
+        let mut auth = Auth::open(root.path(), MemoryStore::default()).unwrap();
+        auth.login(&lease, login(&operation, &scope), &remote, 100)
+            .await
+            .unwrap();
+        let engine = Arc::new(Mutex::new(Some(
+            crate::mobile_workspace::MobileWorkspace::open(root.path()).unwrap(),
+        )));
+        let binding = engine
+            .access(|ws| ws.sync_bind_download(scope.endpoint(), "owned-vault", scope.account()))
+            .unwrap();
+        let target = crate::mobile_sync_cycle::Target {
+            expected: auth.selection(&lease).unwrap().unwrap(),
+            vault_id: engine.access(|ws| Ok(ws.vault_id.clone())).unwrap(),
+            binding_id: binding.id.clone(),
+        };
+        let file = id();
+        engine
+            .access(|ws| {
+                let mut revision = crate::sync_inbox::RemoteRevision {
+                    vault_id: "owned-vault".into(),
+                    sequence: 1,
+                    base_revision: 0,
+                    file_id: file.clone(),
+                    path: "original.md".into(),
+                    operation: "put".into(),
+                    hash: Some(ws.sync_store_bytes(b"base")?),
+                    size: 4,
+                    operation_id: id(),
+                };
+                ws.sync_set_boundary(&binding.id, 1)?;
+                ws.sync_stage(&binding.id, &revision)?;
+                ws.sync_apply_pending(&binding.id)?;
+                ws.write(
+                    "original.md",
+                    revision.hash.as_ref().unwrap(),
+                    b"local",
+                    "local",
+                )?;
+                revision.sequence = 2;
+                revision.base_revision = 1;
+                revision.operation_id = id();
+                revision.hash = Some(ws.sync_store_bytes(b"incoming")?);
+                revision.size = 8;
+                ws.sync_set_boundary(&binding.id, 2)?;
+                ws.sync_stage(&binding.id, &revision)?;
+                ws.sync_apply_pending(&binding.id)?;
+                Ok(())
+            })
+            .unwrap();
+        let draft = {
+            let mut guard = engine.lock().unwrap();
+            let mobile = guard.as_mut().unwrap();
+            let draft = mobile
+                .drafts
+                .open_note(&mut mobile.workspace, &file)
+                .unwrap();
+            mobile
+                .drafts
+                .persist(&draft.id, &draft.edit_session, 1, "unsaved original draft")
+                .unwrap();
+            draft
+        };
+        let reply = execute(
+            &mut auth,
+            &lease,
+            engine.clone(),
+            Request::Review {
+                target: target.clone(),
+                sequence: 2,
+            },
+            101,
+            Arc::new(|_| panic!("Review started HTTP")),
+        )
+        .await
+        .unwrap();
+        let Response::Review { review } = reply else {
+            panic!("Expected review")
+        };
+        assert_eq!(review.local.text.as_deref(), Some("local"));
+        assert_eq!(review.incoming.text.as_deref(), Some("incoming"));
+        let original_request = || Request::Resolve {
+            target: target.clone(),
+            sequence: 2,
+            choice: "copy".into(),
+            destination: "copy.md".into(),
+            expected_hash: review.local.hash.clone(),
+            fingerprint: review.fingerprint.clone(),
+        };
+        let reply = execute(
+            &mut auth,
+            &lease,
+            engine.clone(),
+            original_request(),
+            101,
+            Arc::new(|_| panic!("Resolve started HTTP")),
+        )
+        .await
+        .unwrap();
+        let Response::Decision {
+            decision: Some(original),
+        } = reply
+        else {
+            panic!("Expected decision")
+        };
+        assert_eq!(original.state, "completed");
+        let frozen = serde_json::to_value(original).unwrap();
+        let after = engine.access(|ws| Ok(ws.db.total_changes())).unwrap();
+        for request in [
+            Request::Decision {
+                target: target.clone(),
+                sequence: 2,
+            },
+            original_request(),
+        ] {
+            let reply = execute(
+                &mut auth,
+                &lease,
+                engine.clone(),
+                request,
+                101,
+                Arc::new(|_| panic!("Original query/replay started HTTP")),
+            )
+            .await
+            .unwrap();
+            let Response::Decision {
+                decision: Some(original),
+            } = reply
+            else {
+                panic!("Expected original decision")
+            };
+            assert_eq!(serde_json::to_value(original).unwrap(), frozen);
+        }
+        assert_eq!(
+            engine.access(|ws| Ok(ws.db.total_changes())).unwrap(),
+            after
+        );
+        assert_eq!(
+            engine.access(|ws| ws.read("original.md")).unwrap().content,
+            "incoming"
+        );
+        assert_eq!(
+            engine.access(|ws| ws.read("copy.md")).unwrap().content,
+            "local"
+        );
+        assert_eq!(
+            engine
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .drafts
+                .get(&draft.id)
+                .unwrap()
+                .content,
+            "unsaved original draft"
+        );
+        assert_eq!(remote.logins.load(Ordering::SeqCst), 1);
+        foreground.on_stop();
+    }
+
+    #[tokio::test]
+    async fn native_sync_cycle_now_refuses_wrong_vault_paused_state_and_old_foreground_before_http()
+    {
+        use crate::mobile_sync_cycle::{execute, Request};
+        use crate::sync_client::WorkspaceAccess;
+        let root = tempfile::tempdir().unwrap();
+        let remote = Remote::default();
+        remote
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(reply("device-a", "first")));
+        let (foreground, lease) = lease();
+        let scope = scope();
+        let operation = id();
+        let mut auth = Auth::open(root.path(), MemoryStore::default()).unwrap();
+        auth.login(&lease, login(&operation, &scope), &remote, 100)
+            .await
+            .unwrap();
+        let engine = Arc::new(Mutex::new(Some(
+            crate::mobile_workspace::MobileWorkspace::open(root.path()).unwrap(),
+        )));
+        let binding = engine
+            .access(|ws| ws.sync_bind_download(scope.endpoint(), "owned-vault", scope.account()))
+            .unwrap();
+        let target = crate::mobile_sync_cycle::Target {
+            expected: auth.selection(&lease).unwrap().unwrap(),
+            vault_id: engine.access(|ws| Ok(ws.vault_id.clone())).unwrap(),
+            binding_id: binding.id.clone(),
+        };
+        engine
+            .access(|ws| ws.sync_pause(&binding.id, true))
+            .unwrap();
+        let before = engine.access(|ws| Ok(ws.db.total_changes())).unwrap();
+        let mut stale = target.clone();
+        stale.vault_id = id();
+        assert_eq!(
+            execute(
+                &mut auth,
+                &lease,
+                engine.clone(),
+                Request::Now { target: stale },
+                101,
+                Arc::new(|_| panic!("Wrong Vault started HTTP"))
+            )
+            .await
+            .err()
+            .unwrap()
+            .code,
+            "VAULT_CHANGED"
+        );
+        assert_eq!(
+            execute(
+                &mut auth,
+                &lease,
+                engine.clone(),
+                Request::Now {
+                    target: target.clone()
+                },
+                101,
+                Arc::new(|_| panic!("Paused cycle started HTTP"))
+            )
+            .await
+            .err()
+            .unwrap()
+            .code,
+            "SYNC_PAUSED"
+        );
+        foreground.on_stop();
+        foreground.on_start();
+        assert_eq!(
+            execute(
+                &mut auth,
+                &lease,
+                engine.clone(),
+                Request::Now { target },
+                101,
+                Arc::new(|_| panic!("Old foreground started HTTP"))
+            )
+            .await
+            .err()
+            .unwrap()
+            .code,
+            "SYNC_FOREGROUND_CHANGED"
+        );
+        assert_eq!(
+            engine.access(|ws| Ok(ws.db.total_changes())).unwrap(),
+            before
+        );
+        assert_eq!(remote.logins.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

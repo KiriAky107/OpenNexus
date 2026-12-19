@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowReactive, shallowRef, watch } from 'vue'
 import { Brush, CircleCheck, Document, FolderOpened, Search } from '@element-plus/icons-vue'
 import WorkspaceFrame from '../../src/components/common/WorkspaceFrame.vue'
 import TitleBarFrame from '../../src/components/common/TitleBarFrame.vue'
@@ -21,13 +21,15 @@ import MobilePreview from './MobilePreview.vue'
 import ExportPanel from './ExportPanel.vue'
 import { mobileBackground, mobileCapabilities, mobileOnBack, mobileOpenExternal, mobileRequest, mobileVault, type MobileBackListener } from './native'
 import { mobileVaultPath } from './mobileMarkdown'
-import { createNoteSession, errorCode } from './noteSession'
-import { createImageSession, type ImageSelection } from './imageSession'
+import { matchMutation, matchesPreview, recoverMutation, replacementHash } from './mutationReceipt'
+import { createNoteSession, errorCode, reviewListedSave } from './noteSession'
+import { createImageSession, reviewListedImage, type ImageSelection } from './imageSession'
 import { errorText, languageKey, savedLanguage, text, type Language } from './locale'
 import { canvasText } from './canvasLocale'
 import { useMobileTheme } from './theme'
 import { resolveCanvasFile } from '../../src/services/workspaceDocuments'
-import type { DraftSummary, Entry, MutationIntent, NoteDocument, NotePage, Page, PendingOperation, SaveIntent } from './types'
+import { rebaseImportedImages } from './mobileMarkdown'
+import type { DraftSummary, DraftView, Entry, ImageIntent, MutationIntent, NoteDocument, NotePage, Page, PendingOperation, SaveIntent } from './types'
 
 const language = ref<Language>(savedLanguage()), copy = computed(() => text(language.value))
 const appearanceEnabled = ref(false)
@@ -35,7 +37,7 @@ const { choice: themeChoice, resolved: resolvedTheme, nativeError: themeError, r
 const compact = ref(window.innerWidth <= 1024), primaryOpen = ref(false), secondaryOpen = ref(false)
 const primaryExpanded = ref(false)
 const preferencesOpen = ref(false)
-const preferencesTab = ref<'appearance' | 'sync'>('appearance'), credentialsEnabled = ref(false)
+const preferencesTab = ref<'appearance' | 'sync'>('appearance'), credentialsEnabled = ref(false), syncEnabled = ref(false)
 const authPanel = ref<{ handleBack(): boolean }>()
 function resizeWorkspace() { compact.value = window.innerWidth <= 1024 }
 function closePanels() { primaryOpen.value = false; secondaryOpen.value = false }
@@ -48,33 +50,60 @@ const canvasCopy = computed(() => canvasText(language.value))
 const images = createImageSession(session, () => isCanvas.value ? canvas.value : editor.value), imageInput = ref<HTMLInputElement>()
 const editorMode=ref<'source'|'wysiwyg'>('source')
 const preview = ref(false), fileActions = ref<HTMLDetailsElement>()
+const imageReview = ref<HTMLElement>()
+const imageReviewBusy = computed(() => session.state.loading || images.state.busy)
 const imageBlocked = computed(() => images.state.busy || Boolean(images.state.pending) || images.state.unknown)
-let imageSelection: { key: string; generation: number; selection: ImageSelection } | null = null
+const canvasNavigationBlocked = computed(() => isCanvas.value && (canvasFieldsPending.value || session.state.composing || session.state.loading || images.state.busy))
+interface ImagePicker {
+  id: symbol
+  key: string
+  generation: number
+  selection: ImageSelection
+  input?: HTMLInputElement
+}
+const imagePicker = shallowRef<ImagePicker>()
 const ready = ref(false), booting = ref(false), bootError = ref(''), version = ref('')
 const exportOpen = ref(false), exportAllowed = ref(false), externalAllowed = ref(false)
 const exportPanel = ref<InstanceType<typeof ExportPanel>>()
 const navigationBusy = ref(false)
 let backListener: MobileBackListener | undefined, backRegistration: Promise<void> | undefined
-const tab = ref<'notes' | 'drafts' | 'pending'>('notes'), query = ref(''), directory = ref(''), offset = ref(0)
+type LibraryTab = 'notes' | 'drafts' | 'pending'
+const tab = ref<LibraryTab>('notes'), query = ref(''), directory = ref('')
+const pageOffsets = reactive({ notes: 0, drafts: 0, pending: 0 })
+const offset = computed(() => pageOffsets[tab.value])
 const notePage = ref<NotePage>({ items: [], total: 0, directories: [], unsearched_large_notes: 0 })
 const draftPage = ref<Page<DraftSummary>>({ items: [], total: 0 }), pendingPage = ref<Page<PendingOperation>>({ items: [], total: 0 })
 const loading = ref(false), listError = ref(''), notice = ref(''), actionBusy = ref(false)
 let disposed = false, bootRevision = 0, listRevision = 0, inspectionRevision = 0
 const size = 20
-const dirty = computed(() => Boolean(session.state.view && (!session.state.view.draft.file_id || session.state.generation !== session.state.savedGeneration)))
+const dirty = computed(() => Boolean(session.state.view && (session.state.generation !== session.state.savedGeneration || (!session.state.view.draft.file_id && session.state.savedGeneration === 0))))
 const status = computed(() => session.state.composing ? copy.value.input : session.state.saving ? copy.value.saving
   : canvasFieldsPending.value ? copy.value.unkept : session.state.unknownSave ? copy.value.needsCheck : !dirty.value ? copy.value.saved
   : session.state.persistedGeneration >= session.state.generation ? copy.value.draftKept : copy.value.unkept)
 const total = computed(() => tab.value === 'notes' ? notePage.value.total : tab.value === 'drafts' ? draftPage.value.total : pendingPage.value.total)
 const current = computed(() => session.state.view?.current ?? null)
-const documentKey = () => session.state.view ? `${session.state.view.draft.id}:${session.state.view.draft.edit_session}` : ''
-watch(documentKey, () => { images.bind(); imageSelection = null; preview.value = false; canvasFieldsPending.value = false })
+const unavailableSaveTarget = computed(() => {
+  const view = session.state.view
+  if (!view?.draft.file_id) return false
+  if (view.current_error === 'FILE_NOT_FOUND' || session.state.error === 'FILE_IDENTITY_CHANGED') return true
+  const target = view.current
+  return target !== null && (target.file_id !== view.draft.file_id || target.path !== view.draft.path)
+})
+const documentKey = () => session.state.view ? session.viewEpoch : 0
+const draftKey = () => session.state.view ? `${session.state.view.draft.id}:${session.state.view.draft.edit_session}` : ''
+watch(documentKey, () => { images.bind(); imagePicker.value = undefined; preview.value = false; canvasFieldsPending.value = false })
+// Reopening a draft can return the same ID, session and generation.
+const saveUnsettled = computed(session.saveUnsettled)
+watch(() => saveUnsettled.value || navigationBusy.value, busy => {
+  if (busy) imagePicker.value = undefined
+}, { flush: 'sync' })
 const basename = (path: string) => path.split('/').at(-1) || path
 const parent = (path: string) => path.split('/').slice(0, -1).join('/')
-const fileNodes = computed<FileNode[]>(() => [
+const showNoteResults = computed(() => !loading.value && !listError.value)
+const fileNodes = computed<FileNode[]>(() => showNoteResults.value ? [
   ...notePage.value.directories.map(path => ({ id: `folder:${path}`, name: basename(path), path, type: 'folder' as const })),
-  ...notePage.value.items.map(entry => ({ id: entry.file_id, name: basename(entry.path), path: entry.path, type: 'file' as const })),
-])
+  ...notePage.value.items.map(entry => ({ id: entry.file_id, name: entry.path, path: entry.path, type: 'file' as const })),
+] : [])
 const navigationGroups = computed(() => [
   { key: 'knowledge', label: t('知识与学习', 'Knowledge'), items: [
     { name: 'workspace', icon: FolderOpened, label: t('工作区', 'Workspace') },
@@ -95,35 +124,113 @@ async function navigateSection(name: string) {
   } else if (name === 'drafts' || name === 'pending') { await leave(); if (!session.state.view) selectTab(name) }
 }
 async function openTreeNode(node: FileNode) {
+  if (!fileNodes.value.includes(node)) return
   if (node.type === 'folder') { enterDirectory(node.path); return }
+  if (canvasNavigationBlocked.value) {
+    if (canvasFieldsPending.value) closePanels()
+    return
+  }
   const entry = notePage.value.items.find(entry => entry.file_id === node.id)
   if (entry) {
-    const opening = openNote(entry), revision = inspectionRevision
+    const opening = openNote(entry), revision = inspectionRevision, page = listRevision
+    if (!opening) return
     await opening
-    if (revision === inspectionRevision && !session.state.error && session.state.view?.draft.file_id === entry.file_id) closePanels()
+    if (page === listRevision && revision === inspectionRevision && !session.state.error && session.state.view?.draft.file_id === entry.file_id) closePanels()
   }
 }
+const saveReview = ref<HTMLElement>(), saveRefresh = ref<HTMLElement>()
+const saveBusy = computed(session.saveBusy)
+const saveNeedsReview = computed(() => Boolean(session.state.pendingSave || session.state.unknownSave))
+const refreshMessage = computed(() => {
+  switch (session.state.saveRefreshError?.outcome) {
+    case 'committed': return copy.value.savedRefreshFailed
+    case 'cancelled': return copy.value.cancelledRefreshFailed
+    case 'rejected': return copy.value.rejectedRefreshFailed
+    default: return copy.value.reviewRefreshFailed
+  }
+})
+const pendingSaveError = computed(() => session.state.pendingSave?.error)
 const displayError = (code: string) => errorText(code, language.value)
 const number = (value: number) => new Intl.NumberFormat(language.value).format(value)
 
-interface PathDialog { content?: string; kind: 'path'; action: 'create' | 'copy' | 'rename'; path: string; format: 'markdown' | 'canvas'; doc: NoteDocument | null; busy: boolean; error: string }
-interface MutationDialog { kind: 'mutation'; intent: MutationIntent; doc: NoteDocument | null; busy: boolean; error: string }
-interface DiscardDialog { kind: 'discard'; id: string; edit_session: string; busy: boolean; error: string }
-interface LinkDialog { kind: 'link'; href: string; busy: boolean; error: string }
+interface PathDialog { content?: string; kind: 'path'; owner: number; generation: number; action: 'create' | 'copy' | 'rename'; path: string; format: 'markdown' | 'canvas'; doc: NoteDocument | null; busy: boolean; error: string }
+interface MutationDialog { kind: 'mutation'; snapshotOnly?: boolean; owner: number; generation: number; intent: MutationIntent; doc: NoteDocument | null; busy: boolean; error: string }
+interface DiscardDialog { kind: 'discard'; confirm: (active: () => boolean) => Promise<void>; busy: boolean; error: string }
+interface LinkDialog { kind: 'link'; owner: number; generation: number; href: string; path: string | null; busy: boolean; error: string }
 const dialog = ref<PathDialog | MutationDialog | DiscardDialog | LinkDialog | null>(null), pathInput = ref<HTMLInputElement>()
+const dialogRevision = ref(0)
+const pausedMutation = shallowRef<MutationDialog>()
+// Pending-list reviews can outlive their row. Retain receipts, never their document previews.
+const pausedFiles = shallowReactive(new Map<string, MutationIntent>())
+const unlistedReceipts = computed(() => Array.from(pausedFiles.values()).filter(intent =>
+  !pendingPage.value.items.some(row => row.operation_id === intent.operation_id && row.kind === intent.kind
+    && row.path === intent.path && row.destination === intent.destination && row.state === 'prepared' && row.draft_id === null)))
+type FileRequest = Omit<MutationIntent, 'operation_id' | 'state' | 'error'>
+const interruptedPrepare = shallowRef<{ request: FileRequest; generation: number; error: string }>()
+const operationsButton = ref<HTMLButtonElement>()
+const prepareButton = ref<HTMLButtonElement>()
+const hasPausedFile = computed(() => {
+  const view = session.state.view
+  return Boolean(view?.pending_mutation || (view?.draft.file_id
+    && Array.from(pausedFiles.values()).some(intent => intent.file_id === view.draft.file_id)))
+})
+// After a restart the pending row may disappear before the user opens the list.
+watch(() => session.state.view, view => {
+  const pending = view?.pending_mutation, draft = view?.draft
+  if (!pending || !draft?.file_id || pausedFiles.has(pending.operation_id)) return
+  try {
+    const receipt = matchMutation(pending, {
+      ...pending, file_id: draft.file_id, path: draft.path, expected: draft.base_hash,
+    }, ['prepared'])
+    pausedFiles.set(receipt.operation_id, receipt)
+  } catch {
+    // Keep new actions blocked. Only the native list can identify an inconsistent receipt.
+  }
+}, { flush: 'sync' })
+const needsFileCheck = computed(() => Boolean(pausedMutation.value || interruptedPrepare.value || hasPausedFile.value))
+const resumeButton = ref<HTMLButtonElement>()
+watch(dialog, () => { dialogRevision.value++ }, { flush: 'sync' })
+watch(documentKey, () => {
+  // An identical file reopened under a new checkout needs a new review.
+  const receipt = pausedMutation.value?.intent
+  if (receipt) pausedFiles.set(receipt.operation_id, { ...receipt })
+  pausedMutation.value = undefined
+  interruptedPrepare.value = undefined
+  const active = dialog.value
+  if (active?.kind === 'path' || active?.kind === 'link') dialog.value = null
+}, { flush: 'sync' })
+
+function guardDialogEvent(event: Event) {
+  if (disposed || (event.currentTarget as HTMLElement).dataset.review !== String(dialogRevision.value)) {
+    event.preventDefault()
+    event.stopImmediatePropagation()
+  }
+}
+
 watch(language, value => { appLocale.value = value; document.documentElement.lang = value; try { localStorage.setItem(languageKey, value) } catch { /* Session preference still works. */ } }, { immediate: true })
 
 async function load() {
-  const revision = ++listRevision, selected = tab.value, page = offset.value, q = query.value, folder = directory.value
+  const revision = ++listRevision, pages = { ...pageOffsets }, q = query.value, folder = directory.value
   loading.value = true; listError.value = ''
   if (!session.state.view) session.clearError()
   try {
     const [notes, drafts, pending] = await Promise.all([
-      mobileRequest<NotePage>({ kind: 'list_notes', offset: selected === 'notes' ? page : 0, limit: size, query: q, directory: folder }),
-      mobileRequest<Page<DraftSummary>>({ kind: 'list_drafts', offset: selected === 'drafts' ? page : 0, limit: size }),
-      mobileRequest<Page<PendingOperation>>({ kind: 'list_pending', offset: selected === 'pending' ? page : 0, limit: size }),
+      mobileRequest<NotePage>({ kind: 'list_notes', offset: pages.notes, limit: size, query: q, directory: folder }),
+      mobileRequest<Page<DraftSummary>>({ kind: 'list_drafts', offset: pages.drafts, limit: size }),
+      mobileRequest<Page<PendingOperation>>({ kind: 'list_pending', offset: pages.pending, limit: size }),
     ])
     if (disposed || revision !== listRevision) return
+    let needsFirstPage = false
+    for (const [list, total] of [['notes', notes.total], ['drafts', drafts.total], ['pending', pending.total]] as const) {
+      if (pages[list] > 0 && pages[list] >= total) {
+        pageOffsets[list] = 0
+        needsFirstPage ||= total > 0
+      }
+    }
+    if (needsFirstPage) {
+      await load()
+      return
+    }
     notePage.value = notes; draftPage.value = drafts; pendingPage.value = pending
   } catch (error) { if (!disposed && revision === listRevision) listError.value = errorCode(error) }
   finally { if (!disposed && revision === listRevision) loading.value = false }
@@ -138,15 +245,16 @@ async function boot() {
     if (capabilities.navigation === true) await registerBack()
     appearanceEnabled.value = capabilities.appearance === true
     credentialsEnabled.value = capabilities.credentials === true
+    syncEnabled.value = capabilities.sync === true
     if (disposed || revision !== bootRevision) return
     version.value = capabilities.version; exportAllowed.value = capabilities.exports === true; externalAllowed.value = capabilities.external_links === true; ready.value = true; await load()
   } catch (error) { if (!disposed && revision === bootRevision) bootError.value = errorCode(error) }
   finally { if (!disposed && revision === bootRevision) booting.value = false }
 }
-function selectTab(value: typeof tab.value) { inspectionRevision++; tab.value = value; offset.value = 0; void load() }
-function enterDirectory(path: string) { inspectionRevision++; directory.value = path; query.value = ''; offset.value = 0; void load() }
-function search() { inspectionRevision++; offset.value = 0; void load() }
-function turnPage(delta: number) { inspectionRevision++; offset.value = Math.max(0,offset.value+delta*size); void load() }
+function selectTab(value: LibraryTab) { inspectionRevision++; tab.value = value; pageOffsets[value] = 0; void load() }
+function enterDirectory(path: string) { inspectionRevision++; directory.value = path; query.value = ''; pageOffsets.notes = 0; void load() }
+function search() { inspectionRevision++; pageOffsets.notes = 0; void load() }
+function turnPage(delta: number, list = tab.value) { inspectionRevision++; pageOffsets[list] = Math.max(0, pageOffsets[list] + delta * size); void load() }
 async function runEditor(action: () => Promise<unknown>) { try { await action() } catch { /* The session owns and scopes its feedback. */ } }
 async function closeEditor() { await session.close(); if (!disposed) await load() }
 async function leave() {
@@ -163,16 +271,16 @@ async function registerBack() {
 }
 async function navigateBack() {
   if (disposed || !ready.value || navigationBusy.value || session.state.composing || session.state.saving || actionBusy.value || imageBlocked.value) return
+  if (dialog.value) { await cancelDialog(); return }
   navigationBusy.value = true
   try {
-    if (dialog.value) { await cancelDialog(); return }
     if (exportOpen.value) { exportPanel.value?.handleBack(); return }
     if (preferencesOpen.value) {
       if (preferencesTab.value === 'sync' && authPanel.value?.handleBack()) return
       preferencesOpen.value = false; return
     }
     if (primaryOpen.value || secondaryOpen.value) { closePanels(); return }
-    if (canvasFieldsPending.value) return
+    if (canvasFieldsPending.value) { canvas.value?.handleBack(); return }
     if (fileActions.value?.open) { fileActions.value.open = false; return }
     if (preview.value) { preview.value = false; return }
     if (isCanvas.value && canvas.value?.handleBack()) return
@@ -194,175 +302,437 @@ async function changeEditorMode(mode: string) {
   if (disposed || owner!==documentKey() || revision!==modeRevision || session.state.error || session.state.composing || dialog.value || exportOpen.value) return
   preview.value=false;editorMode.value=mode as 'source'|'wysiwyg'
 }
-async function save() { await runEditor(async () => { await session.save(); await load() }) }
+async function save() {
+  if (saveBusy.value || unavailableSaveTarget.value) return
+  await runEditor(async () => { await session.save(); await load() })
+}
 function undo() { if (isCanvas.value) canvas.value?.undo(); else editor.value?.undo() }
 function redo() { if (isCanvas.value) canvas.value?.redo(); else editor.value?.redo() }
-function selectImage() {
+async function selectImage() {
+  if (disposed || saveUnsettled.value || navigationBusy.value || imageBlocked.value || session.state.composing) return
   const selection = isCanvas.value ? canvas.value?.imagePosition() : editor.value?.selection()
-  if (!selection || imageBlocked.value || session.state.composing || session.state.pendingSave) return
-  imageSelection = { key: documentKey(), generation: session.state.generation, selection }
+  if (!selection) return
+  // Each request gets a separate file input. A late change must not consume a newer selection.
+  const picker: ImagePicker = { id: Symbol(), key: draftKey(), generation: session.state.generation, selection }
+  imagePicker.value = picker
   if (fileActions.value) fileActions.value.open = false
   editor.value?.blur()
-  imageInput.value?.click()
+  await nextTick()
+  if (disposed || imagePicker.value !== picker || !imageInput.value) return
+  picker.input = imageInput.value
+  picker.input.click()
 }
 function togglePreview() { if (fileActions.value) fileActions.value.open = false; preview.value = !preview.value; editor.value?.blur() }
 async function openExport() {
+  if (canvasNavigationBlocked.value) return
   await runEditor(async () => {
-    await session.flush(); editor.value?.blur()
+    await session.flush()
+    if (canvasNavigationBlocked.value) return
+    editor.value?.blur()
     if (fileActions.value) fileActions.value.open = false
     exportOpen.value = true
   })
 }
 function reviewedPath(href: string) { const source = session.state.view?.draft.path; return !source ? null : isCanvas.value ? resolveCanvasFile(href)?.slice(1) ?? null : mobileVaultPath(source, href) }
-function canOpenLink(href: string) { return /^https?:\/\//i.test(href) ? externalAllowed.value : Boolean(reviewedPath(href)) }
+function canOpenLink(review: LinkDialog) {
+  return /^https?:\/\//i.test(review.href) ? externalAllowed.value : Boolean(review.path)
+}
+function reviewLink(href: string) {
+  if (disposed || !session.state.view) return
+  dialog.value = { kind: 'link', owner: documentKey(), generation: session.state.generation,
+    href, path: reviewedPath(href), busy: false, error: '' }
+}
+function requireLinkTarget(doc: NoteDocument | null, path: string): asserts doc is NoteDocument {
+  if (!doc || doc.path !== path || typeof doc.file_id !== 'string' || !doc.file_id.trim()
+    || doc.deleted !== false || doc.is_folder !== false || typeof doc.content !== 'string'
+    || typeof doc.hash !== 'string' || !/^[a-f0-9]{64}$/.test(doc.hash)
+    || !Number.isSafeInteger(doc.revision) || doc.revision < 0) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+}
 async function openReviewedLink() {
-  const active=dialog.value;if (!active || active.kind!=='link' || active.busy) return
-  active.busy=true;active.error=''
+  const review = dialog.value
+  if (!review || review.kind !== 'link' || review.busy || disposed) return
+  const active = () => !disposed && dialog.value === review && review.owner === documentKey()
+  const { path, href, generation } = review
+  const checkSource = () => {
+    if (!active() || generation !== session.state.generation || session.state.composing
+      || canvasFieldsPending.value || path !== reviewedPath(href)) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+  }
+  review.busy = true
+  review.error = ''
   try {
-    if (/^https?:\/\//i.test(active.href)) await mobileOpenExternal(active.href)
-    else {
-      const path=reviewedPath(active.href)
-      if (!path) throw Error('MOBILE_LINK_UNSUPPORTED')
-      const document=await mobileRequest<NoteDocument>({kind:'read_path',path})
-      if (dialog.value!==active) return
-      await session.openNote(document.file_id)
+    checkSource()
+    if (!canOpenLink(review)) throw Error('MOBILE_LINK_UNSUPPORTED')
+    if (/^https?:\/\//i.test(href)) await mobileOpenExternal(href)
+    else if (path) {
+      const target = await mobileRequest<NoteDocument>({ kind: 'read_path', path })
+      if (!active()) return
+      checkSource()
+      requireLinkTarget(target, path)
+      const { file_id, revision, hash, content } = target
+      // Checking out our own file would replace the edit session and undo history.
+      if (file_id !== session.state.view?.draft.file_id) {
+        await session.openNote(file_id, {
+          active,
+          validate({ draft, current, current_error }) {
+            checkSource()
+            requireLinkTarget(current, path)
+            // A recovered dirty draft may predate the disk version or a rename.
+            if (current_error !== null || current.file_id !== file_id || current.revision !== revision
+              || current.hash !== hash || current.content !== content || !draft
+              || (draft.generation === draft.saved_generation
+                && (draft.path !== path || draft.base_hash !== hash || draft.content !== content))) {
+              throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+            }
+          },
+        })
+      }
     }
-    if (dialog.value===active) dialog.value=null
-  } catch (error) { if (dialog.value===active) active.error=errorCode(error) }
-  finally { if (dialog.value===active) active.busy=false }
+    if (active()) dialog.value = null
+  } catch (error) { if (active()) review.error = errorCode(error) }
+  finally { if (active()) review.busy = false }
+}
+// Only the controls that displayed this receipt can act on it.
+function currentReview(event: Event, panel?: HTMLElement) {
+  return !disposed && event.currentTarget instanceof Node && panel?.contains(event.currentTarget)
+}
+function reviewSave(event: Event, action: 'checkResult' | 'retryOriginal' | 'cancelOriginal') {
+  if (saveBusy.value || !currentReview(event, saveReview.value)) return
+  return runEditor(session[action])
+}
+function reviewImage(event: Event, action: 'check' | 'retry' | 'cancel') {
+  if (imageReviewBusy.value || !currentReview(event, imageReview.value)) return
+  return images[action]()
 }
 async function imageSelected(event: Event) {
-  const input = event.target as HTMLInputElement, file = input.files?.[0], selected = imageSelection
-  input.value = ''; imageSelection = null
-  if (file && selected) await images.importFile(file, selected.selection, selected.key, selected.generation)
+  const selected = imagePicker.value
+  if (disposed || !selected?.input || selected.input !== event.currentTarget) return
+  imagePicker.value = undefined
+  if (event.type === 'cancel' || saveUnsettled.value) return
+  const file = selected.input.files?.[0]
+  selected.input.value = ''
+  if (file) await images.importFile(file, selected.selection, selected.key, selected.generation)
 }
-function openNote(entry: Entry) { inspectionRevision++; notice.value = ''; return runEditor(() => session.openNote(entry.file_id)) }
-function openDraft(draft: DraftSummary) { inspectionRevision++; notice.value = ''; void runEditor(() => session.openDraft(draft.id)) }
-function openPath(action: 'create' | 'copy', format: 'markdown' | 'canvas' = isCanvas.value ? 'canvas' : 'markdown') {
+function beginSelection() {
+  const revision = ++inspectionRevision, page = listRevision
+  notice.value = ''
+  return () => !disposed && revision === inspectionRevision && page === listRevision
+}
+function openNote(entry: Entry) {
+  if (disposed || session.state.loading || !showNoteResults.value || !notePage.value.items.includes(entry)) return
+  const active = beginSelection()
+  return runEditor(() => session.openNote(entry.file_id, { active }))
+}
+function openDraft(row: DraftSummary) {
+  if (disposed || tab.value !== 'drafts' || session.state.view || session.state.loading
+    || !showNoteResults.value || !draftPage.value.items.includes(row)) return
+  const { id, file_id, path, generation, saved_generation } = row
+  const active = beginSelection()
+  void runEditor(() => session.openDraft(id, {
+    active,
+    validate({ draft }) {
+      if (!draft || draft.file_id !== file_id || draft.path !== path
+        || !Number.isSafeInteger(generation) || !Number.isSafeInteger(saved_generation)
+        || saved_generation < 0 || saved_generation > generation
+        || draft.generation < generation || draft.saved_generation < saved_generation) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+    },
+  }))
+}
+function openPath(action: 'create' | 'copy', format: 'markdown' | 'canvas' = isCanvas.value ? 'canvas' : 'markdown', content?: string) {
+  if (disposed || dialog.value || navigationBusy.value || actionBusy.value || session.state.loading
+    || session.state.composing || canvasFieldsPending.value || (action === 'copy' && !session.state.view)) return
   inspectionRevision++
-  dialog.value = { kind: 'path', action, path: '', format, doc: null, busy: false, error: '' }
+  dialog.value = { kind: 'path', owner: documentKey(), generation: session.state.generation,
+    action, path: '', format, content, doc: null, busy: false, error: '' }
   void nextTick(() => pathInput.value?.focus())
 }
-function notePath(value: string, format: 'markdown' | 'canvas') { const path = value.trim(), suffix = format === 'canvas' ? '.canvas' : '.md'; return path.toLowerCase().endsWith(suffix) ? path : `${path}${suffix}` }
+function notePath(value: string, format: 'markdown' | 'canvas') {
+  const path = value.trim(), suffix = format === 'canvas' ? '.canvas' : '.md'
+  const withExtension = path.toLowerCase().endsWith(suffix) ? path : `${path}${suffix}`
+  // Match native path components for interior separators and dots. Keep root or parent markers for native validation.
+  const [first, ...parts] = withExtension.split('/')
+  return [first, ...parts.filter(part => part !== '' && part !== '.')].join('/')
+}
+const fileReviewBlocked = computed(() => dirty.value || saveUnsettled.value || unavailableSaveTarget.value
+  || session.state.composing || imageBlocked.value || canvasFieldsPending.value || navigationBusy.value)
+function requireCurrentFile(doc: NoteDocument) {
+  const draft = session.state.view?.draft
+  if (fileReviewBlocked.value || !draft?.file_id || doc.file_id !== draft.file_id || doc.path !== draft.path
+    || doc.hash !== draft.base_hash || doc.content !== session.state.content || doc.deleted || doc.is_folder) {
+    throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
+  }
+}
+async function prepareFile(request: FileRequest, replacement?: string) {
+  const owner = documentKey(), generation = session.state.generation
+  try {
+    const result = await mobileRequest<MutationIntent>({
+      kind: 'prepare_mutation', action: request.kind, file_id: request.file_id, expected: request.expected,
+      destination: request.destination, ...(replacement === undefined ? {} : { replacement }),
+    })
+    return matchMutation(result, request, ['prepared'])
+  } catch (error) {
+    // An interrupted prepare may already have allocated a native ID. Do not send it again.
+    if (!disposed && owner === documentKey()) interruptedPrepare.value = { request, generation, error: errorCode(error) }
+    throw error
+  }
+}
+
+function openFileOperations(event: Event) {
+  if (disposed || event.currentTarget !== operationsButton.value || !needsFileCheck.value
+    || dialog.value || navigationBusy.value || actionBusy.value || session.state.loading) return
+  return navigateSection('pending')
+}
+
+async function checkPreparation(event: Event) {
+  const review = interruptedPrepare.value, draft = session.state.view?.draft
+  if (!review || !draft || disposed || dialog.value || event.currentTarget !== prepareButton.value
+    || actionBusy.value || fileReviewBlocked.value || review.generation !== session.state.generation) return
+  const { id, edit_session } = draft, { request, generation } = review
+  const active = () => !disposed && interruptedPrepare.value === review && !dialog.value
+    && !fileReviewBlocked.value && generation === session.state.generation
+  actionBusy.value = true
+  try {
+    const status = await mobileRequest<DraftView>({ kind: 'draft_status', draft_id: id })
+    if (!active()) return
+    const stored = status?.draft
+    if (!stored || stored.id !== id || stored.edit_session !== edit_session || stored.file_id !== request.file_id
+      || stored.path !== request.path || stored.base_hash !== request.expected || stored.generation !== generation
+      || stored.saved_generation !== generation || stored.content !== session.state.content
+      || status.pending_save !== null || status.pending_image != null || status.current_error !== null
+      || !status.current || status.current.file_id !== request.file_id || status.current.path !== request.path
+      || status.current.hash !== request.expected || status.current.content !== stored.content
+      || status.current.deleted || status.current.is_folder) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+    const intent = status.pending_mutation === null ? null : matchMutation(status.pending_mutation, request, ['prepared'])
+    interruptedPrepare.value = undefined
+    if (intent) showMutation(intent, status.current)
+  } catch (error) {
+    if (active()) interruptedPrepare.value = { ...review, error: errorCode(error) }
+  }
+  finally { if (!disposed) actionBusy.value = false }
+}
+
 async function reviewFile(action: 'rename' | 'delete') {
   const key = documentKey(), generation = session.state.generation, file = session.state.view?.draft.file_id
-  if (!key || !file || dirty.value || session.state.composing || actionBusy.value) return
+  if (!key || !file || needsFileCheck.value || fileReviewBlocked.value || actionBusy.value || dialog.value) return
+  const active = () => !disposed && key === documentKey() && generation === session.state.generation && !dialog.value
   actionBusy.value = true
   try {
     await session.flush()
+    if (!active() || fileReviewBlocked.value) return
     const doc = await mobileRequest<NoteDocument>({ kind: 'read_note', file_id: file })
-    if (disposed || key !== documentKey() || generation !== session.state.generation) return
+    if (!active()) return
+    requireCurrentFile(doc)
     if (action === 'rename') {
-      dialog.value = { kind: 'path', action, path: doc.path, format: /\.canvas$/i.test(doc.path) ? 'canvas' : 'markdown', doc, busy: false, error: '' }
+      dialog.value = { kind: 'path', owner: key, generation, action, path: doc.path, format: /\.canvas$/i.test(doc.path) ? 'canvas' : 'markdown', doc, busy: false, error: '' }
       await nextTick(); pathInput.value?.focus()
     } else {
-      const intent = await mobileRequest<MutationIntent>({ kind: 'prepare_mutation', action, file_id: doc.file_id, expected: doc.hash, destination: '' })
-      if (!disposed && key === documentKey()) dialog.value = { kind: 'mutation', intent, doc, busy: false, error: '' }
+      const frozen = { kind: action, file_id: doc.file_id, path: doc.path, expected: doc.hash, destination: '' } as const
+      const result = await prepareFile(frozen)
+      if (active() && !fileReviewBlocked.value) showMutation(result, doc)
     }
-  } catch (error) { if (!disposed && key === documentKey()) session.reportError(errorCode(error)) }
+  } catch (error) { if (!disposed && key === documentKey() && !interruptedPrepare.value) session.reportError(errorCode(error)) }
   finally { if (!disposed) actionBusy.value = false }
 }
 async function submitPath() {
   const active = dialog.value
-  if (!active || active.kind !== 'path' || !active.path.trim() || active.busy) return
+  if (disposed || !active || active.kind !== 'path' || !active.path.trim() || active.busy
+    || navigationBusy.value || actionBusy.value || session.state.loading) return
+  if (active.action === 'rename' && needsFileCheck.value) return
   const path = notePath(active.path, active.format); active.busy = true; active.error = ''
   try {
-    if (active.action === 'create') await session.create(path,active.content)
-    else if (active.action === 'copy') await session.copy(path)
-    else {
+    if (active.owner !== documentKey() || active.generation !== session.state.generation
+      || canvasFieldsPending.value) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+    if (active.action !== 'rename') {
+      const current = () => !disposed && dialog.value === active
+      if (active.action === 'create') await session.create(path, active.content, current)
+      else await session.copy(path, current)
+    } else {
       const doc = active.doc
       if (!doc) throw new Error('FILE_NOT_FOUND')
-      const intent = await mobileRequest<MutationIntent>({ kind: 'prepare_mutation', action: 'rename', file_id: doc.file_id, expected: doc.hash, destination: path })
-      if (dialog.value === active) dialog.value = { kind: 'mutation', intent, doc, busy: false, error: '' }
+      requireCurrentFile(doc)
+      const replacement = active.format === 'markdown' ? rebaseImportedImages(doc.content, doc.path, path) : undefined
+      const frozen = { kind: 'rename' as const, file_id: doc.file_id, path: doc.path, expected: doc.hash,
+        destination: path, replacement_hash: await replacementHash(replacement, doc.hash) }
+      if (disposed || dialog.value !== active) return
+      requireCurrentFile(doc)
+      const result = await prepareFile(frozen, replacement)
+      if (disposed || dialog.value !== active) return
+      requireCurrentFile(doc)
+      showMutation(result, doc)
       return
     }
     if (dialog.value === active) dialog.value = null
   } catch (error) { if (dialog.value === active) active.error = errorCode(error) }
   finally { if (dialog.value === active) active.busy = false }
 }
-async function checkMutation() {
-  const active = dialog.value
-  if (!active || active.kind !== 'mutation' || active.busy) return
-  active.busy = true; active.error = ''
-  try {
-    const observed = await mobileRequest<MutationIntent>({ kind: 'observe_mutation', operation_id: active.intent.operation_id })
-    if (dialog.value === active) active.intent = observed
-  } catch (error) { if (dialog.value === active) active.error = errorCode(error) }
-  finally { if (dialog.value === active) active.busy = false }
+function showMutation(intent: MutationIntent, doc: NoteDocument | null) {
+  dialog.value = { kind: 'mutation', owner: documentKey(), generation: session.state.generation,
+    intent, doc, busy: false, error: '' }
 }
-async function finishMutation(intent: MutationIntent) {
+
+function currentMutation(active: MutationDialog) {
+  if (disposed || dialog.value !== active) return false
+  if (active.owner !== documentKey() || (active.owner && (active.generation !== session.state.generation || fileReviewBlocked.value))) {
+    // A late acknowledgement cannot close a new checkout or discard more recent input.
+    dialog.value = null
+    if (active.owner === documentKey()) session.reportError('MOBILE_EDITOR_CONTENT_CHANGED')
+    return false
+  }
+  return true
+}
+
+async function finishMutation(active: MutationDialog) {
+  if (!currentMutation(active)) return
+  if (active.owner) await session.close()
+  if (disposed || dialog.value !== active) return
   dialog.value = null
-  // File actions require a clean draft and freeze the editor until resolved.
-  if (session.state.view) await session.close()
-  if (intent.kind === 'rename') directory.value = parent(intent.destination)
+  if (active.intent.kind === 'rename') directory.value = parent(active.intent.destination)
   notice.value = copy.value.completed; await load()
 }
-async function applyMutation() {
+
+async function resolveMutation(action: 'check' | 'apply_mutation' | 'cancel_mutation') {
   const active = dialog.value
-  if (!active || active.kind !== 'mutation' || active.busy) return
+  if (!active || active.kind !== 'mutation' || active.busy || active.snapshotOnly || !currentMutation(active)) return
+  if (active.error && action !== 'check' && active.intent.state === 'prepared') return
+  const frozen = active.intent
   active.busy = true; active.error = ''
   try {
-    const checked = await mobileRequest<MutationIntent>({ kind: 'observe_mutation', operation_id: active.intent.operation_id })
-    const result = checked.state === 'committed' ? checked : await mobileRequest<MutationIntent>({ kind: 'apply_mutation', operation_id: checked.operation_id })
-    if (dialog.value !== active) return
+    if (frozen.state !== 'prepared') {
+      if (frozen.state === 'committed') await finishMutation(active)
+      else dialog.value = null
+      return
+    }
+    const operation_id = frozen.operation_id
+    const observed = await mobileRequest<MutationIntent>({ kind: 'observe_mutation', operation_id })
+    if (!currentMutation(active)) return
+    let result = matchMutation(observed, frozen, ['prepared', 'committed', 'cancelled', 'rejected'])
+    if (result.state === 'prepared' && action !== 'check') {
+      const reply = await mobileRequest<MutationIntent>({ kind: action, operation_id })
+      if (!currentMutation(active)) return
+      result = matchMutation(reply, frozen, action === 'apply_mutation' ? ['committed'] : ['cancelled', 'committed'])
+    }
     active.intent = result
-    if (result.state === 'committed') await finishMutation(result)
-  } catch (error) { if (dialog.value === active) active.error = errorCode(error) }
+    if (action === 'apply_mutation' && result.state === 'committed') await finishMutation(active)
+    if (action === 'cancel_mutation' && result.state === 'cancelled') dialog.value = null
+  } catch (error) { if (!disposed && dialog.value === active) active.error = errorCode(error) || 'MOBILE_MUTATION_NOT_CONFIRMED' }
   finally { if (dialog.value === active) active.busy = false }
 }
 async function cancelDialog() {
   const active = dialog.value
   if (!active || active.busy) return
   if (active.kind !== 'mutation') { dialog.value = null; return }
-  if (active.intent.state === 'committed') { await finishMutation(active.intent); return }
-  active.busy = true; active.error = ''
-  try {
-    const checked = await mobileRequest<MutationIntent>({ kind: 'observe_mutation', operation_id: active.intent.operation_id })
-    const result = checked.state === 'committed' ? checked : await mobileRequest<MutationIntent>({ kind: 'cancel_mutation', operation_id: checked.operation_id })
-    if (dialog.value !== active) return
-    active.intent = result
-    if (result.state === 'cancelled') dialog.value = null
-  } catch (error) { if (dialog.value === active) active.error = errorCode(error) }
-  finally { if (dialog.value === active) active.busy = false }
+  // Closing after a lost reply must never send another mutation.
+  if (active.snapshotOnly || (active.error && active.intent.state === 'prepared')) {
+    if (active.intent.state === 'prepared' && active.owner === documentKey()) {
+      if (active.owner) pausedMutation.value = active
+      else pausedFiles.set(active.intent.operation_id, { ...active.intent })
+    }
+    dialog.value = null
+    return
+  }
+  await resolveMutation('cancel_mutation')
 }
-async function inspect(operation: PendingOperation) {
-  if (loading.value) return
-  const revision = ++inspectionRevision, key = documentKey()
-  const active = () => !disposed && revision === inspectionRevision && key === documentKey()
+
+async function resumeMutation(event: Event) {
+  const review = pausedMutation.value
+  if (!review || review.owner !== documentKey() || dialog.value || disposed || actionBusy.value
+    || event.currentTarget !== resumeButton.value || saveUnsettled.value || navigationBusy.value
+    || session.state.composing || canvasFieldsPending.value || imageBlocked.value) return
+  const frozen = review.intent
+  actionBusy.value = true
+  try {
+    const observed = await mobileRequest<MutationIntent>({ kind: 'observe_mutation', operation_id: frozen.operation_id })
+    if (disposed || pausedMutation.value !== review || dialog.value) return
+    const result = matchMutation(observed, frozen, ['prepared', 'committed', 'cancelled', 'rejected'])
+    if (session.state.composing || canvasFieldsPending.value || imageBlocked.value) return
+    pausedMutation.value = undefined
+    if (review.owner && (review.generation !== session.state.generation || fileReviewBlocked.value)) {
+      // Report the old result without authorizing a write or closing the edited draft.
+      dialog.value = { ...review, intent: result, snapshotOnly: true, error: 'MOBILE_EDITOR_CONTENT_CHANGED' }
+    } else showMutation(result, review.doc)
+  } catch (error) {
+    if (!disposed && pausedMutation.value === review) review.error = errorCode(error)
+  } finally { if (!disposed) actionBusy.value = false }
+}
+async function inspectDraft(row: PendingOperation, current: () => boolean) {
+  const { operation_id, draft_id, path, destination } = row
+  const save = row.kind === 'save'
+  const invalid = save ? 'MOBILE_SAVE_NOT_CONFIRMED' : 'MOBILE_IMAGE_NOT_CONFIRMED'
+  if (row.state !== 'prepared' || typeof draft_id !== 'string' || !draft_id.trim()
+    || typeof operation_id !== 'string' || !operation_id.trim() || typeof path !== 'string' || !path.trim()
+    || (save ? destination !== '' : typeof destination !== 'string' || !destination.trim())) throw Error(invalid)
+  const result = await mobileRequest<SaveIntent | ImageIntent>({ kind: save ? 'observe_save' : 'observe_image', operation_id })
+  if (!current() || session.state.loading || session.state.view) return
+  if (!result || result.operation_id !== operation_id || result.draft_id !== draft_id || result.path !== path
+    || (save ? 'asset_path' in result : !('asset_path' in result) || 'content' in result)) throw Error(invalid)
+  const validate = 'asset_path' in result ? reviewListedImage(result, destination) : reviewListedSave(result)
+  const { generation, state } = result
+  await session.openDraft(draft_id, {
+    active: current,
+    validate(view) {
+      const draft = view.draft
+      if (!draft || draft.id !== draft_id || draft.path !== path || typeof draft.edit_session !== 'string'
+        || !draft.edit_session.trim() || typeof draft.content !== 'string' || !Number.isSafeInteger(draft.generation)
+        || draft.generation < generation || !Number.isSafeInteger(draft.saved_generation)
+        || draft.saved_generation < 0 || draft.saved_generation > draft.generation) throw Error(invalid)
+      validate(view)
+    },
+  })
+  if (!current()) return
+  if (state === 'committed') notice.value = copy.value.completed
+  await load()
+}
+
+async function inspect(event: Event, operation: PendingOperation | MutationIntent) {
+  const available = () => !disposed && tab.value === 'pending' && !session.state.view && !session.state.loading
+    && !navigationBusy.value && !loading.value && !actionBusy.value && !dialog.value
+  if (!available() || !(event.currentTarget instanceof HTMLElement) || !event.currentTarget.isConnected) return
+  const revision = ++inspectionRevision, page = listRevision
+  const current = () => !disposed && revision === inspectionRevision && page === listRevision
+    && tab.value === 'pending' && !navigationBusy.value && !dialog.value
+  const active = () => available() && current()
+  const paused = pausedFiles.get(operation.operation_id)
+  if ('file_id' in operation ? paused !== operation : !pendingPage.value.items.includes(operation)) return
+  if (paused && paused.kind !== operation.kind) { listError.value = 'MOBILE_MUTATION_NOT_CONFIRMED'; return }
   listError.value = ''
   try {
     if (operation.kind === 'save' || operation.kind === 'image') {
-      const result = await mobileRequest<SaveIntent>({ kind: operation.kind === 'save' ? 'observe_save' : 'observe_image', operation_id: operation.operation_id })
-      if (!active()) return
-      if (result.state === 'committed') notice.value = copy.value.completed
-      if (operation.draft_id) await session.openDraft(operation.draft_id)
-      await load()
+      notice.value = ''
+      await inspectDraft({ ...operation }, current)
     } else {
-      const intent = await mobileRequest<MutationIntent>({ kind: 'observe_mutation', operation_id: operation.operation_id })
+      const row = 'file_id' in operation ? null : { ...operation }
+      const observed = await mobileRequest<MutationIntent>({ kind: 'observe_mutation', operation_id: operation.operation_id })
       if (!active()) return
+      const result = row ? recoverMutation(observed, row) : observed
+      const intent = paused ? matchMutation(result, paused, ['prepared', 'committed', 'cancelled', 'rejected']) : result
       let doc: NoteDocument | null = null
-      if (intent.state !== 'committed') { try { doc = await mobileRequest<NoteDocument>({ kind: 'read_note', file_id: intent.file_id }) } catch { /* The original receipt is still readable. */ } }
-      if (active()) dialog.value = { kind: 'mutation', intent, doc, busy: false, error: '' }
+      if (intent.state === 'prepared') {
+        try {
+          const preview = await mobileRequest<NoteDocument>({ kind: 'read_note', file_id: intent.file_id })
+          if (matchesPreview(preview, intent)) doc = preview
+        } catch { /* The original operation can still be checked after a move or delete. */ }
+      }
+      if (active()) {
+        pausedFiles.delete(intent.operation_id)
+        showMutation(intent, doc)
+      }
     }
   } catch (error) { if (active()) listError.value = errorCode(error) }
 }
+const discardBlocked = computed(() => saveUnsettled.value || session.state.composing || canvasFieldsPending.value
+  || imageBlocked.value || actionBusy.value || navigationBusy.value)
 function reviewDiscard() {
-  const draft = session.state.view?.draft
-  if (draft) dialog.value = { kind: 'discard', id: draft.id, edit_session: draft.edit_session, busy: false, error: '' }
+  if (dialog.value || discardBlocked.value) return
+  const confirm = session.reviewDiscard()
+  if (confirm) dialog.value = { kind: 'discard', confirm, busy: false, error: '' }
 }
 async function discard() {
   const active = dialog.value
-  if (!active || active.kind !== 'discard' || active.busy) return
+  if (!active || active.kind !== 'discard' || active.busy || active.error) return
   active.busy = true
   try {
-    let missing = false
-    try { await mobileRequest({ kind: 'draft_status', draft_id: active.id }) }
-    catch (error) { if (errorCode(error) === 'DRAFT_NOT_FOUND') missing = true; else throw error }
-    if (!missing) await mobileRequest({ kind: 'discard_draft', draft_id: active.id, edit_session: active.edit_session })
-    if (dialog.value !== active) return
+    await active.confirm(() => !disposed && dialog.value === active && !discardBlocked.value)
+    if (disposed || dialog.value !== active) return
     dialog.value = null
-    // The explicit discard must not flush its removed draft again.
-    await session.closeAfterDiscard(active.id)
     await load()
   } catch (error) { if (dialog.value === active) active.error = errorCode(error) }
   finally { if (dialog.value === active) active.busy = false }
@@ -385,9 +755,22 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
     <template #primary><PrimaryNavigation :groups="navigationGroups" :current-name="tab === 'notes' ? 'workspace' : tab" :expanded="compact || primaryExpanded" :system-open="false" @navigate="navigateSection" @toggle-expanded="togglePrimaryExpansion" @toggle-system="() => undefined" /></template>
     <template #secondary>
       <aside class="secondary-sidebar mobile-files">
-        <header class="sidebar-header"><strong>{{ t('文件', 'Files') }}</strong><button class="icon-btn" type="button" :disabled="!ready" :aria-label="copy.newNote" @click="openPath('create', 'markdown')">+</button><button class="icon-btn" type="button" :aria-label="copy.close" @click="secondaryOpen = false"><ControlIcon name="panelClose" /></button></header>
+        <header class="sidebar-header"><strong>{{ t('文件', 'Files') }}</strong><button class="icon-btn" type="button" :disabled="!ready || canvasNavigationBlocked" :aria-label="copy.newNote" @click="openPath('create', 'markdown')">+</button><button class="icon-btn" type="button" :aria-label="copy.close" @click="secondaryOpen = false"><ControlIcon name="panelClose" /></button></header>
         <form v-if="ready" class="file-search" @submit.prevent="search"><input v-model="query" :aria-label="copy.search" :placeholder="copy.search" /><button class="button-secondary">{{ copy.find }}</button></form>
-        <div class="sidebar-content"><p v-if="!ready">{{ booting ? copy.checking : displayError(bootError) }}</p><template v-else><button v-if="directory" class="button-secondary" @click="enterDirectory(parent(directory))">../ {{ directory }}</button><FileTreeNode v-for="node in fileNodes" :key="node.id" :node="node" :active-path="session.state.view?.draft.path ?? null" @open="openTreeNode" /><p v-if="!fileNodes.length">{{ copy.noNotes }}</p><nav v-if="notePage.total > size" class="pagination"><button :disabled="offset === 0 || loading" @click="turnPage(-1)">{{ copy.previous }}</button><button :disabled="offset + size >= notePage.total || loading" @click="turnPage(1)">{{ copy.next }}</button></nav></template></div>
+        <div class="sidebar-content">
+          <p v-if="!ready">{{ booting ? copy.checking : displayError(bootError) }}</p>
+          <template v-else>
+            <button v-if="directory" class="button-secondary" @click="enterDirectory(parent(directory))">../ {{ directory }}</button>
+            <p v-if="loading" role="status">{{ copy.loading }}</p>
+            <p v-else-if="listError" role="alert">{{ displayError(listError) }}</p>
+            <template v-else>
+              <p v-if="notePage.unsearched_large_notes" class="muted">{{ copy.skipped }}</p>
+              <FileTreeNode v-for="node in fileNodes" :key="node.id" :node="node" :active-path="session.state.view?.draft.path ?? null" @open="openTreeNode" />
+              <p v-if="!fileNodes.length">{{ copy.noNotes }}</p>
+              <nav v-if="notePage.total > size" class="pagination"><button :disabled="pageOffsets.notes === 0 || loading" @click="turnPage(-1, 'notes')">{{ copy.previous }}</button><button :disabled="pageOffsets.notes + size >= notePage.total || loading" @click="turnPage(1, 'notes')">{{ copy.next }}</button></nav>
+            </template>
+          </template>
+        </div>
       </aside>
     </template>
     <p v-if="themeError" class="theme-notice" role="status">{{ copy.themeNativeFailed }}<button class="quiet" @click="retryTheme">{{ copy.retry }}</button></p>
@@ -399,61 +782,97 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
     </main>
 
     <main v-else-if="session.state.view" class="editor-page" :aria-busy="session.state.loading">
-      <EditorToolbar touch :modes="isCanvas ? [] : [{id:'wysiwyg',label:t('写作','Writing')},{id:'source',label:t('源码','Source')}]" :mode="editorMode" @mode="changeEditorMode" :status-text="status" :status-kind="session.state.unknownSave ? 'conflict' : dirty ? 'dirty' : 'saved'" :save-label="session.state.saving ? copy.saving : copy.save" :can-save="!navigationBusy && dirty && !session.state.saving && !session.state.composing && !session.state.pendingSave && !session.state.unknownSave && !imageBlocked && !canvasFieldsPending" @save="save">
+      <EditorToolbar touch :modes="isCanvas ? [] : [{id:'wysiwyg',label:t('写作','Writing')},{id:'source',label:t('源码','Source')}]" :mode="editorMode" @mode="changeEditorMode" :status-text="status" :status-kind="session.state.unknownSave ? 'conflict' : dirty ? 'dirty' : 'saved'" :save-label="session.state.saving ? copy.saving : copy.save" :can-save="!navigationBusy && !unavailableSaveTarget && dirty && !saveUnsettled && !session.state.composing && !imageBlocked && !canvasFieldsPending" @save="save">
         <template #actions>
         <button class="button-secondary" :disabled="preview || session.state.composing || Boolean(dialog) || imageBlocked" @click="undo">{{ copy.undo }}</button>
         <button class="button-secondary" :disabled="preview || session.state.composing || Boolean(dialog) || imageBlocked" @click="redo">{{ copy.redo }}</button>
-        <input ref="imageInput" class="sr-only" type="file" accept="image/png,image/jpeg,image/gif,image/webp" :aria-label="copy.addImage" @change="imageSelected" />
+        <input v-if="imagePicker" :key="imagePicker.id" ref="imageInput" class="sr-only" type="file" accept="image/png,image/jpeg,image/gif,image/webp" :aria-label="copy.addImage" @change="imageSelected" @cancel="imageSelected" />
         <details ref="fileActions" class="file-actions"><summary>{{ copy.more }}</summary><div class="action-menu">
           <button v-if="!isCanvas" class="quiet" :disabled="session.state.composing" @click="togglePreview">{{ preview ? copy.editText : copy.preview }}</button>
-          <button v-if="exportAllowed" class="quiet" :disabled="session.state.composing || session.state.saving || imageBlocked" @click="openExport">{{ copy.exportContent }}</button>
-          <button v-if="!isCanvas" class="quiet" :disabled="preview || session.state.composing || session.state.saving || Boolean(session.state.pendingSave) || imageBlocked" @click="selectImage">{{ copy.addImage }}</button>
+          <button v-if="exportAllowed" class="quiet" :disabled="session.state.composing || session.state.saving || imageBlocked || canvasNavigationBlocked" @click="openExport">{{ copy.exportContent }}</button>
+          <button v-if="!isCanvas" class="quiet" :disabled="preview || session.state.composing || saveUnsettled || imageBlocked" @click="selectImage">{{ copy.addImage }}</button>
           <button class="quiet" :disabled="session.state.composing || canvasFieldsPending" @click="openPath('copy')">{{ copy.copy }}</button>
-          <button class="quiet" :disabled="dirty || session.state.saving || actionBusy || imageBlocked" @click="reviewFile('rename')">{{ copy.rename }}</button>
-          <button class="quiet danger" :disabled="dirty || session.state.saving || actionBusy || imageBlocked" @click="reviewFile('delete')">{{ copy.delete }}</button>
-          <button class="quiet" :disabled="session.state.saving || session.state.composing" @click="reviewDiscard">{{ copy.discard }}</button>
+          <button class="quiet" :disabled="fileReviewBlocked || actionBusy || needsFileCheck" @click="reviewFile('rename')">{{ copy.rename }}</button>
+          <button class="quiet danger" :disabled="fileReviewBlocked || actionBusy || needsFileCheck" @click="reviewFile('delete')">{{ copy.delete }}</button>
+          <button class="quiet" :disabled="discardBlocked" @click="reviewDiscard">{{ copy.discard }}</button>
         </div></details>
         </template>
       </EditorToolbar>
-      <section v-if="images.state.busy || images.state.error || images.state.pending || images.state.unknown" class="feedback" :aria-busy="images.state.busy">
+      <section v-if="(hasPausedFile || interruptedPrepare) && !dialog" :key="'prepare-' + documentKey()" class="feedback" role="alert">
+        <p v-if="interruptedPrepare">{{ displayError(interruptedPrepare.error === 'MOBILE_HOST_INTERRUPTED' ? 'MOBILE_MUTATION_NOT_CONFIRMED' : interruptedPrepare.error) }} <small>{{ interruptedPrepare.error }}</small></p>
+        <p v-else>{{ displayError('OPERATION_RECOVERY_REQUIRED') }}</p>
+        <button v-if="interruptedPrepare && interruptedPrepare.generation === session.state.generation" ref="prepareButton" class="quiet"
+          :disabled="actionBusy || fileReviewBlocked" @click="checkPreparation">{{ copy.check }}</button>
+        <button ref="operationsButton" class="quiet" :disabled="navigationBusy || actionBusy || session.state.loading || canvasFieldsPending || session.state.composing || imageBlocked || session.state.saving" @click="openFileOperations">{{ copy.pending }}</button>
+      </section>
+      <section v-if="pausedMutation" class="feedback" role="alert">
+        <p>{{ displayError(pausedMutation.error) }} <code>{{ pausedMutation.intent.operation_id }}</code></p>
+        <button ref="resumeButton" class="quiet" :disabled="actionBusy || saveUnsettled || navigationBusy || session.state.composing || canvasFieldsPending || imageBlocked" @click="resumeMutation">{{ copy.check }}</button>
+      </section>
+      <section v-if="images.state.busy || images.state.error || images.state.pending || images.state.unknown" :key="'image-review-' + documentKey()" ref="imageReview" class="feedback" :aria-busy="imageReviewBusy">
         <p v-if="images.state.busy" role="status">{{ copy.importingImage }}</p>
         <p v-if="images.state.error" role="alert">{{ displayError(images.state.error) }} <small>{{ images.state.error }}</small></p>
         <template v-if="images.state.pending || images.state.unknown">
           <p>{{ copy.imagePending }}</p>
           <details v-if="images.state.pending"><summary>{{ copy.details }}</summary><code>{{ images.state.pending.operation_id }}</code><p>{{ images.state.pending.reference }}</p><code>{{ images.state.pending.hash }}</code><pre>{{ images.state.pending.content_after }}</pre></details>
-          <div class="button-row"><button class="quiet" :disabled="images.state.busy" @click="images.check">{{ copy.check }}</button><button v-if="images.state.pending" :disabled="images.state.busy" @click="images.retry">{{ copy.retryOriginal }}</button><button v-if="images.state.pending" class="quiet" :disabled="images.state.busy" @click="images.cancel">{{ copy.cancelOriginal }}</button></div>
+          <div class="button-row">
+            <button class="quiet" :disabled="imageReviewBusy" @click="reviewImage($event, 'check')">{{ copy.check }}</button>
+            <button v-if="images.state.pending" :disabled="imageReviewBusy" @click="reviewImage($event, 'retry')">{{ copy.retryOriginal }}</button>
+            <button v-if="images.state.pending" class="quiet" :disabled="imageReviewBusy" @click="reviewImage($event, 'cancel')">{{ copy.cancelOriginal }}</button>
+          </div>
         </template>
       </section>
-      <section v-if="session.state.error" class="feedback" role="alert">
-        <p>{{ displayError(session.state.error) }}</p><small>{{ session.state.error }}</small>
-        <div class="button-row"><button class="quiet" @click="runEditor(session.flush)">{{ copy.retryDraft }}</button><button class="quiet" @click="openPath('copy')">{{ copy.copy }}</button></div>
+      <section v-if="unavailableSaveTarget" class="feedback save-target-feedback" role="status">
+        <p>{{ copy.missing }}</p>
+        <button class="quiet" :disabled="session.state.composing || session.state.saving || imageBlocked || canvasFieldsPending" @click="openPath('copy')">{{ copy.copy }}</button>
       </section>
-      <section v-if="session.state.pendingSave || session.state.unknownSave" class="feedback">
+      <section v-if="session.state.error && (!unavailableSaveTarget || session.state.error !== 'FILE_IDENTITY_CHANGED')" class="feedback" role="alert">
+        <p>{{ displayError(session.state.error) }}</p><small>{{ session.state.error }}</small>
+        <div class="button-row"><button class="quiet" @click="runEditor(session.flush)">{{ copy.retryDraft }}</button><button v-if="!unavailableSaveTarget" class="quiet" @click="openPath('copy')">{{ copy.copy }}</button></div>
+      </section>
+      <section v-if="session.state.saveRefreshError" :key="'save-refresh-' + documentKey()" ref="saveRefresh" class="feedback" role="alert">
+        <p>{{ refreshMessage }} <small>{{ session.state.saveRefreshError.code }}</small></p>
+        <p v-if="session.state.saveRefreshError.reason && session.state.saveRefreshError.reason !== session.state.error">
+          {{ displayError(session.state.saveRefreshError.reason) }} <small>{{ session.state.saveRefreshError.reason }}</small>
+        </p>
+        <button class="quiet" :disabled="saveBusy" @click="currentReview($event, saveRefresh) && runEditor(session.checkResult)">{{ copy.refreshSavedNote }}</button>
+      </section>
+      <section v-if="saveNeedsReview && !session.state.saveRefreshError" :key="'save-review-' + documentKey() + '-' + (session.state.pendingSave?.operation_id ?? '')"
+        ref="saveReview" class="feedback" :aria-busy="saveBusy">
         <p>{{ copy.resultPending }}</p>
+        <p v-if="pendingSaveError && pendingSaveError !== session.state.error" role="alert">
+          {{ displayError(pendingSaveError) }} <small>{{ pendingSaveError }}</small>
+        </p>
         <details v-if="session.state.pendingSave"><summary>{{ copy.details }}</summary><code>{{ session.state.pendingSave.operation_id }}</code><pre>{{ session.state.pendingSave.content }}</pre></details>
         <div class="button-row">
-          <button class="quiet" :disabled="session.state.saving" @click="runEditor(session.checkResult)">{{ copy.check }}</button>
-          <button v-if="session.state.pendingSave" :disabled="session.state.saving" @click="runEditor(session.retryOriginal)">{{ copy.retryOriginal }}</button>
-          <button v-if="session.state.pendingSave" class="quiet" :disabled="session.state.saving" @click="runEditor(session.cancelOriginal)">{{ copy.cancelOriginal }}</button>
+          <button class="quiet" :disabled="saveBusy" @click="reviewSave($event, 'checkResult')">{{ copy.check }}</button>
+          <button v-if="session.state.pendingSave" :disabled="saveBusy" @click="reviewSave($event, 'retryOriginal')">{{ copy.retryOriginal }}</button>
+          <button v-if="session.state.pendingSave" class="quiet" :disabled="saveBusy" @click="reviewSave($event, 'cancelOriginal')">{{ copy.cancelOriginal }}</button>
         </div>
       </section>
-      <details v-if="session.state.error === 'REVISION_CONFLICT' && current" class="feedback"><summary>{{ copy.currentVersion }}</summary><pre>{{ current.content }}</pre><button class="quiet" @click="openPath('copy')">{{ copy.copy }}</button></details>
-      <p v-if="session.state.view.current_error" class="feedback">{{ copy.missing }}</p>
-      <MobileCanvas v-if="isCanvas" :key="documentKey()" ref="canvas" :model-value="session.state.content" :language="language"
-        :read-only="Boolean(dialog) || exportOpen || actionBusy || imageBlocked || navigationBusy" @update:model-value="session.edit" @composition-start="session.compositionStart"
-        @composition-end="session.compositionEnd" @error="session.reportError" @image="selectImage" @markdown="text => { openPath('create','markdown'); if(dialog?.kind==='path')dialog.content=text }" @validation="pending => canvasFieldsPending = pending" @link="href => dialog = { kind: 'link', href, busy: false, error: '' }" />
-      <RichEditor v-else-if="editorMode==='wysiwyg'" v-show="!preview" :key="documentKey()" ref="editor" :model-value="session.state.content" :path="session.state.view.draft.path" :label="copy.body" :language="language" :theme="resolvedTheme" :read-only="Boolean(dialog) || exportOpen || actionBusy || imageBlocked || navigationBusy" @update:model-value="session.edit" @composition-start="session.compositionStart" @composition-end="session.compositionEnd" @error="session.reportError" @image="selectImage" @link="href => dialog = { kind: 'link', href, busy: false, error: '' }" />
+      <details v-if="session.state.error === 'REVISION_CONFLICT' && current && !session.state.saveRefreshError && !saveBusy" class="feedback"><summary>{{ copy.currentVersion }}</summary><pre>{{ current.content }}</pre><button class="quiet" @click="openPath('copy')">{{ copy.copy }}</button></details>
+      <p v-if="session.state.view.current_error && !unavailableSaveTarget" class="feedback">{{ copy.missing }}</p>
+      <MobileCanvas v-if="isCanvas" :key="documentKey()" :image-import-blocked="saveUnsettled" ref="canvas" :model-value="session.state.content" :language="language"
+        :read-only="session.state.loading || Boolean(dialog) || exportOpen || actionBusy || imageBlocked || navigationBusy" @update:model-value="session.edit" @composition-start="session.compositionStart"
+        @composition-end="session.compositionEnd" @error="session.reportError" @image="selectImage" @markdown="text => openPath('create', 'markdown', text)" @validation="pending => canvasFieldsPending = pending" @link="reviewLink" />
+      <RichEditor v-else-if="editorMode==='wysiwyg'" v-show="!preview" :key="documentKey()" ref="editor" :model-value="session.state.content" :path="session.state.view.draft.path" :label="copy.body" :language="language" :theme="resolvedTheme" :read-only="Boolean(dialog) || exportOpen || actionBusy || imageBlocked || navigationBusy" @update:model-value="session.edit" @composition-start="session.compositionStart" @composition-end="session.compositionEnd" @error="session.reportError" @image="selectImage" @link="reviewLink" />
       <MobileEditor v-else v-show="!preview" :key="documentKey()" ref="editor" :model-value="session.state.content" :label="copy.body" :language="language"
         :read-only="Boolean(dialog) || exportOpen || actionBusy || imageBlocked || navigationBusy" @update:model-value="session.edit" @composition-start="session.compositionStart"
         @composition-end="session.compositionEnd" @error="session.reportError" />
       <MobilePreview v-if="preview" :content="session.state.content" :path="session.state.view.draft.path" :label="copy.preview"
-        :image-unavailable="copy.imageUnavailable" :image-limit="copy.imageLimit" @link="href => dialog = { kind: 'link', href, busy: false, error: '' }" />
+        :image-unavailable="copy.imageUnavailable" :image-limit="copy.imageLimit" @link="reviewLink" />
     </main>
 
     <WorkspaceLanding v-else-if="tab === 'notes' && !query && !directory" :notes="fileNodes.filter(node => node.type === 'file')" :error="listError || session.state.error" @new-note="openPath('create', 'markdown')" @open-note="path => { const entry = notePage.items.find(item => item.path === path); if (entry) openNote(entry) }">
       <template #actions><button class="button-primary" @click="openPath('create', 'markdown')">{{ copy.newNote }}</button><button class="button-secondary" @click="openPath('create', 'canvas')">{{ canvasCopy.newCanvas }}</button><button class="button-secondary" @click="secondaryOpen = true">{{ t('文件', 'Files') }}</button><button v-if="exportAllowed" class="button-secondary" :disabled="actionBusy || navigationBusy" @click="openExport">{{ copy.exportContent }}</button></template>
     </WorkspaceLanding>
     <main v-else class="notes-page">
+      <template v-if="tab === 'pending'">
+        <section v-for="receipt in unlistedReceipts" :key="receipt.operation_id" class="feedback" role="alert">
+          <p>{{ displayError('MOBILE_MUTATION_NOT_CONFIRMED') }} {{ receipt.path }} <code>{{ receipt.operation_id }}</code></p>
+          <button class="quiet" :disabled="loading || actionBusy || navigationBusy" @click="inspect($event, receipt)">{{ copy.check }}</button>
+        </section>
+      </template>
       <p class="vault-status">{{ copy.ready }}</p>
       <div class="library-actions"><button @click="openPath('create', 'markdown')">{{ copy.newNote }}</button><button class="quiet" @click="openPath('create', 'canvas')">{{ canvasCopy.newCanvas }}</button><button class="quiet" :disabled="loading" @click="load">{{ copy.refresh }}</button><button v-if="exportAllowed" class="quiet" @click="openExport">{{ copy.exportContent }}</button></div>
       <nav class="library-tabs" :aria-label="copy.notes">
@@ -466,26 +885,29 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
       <template v-if="tab === 'notes'">
         <form class="search-row" @submit.prevent="search"><input v-model="query" :aria-label="copy.search" :placeholder="copy.search" /><button class="quiet" :disabled="loading">{{ copy.find }}</button></form>
         <nav class="directory-row" :aria-label="copy.path"><button class="quiet" @click="enterDirectory('')">{{ copy.root }}</button><button v-if="directory" class="quiet" @click="enterDirectory(parent(directory))">../</button><span>{{ directory }}</span></nav>
-        <button v-for="folder in notePage.directories" :key="folder" class="folder-row quiet" @click="enterDirectory(folder)">{{ basename(folder) }}/</button>
-        <p v-if="notePage.unsearched_large_notes" class="muted">{{ copy.skipped }}</p>
-        <button v-for="entry in notePage.items" :key="entry.file_id" class="note-row" data-note-row @click="openNote(entry)"><strong>{{ basename(entry.path) }}</strong><span>{{ entry.path }}</span></button>
-        <p v-if="!loading && !notePage.items.length" class="empty-message">{{ copy.noNotes }}</p>
+        <template v-if="showNoteResults">
+          <button v-for="folder in notePage.directories" :key="folder" class="folder-row quiet" @click="enterDirectory(folder)">{{ basename(folder) }}/</button>
+          <p v-if="notePage.unsearched_large_notes" class="muted">{{ copy.skipped }}</p>
+          <button v-for="entry in notePage.items" :key="listRevision + '-' + entry.file_id" class="note-row" data-note-row @click="openNote(entry)"><strong>{{ basename(entry.path) }}</strong><span>{{ entry.path }}</span></button>
+          <p v-if="!notePage.items.length" class="empty-message">{{ copy.noNotes }}</p>
+        </template>
       </template>
       <template v-else-if="tab === 'drafts'">
-        <button v-for="draft in draftPage.items" :key="draft.id" class="note-row" @click="openDraft(draft)"><strong>{{ draft.path }}</strong><span>{{ copy.draftKept }} · {{ number(draft.bytes) }} B</span></button>
+        <button v-for="draft in draftPage.items" :key="listRevision + '-' + draft.id" class="note-row" @click="openDraft(draft)"><strong>{{ draft.path }}</strong><span>{{ copy.draftKept }} · {{ number(draft.bytes) }} B</span></button>
         <p v-if="!loading && !draftPage.items.length" class="empty-message">{{ copy.noDrafts }}</p>
       </template>
       <template v-else>
-        <button v-for="operation in pendingPage.items" :key="operation.operation_id" class="note-row" @click="inspect(operation)"><strong>{{ operation.path }}</strong><span>{{ copy.check }} · {{ operation.kind }}</span><code>{{ operation.operation_id }}</code></button>
-        <p v-if="!loading && !pendingPage.items.length" class="empty-message">{{ copy.noPending }}</p>
+        <button v-for="operation in pendingPage.items" :key="listRevision + '-' + operation.operation_id" class="note-row" @click="inspect($event, operation)"><strong>{{ operation.path }}</strong><span>{{ copy.check }} · {{ operation.kind }}</span><code>{{ operation.operation_id }}</code></button>
+        <p v-if="!loading && !pendingPage.items.length && !pausedFiles.size" class="empty-message">{{ copy.noPending }}</p>
       </template>
       <p v-if="loading" role="status">{{ copy.loading }}</p>
-      <nav v-if="total > size" class="pagination" :aria-label="copy.notes"><button class="quiet" :disabled="offset === 0 || loading" @click="turnPage(-1)">{{ copy.previous }}</button><span>{{ number(offset + 1) }}–{{ number(Math.min(offset + size, total)) }} / {{ number(total) }}</span><button class="quiet" :disabled="offset + size >= total || loading" @click="turnPage(1)">{{ copy.next }}</button></nav>
+      <nav v-if="showNoteResults && total > size" class="pagination" :aria-label="copy.notes"><button class="quiet" :disabled="offset === 0 || loading" @click="turnPage(-1)">{{ copy.previous }}</button><span>{{ number(offset + 1) }}–{{ number(Math.min(offset + size, total)) }} / {{ number(total) }}</span><button class="quiet" :disabled="offset + size >= total || loading" @click="turnPage(1)">{{ copy.next }}</button></nav>
       <footer><p>{{ copy.storage }}</p><span>OpenNexus {{ version }}</span></footer>
     </main>
 
-    <AppDialog v-if="dialog" :label="copy.review" :dismissible="!dialog.busy" @close="cancelDialog">
-      <section class="mobile-dialog modal-card" aria-labelledby="dialog-title">
+    <AppDialog v-if="dialog" :key="dialogRevision" :label="copy.review" :dismissible="!dialog.busy" @close="cancelDialog">
+      <section class="mobile-dialog modal-card" aria-labelledby="dialog-title" :data-review="dialogRevision"
+        @click.capture="guardDialogEvent" @input.capture="guardDialogEvent" @submit.capture="guardDialogEvent">
         <label class="language dialog-language"><span class="sr-only">{{ copy.language }}</span><select v-model="language" :aria-label="copy.language"><option value="zh-CN">中文</option><option value="en">English</option></select></label><details class="theme-choice"><summary>{{ copy.theme }}</summary><ThemeChoices v-model="themeChoice" :resolved="resolvedTheme" :label="copy.theme" /></details>
         <form v-if="dialog.kind === 'path'" @submit.prevent="submitPath">
           <h2 id="dialog-title">{{ dialog.action === 'create' ? (dialog.format === 'canvas' ? canvasCopy.newCanvas : copy.createTitle) : dialog.action === 'copy' ? copy.copyTitle : copy.renameTitle }}</h2>
@@ -493,26 +915,31 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
           <p>{{ dialog.format === 'canvas' ? (language === 'zh-CN' ? '使用相对路径，例如 画布/想法.canvas。未填写 .canvas 时会自动添加。' : 'Use a relative path such as Canvas/ideas.canvas. The .canvas extension is added when omitted.') : copy.pathHelp }}</p><p v-if="dialog.action !== 'rename'">{{ copy.draftHelp }}</p>
           <details v-if="dialog.doc"><summary>{{ copy.currentVersion }}</summary><pre>{{ dialog.doc.content }}</pre></details>
           <p v-if="dialog.error" role="alert">{{ displayError(dialog.error) }}</p>
-          <div class="button-row"><button type="button" class="quiet" :disabled="dialog.busy" @click="cancelDialog">{{ copy.cancel }}</button><button :disabled="dialog.busy || !dialog.path.trim()">{{ dialog.action === 'rename' ? copy.review : copy.create }}</button></div>
+          <div class="button-row"><button type="button" class="quiet" :disabled="dialog.busy" @click="cancelDialog">{{ copy.cancel }}</button><button :disabled="dialog.busy || !dialog.path.trim() || (dialog.action === 'rename' && needsFileCheck)">{{ dialog.action === 'rename' ? copy.review : copy.create }}</button></div>
         </form>
         <template v-else-if="dialog.kind === 'mutation'">
           <h2 id="dialog-title">{{ dialog.intent.kind === 'delete' ? copy.deleteTitle : copy.renameTitle }}</h2>
           <p v-if="dialog.intent.kind === 'delete'">{{ copy.deleteHelp }}</p><p>{{ copy.frozen }}</p>
+          <p v-if="dialog.intent.replacement_hash">{{ t('移动时会更新此笔记的导入图片链接。', 'Moving this note updates its imported image links.') }}</p>
           <dl><dt>{{ copy.path }}</dt><dd>{{ dialog.intent.path }}</dd><template v-if="dialog.intent.destination"><dt>{{ copy.rename }}</dt><dd>{{ dialog.intent.destination }}</dd></template><dt>{{ copy.original }}</dt><dd><code>{{ dialog.intent.operation_id }}</code></dd><dt>{{ copy.savedVersion }}</dt><dd><code>{{ dialog.intent.expected }}</code></dd></dl>
           <p role="status">{{ dialog.intent.state === 'committed' ? copy.completed : dialog.intent.state === 'cancelled' ? copy.cancelled : dialog.intent.state === 'rejected' ? copy.rejected : copy.prepared }}</p>
           <details v-if="dialog.doc"><summary>{{ copy.currentVersion }}</summary><pre>{{ dialog.doc.content }}</pre></details>
           <p v-if="dialog.error" role="alert">{{ displayError(dialog.error) }} <small>{{ dialog.error }}</small></p>
-          <div class="button-row"><button class="quiet" :disabled="dialog.busy" @click="cancelDialog">{{ dialog.intent.state === 'committed' ? copy.close : copy.cancel }}</button><button class="quiet" :disabled="dialog.busy" @click="checkMutation">{{ copy.check }}</button><button v-if="dialog.intent.state === 'prepared'" :disabled="dialog.busy" @click="applyMutation">{{ copy.confirm }}</button></div>
+          <div class="button-row"><button class="quiet" :disabled="dialog.busy" @click="cancelDialog">{{ dialog.intent.state === 'prepared' && !dialog.error ? copy.cancel : copy.close }}</button>
+            <template v-if="dialog.intent.state === 'prepared' && !dialog.snapshotOnly">
+              <button class="quiet" :disabled="dialog.busy" @click="resolveMutation('check')">{{ copy.check }}</button>
+              <button :disabled="dialog.busy || Boolean(dialog.error)" @click="resolveMutation('apply_mutation')">{{ copy.confirm }}</button>
+            </template></div>
         </template>
         <template v-else-if="dialog.kind === 'link'">
           <h2 id="dialog-title">{{ copy.linkAddress }}</h2><pre>{{ dialog.href }}</pre>
           <p v-if="dialog.error" role="alert">{{ displayError(dialog.error) }}</p>
-          <div class="button-row"><button class="quiet" :disabled="dialog.busy" @click="cancelDialog">{{ copy.close }}</button><button :disabled="dialog.busy || !canOpenLink(dialog.href)" @click="openReviewedLink">{{ copy.open }}</button></div>
+          <div class="button-row"><button class="quiet" :disabled="dialog.busy" @click="cancelDialog">{{ copy.close }}</button><button :disabled="dialog.busy || !canOpenLink(dialog)" @click="openReviewedLink">{{ copy.open }}</button></div>
         </template>
         <template v-else>
           <h2 id="dialog-title">{{ copy.discardTitle }}</h2><p>{{ copy.discardHelp }}</p>
           <p v-if="dialog.error" role="alert">{{ displayError(dialog.error) }}</p>
-          <div class="button-row"><button class="quiet" :disabled="dialog.busy" @click="cancelDialog">{{ copy.cancel }}</button><button class="danger" :disabled="dialog.busy" @click="discard">{{ copy.discard }}</button></div>
+          <div class="button-row"><button class="quiet" :disabled="dialog.busy" @click="cancelDialog">{{ copy.cancel }}</button><button class="danger" :disabled="dialog.busy || Boolean(dialog.error) || discardBlocked" @click="discard">{{ copy.discard }}</button></div>
         </template>
       </section>
     </AppDialog>
@@ -520,7 +947,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
     <AppDialog v-if="preferencesOpen" :label="t('设置', 'Settings')" @close="preferencesOpen = false"><section class="mobile-dialog modal-card"><header class="preferences-title"><h2>{{ t('设置', 'Settings') }}</h2><button type="button" class="button-secondary" @click="preferencesOpen = false">{{ copy.close }}</button></header>
       <nav class="preferences-sections" :aria-label="t('设置分类', 'Settings sections')"><button class="button-secondary" :aria-pressed="preferencesTab === 'appearance'" @click="preferencesTab = 'appearance'">{{ t('外观与语言', 'Appearance and language') }}</button><button v-if="credentialsEnabled" class="button-secondary" :aria-pressed="preferencesTab === 'sync'" @click="preferencesTab = 'sync'">{{ t('同步账户', 'Sync account') }}</button></nav>
       <template v-if="preferencesTab === 'appearance' || !credentialsEnabled"><label>{{ copy.language }}<select v-model="language" :aria-label="copy.language"><option value="zh-CN">中文</option><option value="en">English</option></select></label><ThemeChoices v-model="themeChoice" :resolved="resolvedTheme" :label="copy.theme" /></template>
-      <NativeSyncConnection v-else ref="authPanel" />
+      <NativeSyncConnection v-else ref="authPanel" :sync-enabled="syncEnabled" />
     </section></AppDialog>
   </WorkspaceFrame>
 </template>

@@ -9,8 +9,13 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
+#[path = "workspace_file_ops.rs"]
+mod file_ops;
 #[path = "workspace_watch.rs"]
 mod watch;
+#[path = "workspace_writes.rs"]
+mod writes;
+pub(crate) use watch::SnapshotPlan;
 pub use watch::{ScanStats, WatchStatus, WorkspaceChange};
 
 #[derive(Debug, Serialize)]
@@ -177,6 +182,7 @@ impl Workspace {
             CREATE TABLE IF NOT EXISTS file_ops (id TEXT PRIMARY KEY,kind TEXT NOT NULL,path TEXT NOT NULL,destination TEXT NOT NULL,hash TEXT NOT NULL,content BLOB NOT NULL,state TEXT NOT NULL DEFAULT 'pending');
             CREATE TABLE IF NOT EXISTS directory_ops(id TEXT PRIMARY KEY,path TEXT NOT NULL,destination TEXT NOT NULL,kind TEXT NOT NULL,manifest TEXT NOT NULL,operations TEXT NOT NULL,state TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS outbox (operation_id TEXT PRIMARY KEY,file_id TEXT NOT NULL,revision INTEGER NOT NULL,path TEXT NOT NULL,hash TEXT NOT NULL,operation TEXT NOT NULL,content BLOB NOT NULL,state TEXT NOT NULL DEFAULT 'pending');
+            CREATE TABLE IF NOT EXISTS file_op_result_hashes (operation_id TEXT PRIMARY KEY,hash TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS operations (operation_id TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,state TEXT NOT NULL,result TEXT);
             CREATE TABLE IF NOT EXISTS sync_bindings (id TEXT PRIMARY KEY,endpoint TEXT NOT NULL,remote_vault TEXT NOT NULL,account TEXT NOT NULL,state TEXT NOT NULL,cursor INTEGER NOT NULL DEFAULT 0);
             CREATE UNIQUE INDEX IF NOT EXISTS sync_active ON sync_bindings(state) WHERE state='active';
@@ -415,8 +421,16 @@ impl Workspace {
             .optional()?)
     }
 
-    fn scan_dir(&self, dir: &Path, paths: &mut Vec<String>, images: bool) -> Result<()> {
+    fn scan_dir_checked(
+        &self,
+        dir: &Path,
+        paths: &mut Vec<String>,
+        images: bool,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        check()?;
         for item in fs::read_dir(dir)? {
+            check()?;
             let path = item?.path();
             let relative = path
                 .strip_prefix(&self.root)
@@ -433,7 +447,7 @@ impl Workspace {
             }
             if path.is_dir() {
                 paths.push(relative);
-                self.scan_dir(&path, paths, images)?;
+                self.scan_dir_checked(&path, paths, images, check)?;
             } else if path.extension().is_some_and(|e| {
                 e.eq_ignore_ascii_case("md")
                     || e.eq_ignore_ascii_case("canvas")
@@ -446,7 +460,7 @@ impl Workspace {
                 paths.push(relative);
             }
         }
-        Ok(())
+        check()
     }
 
     pub fn scan(&mut self) -> Result<Vec<Entry>> {
@@ -647,127 +661,16 @@ impl Workspace {
     ) -> Result<Entry> {
         let (identity, authorize) = authorization;
         authorize()?;
-        if Uuid::parse_str(operation_id).is_err() {
-            return Err(HostError::new("OPERATION_ID_INVALID"));
-        }
-        content.validate(self, path)?;
-        if origin != "local" && origin != "remote" {
-            return Err(HostError::new("INVALID_ORIGIN"));
-        }
-        let digest = content.digest();
-        let fingerprint = hash(
-            &serde_json::to_vec(&(path, expected, &digest, origin))
-                .map_err(|_| HostError::new("INVALID_OPERATION"))?,
-        );
-        let previous: Option<String> = self
-            .db
-            .query_row(
-                "SELECT fingerprint FROM operations WHERE operation_id=?1",
-                [operation_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(previous) = previous {
-            if previous != fingerprint {
-                return Err(HostError::new("OPERATION_PAYLOAD_CONFLICT"));
-            }
-            self.recover()?;
-            let receipt = self
-                .operation(operation_id)?
-                .ok_or_else(|| HostError::new("DATABASE_ERROR"))?;
-            if receipt["state"] != "committed" {
-                return Err(HostError::new("RECOVERY_CONFLICT"));
-            }
-            return serde_json::from_value(receipt["result"].clone())
-                .map_err(|_| HostError::new("DATABASE_ERROR"));
-        }
-        crate::experiment_import::check_new_write(
-            &self.db,
-            &self.vault_id,
-            operation_id,
+        self.prepare_write_checked(
             path,
             expected,
-            &digest,
-            (origin, identity),
-        )?;
-        let target = self.resolve(path)?;
-        let current = if target.exists() {
-            crate::payloads::hash_file(&target)?
-        } else {
-            String::new()
-        };
-        if current != expected {
-            return Err(HostError::new("REVISION_CONFLICT"));
-        }
-        let mut previous = self.entry(path)?;
-        if let Some(id) = identity {
-            // 墓碑元数据可以把旧路径让给新的远端身份。
-            if let Some(retired) = previous
-                .as_ref()
-                .filter(|entry| entry.deleted && entry.file_id != id)
-            {
-                self.db.execute(
-                    "UPDATE files SET path=?2 WHERE id=?1 AND deleted=1",
-                    params![
-                        retired.file_id,
-                        format!(".ainote/retired/{}", retired.file_id)
-                    ],
-                )?;
-                previous = None;
-            }
-            if previous.is_none() {
-                let retired: Option<(String, bool)> = self
-                    .db
-                    .query_row("SELECT path,deleted FROM files WHERE id=?1", [id], |r| {
-                        Ok((r.get(0)?, r.get(1)?))
-                    })
-                    .optional()?;
-                if let Some((_, deleted)) = retired {
-                    if !deleted {
-                        return Err(HostError::new("PATH_CONFLICT"));
-                    }
-                    self.db.execute(
-                        "UPDATE files SET path=?2 WHERE id=?1 AND deleted=1",
-                        params![id, path],
-                    )?;
-                    previous = self.entry(path)?;
-                }
-            }
-        }
-        if identity.is_some_and(|id| previous.as_ref().is_some_and(|entry| entry.file_id != id)) {
-            return Err(HostError::new("PATH_CONFLICT"));
-        }
-        let file_id = previous.map_or_else(
-            || {
-                identity
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| Uuid::new_v4().to_string())
-            },
-            |entry| entry.file_id,
-        );
-        content.store(self, operation_id)?;
-        let tx = self.db.transaction()?;
-        tx.execute(
-            "INSERT INTO operations VALUES (?1,?2,'pending',NULL)",
-            params![operation_id, fingerprint],
-        )?;
-        tx.execute(
-            "INSERT INTO journal VALUES (?1,?2,?3,?4,?5,?6,'pending')",
-            params![
-                operation_id,
-                file_id,
-                path,
-                expected,
-                b"".as_slice(),
-                origin
-            ],
-        )?;
-        // 拒绝会丢弃未提交事务：不会发布可恢复写入或 outbox 条目，也不会重放无引用载荷。
-        authorize()?;
-        tx.commit()?;
-        self.apply_stored_journal(operation_id, &file_id, path, expected, origin)?;
-        self.entry(path)?
-            .ok_or_else(|| HostError::new("FILE_NOT_FOUND"))
+            content,
+            origin,
+            operation_id,
+            (identity, &|| Ok(())),
+        )?
+        .accept_with(authorize)?
+        .complete()
     }
 
     fn apply_journal(
@@ -1263,19 +1166,16 @@ impl Workspace {
         operation_id: &str,
         origin: &str,
     ) -> Result<serde_json::Value> {
-        let id =
-            self.prepare_file_op_with_id(kind, path, destination, expected, operation_id, origin)?;
-        if self
-            .operation(&id)?
-            .is_some_and(|v| v["state"] == "committed")
-        {
-            return self
-                .operation(&id)?
-                .ok_or_else(|| HostError::new("DATABASE_ERROR"));
-        }
-        self.apply_file_op(&id)?;
-        self.operation(&id)?
-            .ok_or_else(|| HostError::new("DATABASE_ERROR"))
+        self.prepare_mutation_checked(
+            kind,
+            path,
+            destination,
+            expected,
+            (operation_id, origin),
+            &|| Ok(()),
+        )?
+        .accept_with(|| Ok(()))?
+        .complete()
     }
 
     fn prepare_file_op_with_id(
@@ -1287,84 +1187,24 @@ impl Workspace {
         id: &str,
         origin: &str,
     ) -> Result<String> {
-        if !matches!(origin, "local" | "remote")
-            || !matches!(kind, "rename" | "delete")
-            || Uuid::parse_str(id).is_err()
-        {
-            return Err(HostError::new("INVALID_OPERATION"));
-        }
-        let fingerprint = hash(
-            &serde_json::to_vec(&(kind, path, destination, expected, origin))
-                .map_err(|_| HostError::new("INVALID_OPERATION"))?,
-        );
-        let previous: Option<String> = self
-            .db
-            .query_row(
-                "SELECT fingerprint FROM operations WHERE operation_id=?1",
-                [id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(previous) = previous {
-            if previous != fingerprint {
-                return Err(HostError::new("OPERATION_PAYLOAD_CONFLICT"));
-            }
-            self.recover()?;
-            if self
-                .operation(id)?
-                .is_some_and(|v| v["state"] == "conflict")
-            {
-                return Err(HostError::new("RECOVERY_CONFLICT"));
-            }
-            return Ok(id.to_owned());
-        }
-        if kind == "rename"
-            && self.resolve(destination)?.exists()
-            && (path == destination || !self.paths_alias(path, destination)?)
-        {
-            return Err(HostError::new("PATH_CONFLICT"));
-        }
-        let source = self.resolve(path)?;
-        if !source.is_file() {
-            return Err(HostError::new("FILE_NOT_FOUND"));
-        }
-        if crate::payloads::hash_file(&source)? != expected {
-            return Err(HostError::new("REVISION_CONFLICT"));
-        }
-        self.entry(path)?
-            .ok_or_else(|| HostError::new("FILE_NOT_FOUND"))?;
-        self.store_payload_file(id, &source, expected)?;
-        let tx = self.db.transaction()?;
-        tx.execute(
-            "INSERT INTO operations VALUES (?1,?2,'pending',NULL)",
-            params![id, fingerprint],
-        )?;
-        tx.execute(
-            "INSERT INTO file_ops VALUES (?1,?2,?3,?4,?5,?6,'pending',?7)",
-            params![
-                id,
-                kind,
-                path,
-                destination,
-                expected,
-                b"".as_slice(),
-                origin
-            ],
-        )?;
-        tx.commit()?;
-        Ok(id.to_owned())
+        self.prepare_mutation_checked(kind, path, destination, expected, (id, origin), &|| Ok(()))?
+            .accept_with(|| Ok(()))?
+            .original_id()
     }
 
     fn apply_file_op(&mut self, id: &str) -> Result<()> {
-        let (kind, path, destination, expected, content, origin): (
+        let (kind, path, destination, expected, content, origin, result_hash): (
             String,
             String,
             String,
             String,
             Vec<u8>,
             String,
+            String,
         ) = self.db.query_row(
-            "SELECT kind,path,destination,hash,content,origin FROM file_ops WHERE id=?1",
+            "SELECT kind,path,destination,hash,content,origin,
+                    COALESCE((SELECT hash FROM file_op_result_hashes WHERE operation_id=file_ops.id),hash)
+             FROM file_ops WHERE id=?1",
             [id],
             |r| {
                 Ok((
@@ -1374,16 +1214,17 @@ impl Workspace {
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
                 ))
             },
         )?;
-        if self.payload_ref(id)?.is_none() {
+        if self.payload_ref(id)?.is_none() && result_hash == expected {
             self.store_payload(id, &content)?;
         }
         let (digest, size) = self
             .payload_ref(id)?
             .ok_or_else(|| HostError::new("SYNC_SPOOL_CORRUPT"))?;
-        if digest != expected || !(0..=100 * 1024 * 1024).contains(&size) {
+        if digest != result_hash || !(0..=100 * 1024 * 1024).contains(&size) {
             return Err(HostError::new("SYNC_SPOOL_CORRUPT"));
         }
         let mut payload =
@@ -1404,7 +1245,7 @@ impl Workspace {
             trash.join(id)
         };
         let target_conflict = target.exists()
-            && (linked(&target)? || crate::payloads::hash_file(&target)? != expected);
+            && (linked(&target)? || crate::payloads::hash_file(&target)? != result_hash);
         if source_conflict || target_conflict {
             let tx = self.db.transaction()?;
             tx.execute("UPDATE file_ops SET state='conflict' WHERE id=?1", [id])?;
@@ -1451,8 +1292,8 @@ impl Workspace {
                 params![destination, previous.file_id],
             )?;
             tx.execute(
-                "UPDATE files SET path=?1,revision=revision+1 WHERE id=?2",
-                params![destination, previous.file_id],
+                "UPDATE files SET path=?1,revision=revision+1,hash=?3 WHERE id=?2",
+                params![destination, previous.file_id, result_hash],
             )?;
             if origin == "local" {
                 tx.execute("INSERT INTO outbox SELECT ?1,id,revision,path,hash,'put',?2,'pending' FROM files WHERE id=?3", params![id,b"".as_slice(),previous.file_id])?;
@@ -1505,11 +1346,16 @@ impl Workspace {
             }
         }
         tx.execute("INSERT INTO sync_observed SELECT id,path,hash,deleted FROM files WHERE id=?1 ON CONFLICT(file_id) DO UPDATE SET path=excluded.path,hash=excluded.hash,deleted=excluded.deleted",[&previous.file_id])?;
+        tx.execute(
+            "DELETE FROM file_op_result_hashes WHERE operation_id=?1",
+            [id],
+        )?;
         tx.execute("DELETE FROM file_ops WHERE id=?1", [id])?;
         let mut result = previous;
         result.revision += 1;
         if kind == "rename" {
             result.path = destination;
+            result.hash = result_hash;
         } else {
             result.deleted = true;
         }

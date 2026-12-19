@@ -387,6 +387,88 @@ fn rename_cycle_resumes_after_staging_rename_or_file_commit_before_cursor() {
     }
 }
 
+#[test]
+fn local_move_with_new_content_resumes_on_peer_after_its_original_rename() {
+    let before = "# note\\r\\n![](attachments/ab/image.png)\\r\\n";
+    let after = "# note\\r\\n![](../attachments/ab/image.png)\\r\\n";
+    let destination = "folder/note.md";
+    let mut pair = Pair::new(&[("note.md", before)]);
+    let entry = pair.source.read("note.md").unwrap().entry;
+    let operation = uuid::Uuid::new_v4().to_string();
+
+    pair.source
+        .prepare_mutation_with_payload(
+            "rename",
+            "note.md",
+            destination,
+            &entry.hash,
+            (&operation, "local", Some(after)),
+            &|| Ok(()),
+        )
+        .unwrap()
+        .accept_with(|| Ok(()))
+        .unwrap()
+        .complete()
+        .unwrap();
+    pair.source.sync_capture(&pair.source_binding.id).unwrap();
+
+    let revision = pair.next().unwrap();
+    let final_hash = crate::workspace::hash(after.as_bytes());
+    assert_ne!(entry.hash, final_hash);
+    assert_eq!(revision.operation_id, operation);
+    assert_eq!(revision.file_id, entry.file_id);
+    assert_eq!(revision.path, destination);
+    assert_eq!(revision.hash.as_deref(), Some(final_hash.as_str()));
+    assert_eq!(revision.base_revision + 1, revision.sequence);
+    pair.peer
+        .sync_set_boundary(&pair.peer_binding.id, revision.sequence)
+        .unwrap();
+    pair.peer
+        .sync_stage(&pair.peer_binding.id, &revision)
+        .unwrap();
+    let rename_id: String = pair
+        .peer
+        .db
+        .query_row(
+            "SELECT rename_id FROM sync_inbox WHERE binding=?1 AND sequence=?2",
+            rusqlite::params![pair.peer_binding.id, revision.sequence],
+            |r| r.get(0),
+        )
+        .unwrap();
+    // The peer can reopen after the path move but before applying the new bytes.
+    pair.peer
+        .mutate_with_origin(
+            "rename",
+            "note.md",
+            destination,
+            &entry.hash,
+            &rename_id,
+            "remote",
+        )
+        .unwrap();
+    assert_eq!(pair.peer.read(destination).unwrap().content, before);
+    assert_eq!(
+        pair.peer.sync_binding().unwrap().unwrap().cursor,
+        revision.base_revision
+    );
+    pair.reopen();
+    assert!(pair.peer.sync_apply_pending(&pair.peer_binding.id).unwrap());
+    assert!(!pair.peer.sync_apply_pending(&pair.peer_binding.id).unwrap());
+    assert_eq!(
+        pair.peer.sync_binding().unwrap().unwrap().cursor,
+        revision.sequence
+    );
+    pair.assert_file(destination, after, &entry.file_id);
+    assert!(!pair.peer_root.path().join("note.md").exists());
+    assert_eq!(pair.peer.pending_count().unwrap(), 0);
+    pair.ack(&revision);
+    assert!(pair
+        .source
+        .sync_next(&pair.source_binding.id)
+        .unwrap()
+        .is_none());
+}
+
 #[cfg(windows)]
 #[test]
 fn external_rename_chain_orders_case_insensitive_destination_occupants() {

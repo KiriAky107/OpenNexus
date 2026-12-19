@@ -1,0 +1,70 @@
+name: Android native save identity
+
+on:
+  push:
+    branches: [feat/android-sync-foreground]
+    paths:
+      - .github/workflows/android-native-save-identity.yml
+      - frontend/src-tauri/src/mobile_drafts.rs
+      - frontend/src-tauri/src/mobile_images.rs
+      - frontend/src-tauri/src/mobile_workspace.rs
+
+permissions:
+  contents: read
+
+jobs:
+  native-save-identity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: '2'
+    defaults:
+      run:
+        working-directory: frontend/src-tauri
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test that a frozen save cannot overwrite a moved or replaced file
+        shell: bash
+        run: |
+          set -euo pipefail
+          result=$(cargo test --lib --no-default-features --locked \
+            mobile_workspace::tests::stale_mobile_save_rejects_moved_or_replaced_file_and_keeps_later_draft \
+            -- --exact --nocapture)
+          printf '%s\n' "$result"
+          grep -Fq '1 passed; 0 failed; 0 ignored' <<< "$result"
+      - name: Test draft discard ownership and pending save protection
+        shell: bash
+        run: |
+          set -euo pipefail
+          for test_name in \
+            mobile_workspace::tests::discard_requires_the_reviewed_canvas_revision_and_session \
+            mobile_workspace::tests::discarded_pending_draft_cannot_be_saved_by_a_late_apply_and_copy_keeps_both_texts
+          do
+            result=$(cargo test --lib --no-default-features --locked "$test_name" -- --exact --nocapture) || {
+              printf '%s\n' "$result"
+              exit 1
+            }
+            printf '%s\n' "$result"
+            grep -Fq '1 passed; 0 failed; 0 ignored' <<< "$result"
+          done
+      - name: Test image recovery and concurrent draft changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          for test_name in \
+            mobile_drafts::images::tests::recovered_canvas_image_rejects_changed_document_before_asset_write \
+            mobile_drafts::images::tests::late_canvas_image_commit_preserves_new_input_session_and_cancellation \
+            mobile_drafts::images::tests::image_original_intent_preserves_bytes_and_relative_reference_after_reopen \
+            mobile_drafts::images::tests::image_recovery_after_object_commit_cannot_duplicate_or_overwrite_later_text \
+            mobile_drafts::images::tests::image_object_commit_before_draft_ack_recovers_original_once
+          do
+            result=$(cargo test --lib --no-default-features --locked "$test_name" -- --exact --nocapture) || {
+              printf '%s\n' "$result"
+              exit 1
+            }
+            printf '%s\n' "$result"
+            grep -Fq '1 passed; 0 failed; 0 ignored' <<< "$result"
+          done
