@@ -6,6 +6,10 @@ import { t as translate } from '@/i18n'
 const props=defineProps<{nodes:CanvasNode[];edges:CanvasEdge[];selected:string[];blocked?:boolean;touch?:boolean;language?:string}>()
 defineEmits<{close:[];locate:[id:string];selectEdge:[id:string]}>()
 const t=(zh:string,en:string)=>props.language==='en'?en:props.language==='zh-CN'?zh:translate(zh,en)
+const element = ref<HTMLElement>()
+function ownsControl(event: Event) {
+  return event.currentTarget instanceof Node && element.value?.contains(event.currentTarget)
+}
 const filter=ref(''),count=ref(100)
 const filtered=computed(()=>props.nodes.filter(node=>`${node.text??''} ${node.file??''} ${node.url??''} ${node.label??''}`.toLowerCase().includes(filter.value.trim().toLowerCase())))
 const graph=computed(()=>new Map(props.nodes.map(node=>[node.id,node])))
@@ -13,13 +17,13 @@ watch(filter,()=>count.value=100)
 </script>
 
 <template>
-  <aside class="canvas-inspector" :class="{'touch-inspector':touch}" :aria-label="t('画布节点与连接','Canvas nodes and connections')">
+  <aside ref="element" class="canvas-inspector" :class="{'touch-inspector':touch}" :aria-label="t('画布节点与连接','Canvas nodes and connections')">
     <div class="canvas-inspector-heading"><strong>{{ t('节点与属性','Nodes and properties') }}</strong><button type="button" class="button-secondary canvas-icon-button" :disabled="blocked" :aria-label="t('收起右侧栏','Collapse right sidebar')" :title="t('收起右侧栏','Collapse right sidebar')" @click="$emit('close')"><ControlIcon name="close" :size="16" /></button></div>
     <p class="subtle"><slot name="hint">{{ t('Shift 选择两个节点后连接；拖动空白区域框选，空格拖动平移。','Shift-select two nodes to connect. Drag empty space to select; Space-drag to pan.') }}</slot></p>
     <slot />
     <h3>{{ t('节点列表','Node list') }} · {{ nodes.length }}</h3><input v-model="filter" class="input" :aria-label="t('筛选画布节点','Filter canvas nodes')" />
-    <div class="canvas-node-list"><button v-for="node in filtered.slice(0,count)" :key="node.id" class="button-secondary" :disabled="blocked" :aria-pressed="selected.includes(node.id)" :data-list-node-id="node.id" :title="String(node.text??node.file??node.url??node.label??'')" @click="$emit('locate',node.id)"><span class="node-kind">{{ node.type }} · </span><span class="node-label">{{ nodeLabel(node) }}</span></button><button v-if="count<filtered.length" class="button-secondary" @click="count+=100">{{ t('更多节点','More nodes') }}</button></div>
-    <h3>{{ t('连接列表','Connection list') }} · {{ edges.length }}</h3><div class="canvas-node-list"><button v-for="edge in edges.filter(value=>!selected.length||selected.includes(value.fromNode)||selected.includes(value.toNode)).slice(0,100)" :key="edge.id" class="button-secondary" :disabled="blocked" @click="$emit('selectEdge',edge.id)">{{ connectionLabel(edge,graph) }}</button></div>
+    <div class="canvas-node-list"><button v-for="node in filtered.slice(0,count)" :key="node.id" class="button-secondary" :disabled="blocked" :aria-pressed="selected.includes(node.id)" :data-list-node-id="node.id" :title="String(node.text??node.file??node.url??node.label??'')" @click="ownsControl($event) && $emit('locate',node.id)"><span class="node-kind">{{ node.type }} · </span><span class="node-label">{{ nodeLabel(node) }}</span></button><button v-if="count<filtered.length" class="button-secondary" @click="count+=100">{{ t('更多节点','More nodes') }}</button></div>
+    <h3>{{ t('连接列表','Connection list') }} · {{ edges.length }}</h3><div class="canvas-node-list"><button v-for="edge in edges.filter(value=>!selected.length||selected.includes(value.fromNode)||selected.includes(value.toNode)).slice(0,100)" :key="edge.id" class="button-secondary" :disabled="blocked" @click="ownsControl($event) && $emit('selectEdge',edge.id)">{{ connectionLabel(edge,graph) }}</button></div>
   </aside>
 </template>
 

@@ -136,7 +136,16 @@ const edgePropertyValues=computed(()=>Object.fromEntries(['label','fromNode','to
 const nodeFieldKey=(key:string)=>key==='value'?activeNode.value?.type==='text'?'text':activeNode.value?.type==='file'?'file':activeNode.value?.type==='link'?'url':'label':key
 function propertyInput(key:string,event:Event,edge=false){field(event,edge?key:nodeFieldKey(key),edge,['x','y','width','height'].includes(key))}
 function propertyEnd(key:string,event:CompositionEvent,edge=false){endComposition(event,edge?key:nodeFieldKey(key),edge)}
-function locateNode(id:string){keyboardSelect(id);if(selected.value[0]!==id||composing.value||invalidFields.value.size||!gestures)return;const node=nodes.value.find(node=>node.id===id);if(node)gestures.viewport={zoom:Math.min(1.5,view.value.zoom),x:dimensions.value.width/2-(node.x+node.width/2)*Math.min(1.5,view.value.zoom),y:dimensions.value.height/2-(node.y+node.height/2)*Math.min(1.5,view.value.zoom)};revision.value++}
+function locateNode(id: string) {
+  const node = keyboardSelect(id)
+  if (!node || !gestures) return
+  const zoom = Math.min(1.5, view.value.zoom)
+  gestures.viewport = {
+    zoom, x: dimensions.value.width / 2 - (node.x + node.width / 2) * zoom,
+    y: dimensions.value.height / 2 - (node.y + node.height / 2) * zoom,
+  }
+  revision.value++
+}
 function discardFields(event?: MouseEvent) {
   if (disposed || props.readOnly || composing.value) return
   if (event && (event.currentTarget as HTMLElement).dataset.review !== String(discardRevision.value)) return
@@ -165,7 +174,11 @@ function requestOpen(node: CanvasNode) {
 }
 const sceneOrder = computed(() => new Map(nodes.value.map((node,index) => [node.id,index])))
 const sceneNodeLookup = computed(() => { revision.value; return geometry?.nodes })
-function selectEdge(id: string) { if (composing.value || invalidFields.value.size || props.readOnly) return; edgeId.value = id; selected.value = [] }
+function selectEdge(id: string) {
+  if (disposed || props.readOnly || propertyEditPending.value || addType.value || !geometry?.edges.has(id)) return
+  edgeId.value = id
+  selected.value = []
+}
 const edges = computed(() => { revision.value; return geometry?.project(gestures?.preview ?? new Map()).filter(item => item.geometry && intersects(item.geometry.bounds, bounds.value)) ?? [] })
 const hasSelection = computed(() => Boolean(selected.value.length || activeEdge.value))
 const title = (node: CanvasNode) => node.type === 'text' ? node.text ?? '' : node.type === 'file' ? node.file ?? '' : node.type === 'link' ? node.url ?? '' : node.label ?? ''
@@ -179,7 +192,14 @@ function guarded(action: () => unknown, operation?: 'field' | CanvasNode['type']
 }
 function point(event: PointerEvent) { const box = host.value!.getBoundingClientRect(); return { x: event.clientX - box.left, y: event.clientY - box.top } }
 function down(event: PointerEvent) {
-  if (!gestures || !host.value || event.button > 0 || propertyEditPending.value || addType.value) return
+  if (disposed || !gestures || !host.value || event.button > 0 || propertyEditPending.value || addType.value) return
+  // The scene can still show a deleted item until Vue patches the DOM. A stale
+  // press must never acquire a pointer, even as the second finger of a pinch.
+  const target = event.target
+  if (!(target instanceof Element) || !host.value.contains(target)) return
+  const nodeId = target.closest<HTMLElement>('[data-node]')?.dataset.node
+  const edge = target.closest<SVGElement>('[data-edge]')?.dataset.edge
+  if ((nodeId && !geometry?.nodes.has(nodeId)) || (edge && !geometry?.edges.has(edge))) return
   if (gestures.pointers.size) {
     if (gestures.down(event.pointerId, point(event), { kind: 'pan' })) {
       connectionTap = undefined
@@ -189,19 +209,16 @@ function down(event: PointerEvent) {
     }
     return
   }
-  const target = event.target as Element, nodeId = target.closest<HTMLElement>('[data-node]')?.dataset.node
-  const edge = target.closest<SVGElement>('[data-edge]')?.dataset.edge
   let action: CanvasGestureTarget = { kind: 'pan' }
   if (!props.readOnly && edge) { selected.value = []; edgeId.value = edge; panel.value = false; return }
-  const editableNode = !props.readOnly && nodeId && nodes.value.some(node => node.id === nodeId)
-  if (editableNode && !connecting.value) {
+  if (!props.readOnly && nodeId && !connecting.value) {
     if (multi.value) { selected.value = selected.value.includes(nodeId) ? selected.value.filter(id => id !== nodeId) : [...selected.value, nodeId]; edgeId.value = ''; return }
     if (!selected.value.includes(nodeId)) { selected.value = [nodeId]; batch = crypto.randomUUID() }
     edgeId.value = ''
     action = target.closest('[data-resize]') ? { kind: 'resize', id: nodeId } : { kind: 'move', ids: [...selected.value] }
   } else if (!nodeId) { selected.value = []; edgeId.value = ''; panel.value = false }
   if (gestures.down(event.pointerId, point(event), action)) {
-    if (editableNode && connecting.value) {
+    if (!props.readOnly && nodeId && connecting.value) {
       connectionTap = { pointerId: event.pointerId, nodeId, clientX: event.clientX, clientY: event.clientY }
     }
     event.preventDefault()
@@ -297,8 +314,10 @@ function closeProperties() {
   if (!propertyEditPending.value && !addType.value) panel.value = false
 }
 function keyboardSelect(id: string) {
-  if (composing.value || invalidFields.value.size) return
+  const node = geometry?.nodes.get(id)
+  if (!node || disposed || props.readOnly || propertyEditPending.value || addType.value) return
   cancel(); selected.value = [id]; edgeId.value = ''; panel.value = true; batch = crypto.randomUUID()
+  return node
 }
 function nodeField(key: keyof CanvasNode, value: unknown) { const node = activeNode.value; return node ? guarded(() => model!.updateNode(node.id, { [key]: value }, batch), 'field') : false }
 function edgeField(key: keyof CanvasEdge, value: unknown) { const edge = activeEdge.value; return edge ? guarded(() => model!.updateEdge(edge.id, { [key]: value }, batch), 'field') : false }

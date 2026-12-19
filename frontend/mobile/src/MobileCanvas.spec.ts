@@ -56,6 +56,84 @@ it.each(['node', 'edge'])('history deletion clears a reselected %s on redo', asy
   } finally { wrapper.unmount() }
 })
 
+it.each(['node key', 'node list', 'edge click', 'edge key', 'edge list', 'edge pointer', 'node pointer'])(
+  'ignores a stale selection from a deleted item before render (%s)', async mode => {
+    const wrapper = linkedCanvas()
+    try {
+      const node = wrapper.get('[data-node="a"]')
+      const edge = wrapper.get('[data-edge="ab"]')
+      await node.trigger('keydown.enter')
+      const nodeRow = wrapper.get('[data-list-node-id="a"]')
+      const edgeRow = wrapper.findAll('.canvas-node-list').at(-1)!.get('button')
+      wrapper.getComponent({ name: 'CanvasToolbar' }).vm.$emit('remove')
+      const deleted = wrapper.vm.source()
+      expect(JSON.parse(deleted).nodes.map((item: { id: string }) => item.id)).toEqual(['b'])
+      if (mode === 'node key') await node.trigger('keydown.enter')
+      if (mode === 'node list') await nodeRow.trigger('click')
+      if (mode === 'edge click') await edge.trigger('click')
+      if (mode === 'edge key') await edge.trigger('keydown.enter')
+      if (mode === 'edge list') await edgeRow.trigger('click')
+      if (mode.endsWith('pointer')) {
+        await pointer(wrapper, mode === 'node pointer' ? '[data-node="a"]' : '[data-edge="ab"]',
+          'pointerdown', { pointerId: 1, button: 0, clientX: 25, clientY: 35 })
+      }
+      expect(wrapper.find('.canvas-properties').exists()).toBe(false)
+      expect(wrapper.getComponent({ name: 'CanvasToolbar' }).props()).toMatchObject({ selectionCount: 0, edgeSelected: false })
+      expect(wrapper.vm.source()).toBe(deleted)
+      if (mode === 'node pointer') {
+        // A rejected press must not turn the next real drag into a pinch.
+        await pointer(wrapper, '[data-node="b"]', 'pointerdown', { pointerId: 2, button: 0, clientX: 230, clientY: 40 })
+        await pointer(wrapper, '.canvas-viewport', 'pointermove', { pointerId: 2, clientX: 280, clientY: 40 })
+        await pointer(wrapper, '.canvas-viewport', 'pointerup', { pointerId: 2 })
+        expect(JSON.parse(wrapper.vm.source()).nodes[0].x).toBe(270)
+        wrapper.vm.undo()
+      }
+      wrapper.vm.undo()
+      await nextTick()
+      expect(wrapper.vm.source()).toBe(linked)
+      expect(wrapper.get('[data-node="a"]').classes()).not.toContain('selected')
+      // A real drag selected the surviving node, which must remain selected.
+      expect(wrapper.get('[data-node="b"]').classes().includes('selected')).toBe(mode === 'node pointer')
+      expect(button(wrapper, 'Properties').element).toHaveProperty('disabled', mode !== 'node pointer')
+    } finally { wrapper.unmount() }
+  },
+)
+
+it.each(['node', 'edge', 'pointer', 'filtered list'])(
+  'ignores a stale selection even after the same ID returns (%s)', async mode => {
+    const wrapper = linkedCanvas()
+    try {
+      await wrapper.get('[data-node="a"]').trigger('keydown.enter')
+      const selector = mode === 'filtered list' ? '[data-list-node-id="a"]' : mode === 'edge' ? '[data-edge="ab"]' : '[data-node="a"]'
+      const old = wrapper.get(selector)
+      if (mode === 'filtered list') {
+        const filter = wrapper.get('.canvas-inspector > input')
+        await filter.setValue('Second')
+        await filter.setValue('')
+        await wrapper.get('[data-list-node-id="b"]').trigger('click')
+      } else {
+        await deleteSelected(wrapper)
+        wrapper.vm.undo()
+        await nextTick()
+        await wrapper.get('[data-node="b"]').trigger('keydown.enter')
+      }
+      expect(wrapper.get(selector).element).not.toBe(old.element)
+      if (mode === 'pointer') {
+        const event = new Event('pointerdown', { bubbles: true })
+        Object.defineProperties(event, { pointerId: { value: 1 }, clientX: { value: 25 }, clientY: { value: 35 } })
+        old.element.dispatchEvent(event)
+        await pointer(wrapper, '.canvas-viewport', 'pointermove', { pointerId: 1, clientX: 75, clientY: 35 })
+        await pointer(wrapper, '.canvas-viewport', 'pointerup', { pointerId: 1 })
+      } else await old.trigger(mode === 'node' ? 'keydown.enter' : 'click')
+      expect(wrapper.get('.canvas-properties textarea').element).toHaveProperty('value', 'Second')
+      expect(wrapper.vm.source()).toBe(linked)
+      await wrapper.get(selector).trigger(mode === 'filtered list' || mode === 'edge' ? 'click' : 'keydown.enter')
+      if (mode === 'edge') expect(wrapper.getComponent({ name: 'CanvasToolbar' }).props('edgeSelected')).toBe(true)
+      else expect(wrapper.get('.canvas-properties textarea').element).toHaveProperty('value', 'First')
+    } finally { wrapper.unmount() }
+  },
+)
+
 it('history deletion keeps only surviving nodes in a multi-selection', async () => {
   const wrapper = linkedCanvas()
   try {
