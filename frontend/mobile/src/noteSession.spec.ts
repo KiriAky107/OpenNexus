@@ -377,6 +377,27 @@ describe('mobile editor persistence and request ownership', () => {
     failing = false; await s.save(); expect(s.state.savedGeneration).toBe(2)
   })
 
+  it.each(['DRAFT_SESSION_CHANGED', 'DRAFT_NOT_FOUND'])(
+    'limits draft path review recovery after %s to explicit copies, including empty content', async code => {
+      const a = view()
+      const { s, rpc } = session(async request => {
+        if (request.kind === 'open_draft') return a
+        if (request.kind === 'persist_draft') throw Error(code)
+        if (request.kind === 'create_draft') return view('copy', request.content)
+        throw Error('Unexpected request')
+      })
+      await s.openDraft('a'); s.edit('')
+      await expect(s.create('new.md')).rejects.toThrow(code)
+      expect(s.state.view?.draft.id).toBe('a')
+      await s.copy('copy.md')
+      expect(rpc.mock.calls.filter(([r]) => r.kind === 'create_draft')).toEqual([
+        [{ kind: 'create_draft', path: 'copy.md', content: '' }],
+      ])
+      expect(s.state.view?.draft.id).toBe('copy')
+      expect(s.state.content).toBe('')
+    },
+  )
+
   it('preserves current RAM in a new draft when its previous editor lease is no longer valid', async () => {
     const a = view()
     const { s, rpc } = session(async request => {

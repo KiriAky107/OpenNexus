@@ -74,6 +74,34 @@ it('keeps the editor and original input when Back encounters a real persistence 
   wrapper.unmount()
 })
 
+it.each(['create', 'copy'])('keeps one draft path review while Back and submit repeat during %s', async action => {
+  format = 'canvas'
+  const wrapper = mount(App)
+  try {
+    await flushPromises(); await create(wrapper)
+    if (action === 'create') await wrapper.get('.mobile-files button[aria-label="New note"]').trigger('click')
+    else await button(wrapper, 'Keep as a new note').trigger('click')
+    await wrapper.get('.mobile-dialog input').setValue('target')
+    let finish!: () => void
+    const gate = new Promise<void>(resolve => { finish = resolve })
+    host.mobileRequest.mockClear().mockImplementation(async request => {
+      if (request.kind !== 'create_draft') throw Error('Unexpected request')
+      await gate
+      return { draft: { ...draft(), id: 'next', path: request.path, edit_session: 'next-session',
+        content: request.content ?? '' }, current: null, current_error: null, pending_save: null, pending_mutation: null }
+    })
+    const form = wrapper.get('.mobile-dialog form')
+    await form.trigger('submit'); await flushPromises()
+    back(); await form.trigger('submit'); await flushPromises()
+    expect(wrapper.find('.mobile-dialog').exists()).toBe(true)
+    expect(host.mobileBackground).not.toHaveBeenCalled()
+    finish(); await flushPromises()
+    expect(wrapper.find('.mobile-dialog').exists()).toBe(false)
+    expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'create_draft')).toHaveLength(1)
+    expect(wrapper.get('.titlebar .file-name').text()).toBe(action === 'copy' ? 'target.canvas' : 'target.md')
+  } finally { wrapper.unmount() }
+})
+
 it('closes a creation review before leaving the vault and never submits it on Back', async () => {
   const wrapper = mount(App); await flushPromises()
   await button(wrapper, 'New note').trigger('click'); await wrapper.get('.mobile-dialog input').setValue('unsubmitted.md')

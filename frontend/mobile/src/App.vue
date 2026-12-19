@@ -153,7 +153,7 @@ const pendingSaveError = computed(() => session.state.pendingSave?.error)
 const displayError = (code: string) => errorText(code, language.value)
 const number = (value: number) => new Intl.NumberFormat(language.value).format(value)
 
-interface PathDialog { kind: 'path'; action: 'create' | 'copy' | 'rename'; path: string; format: 'markdown' | 'canvas'; doc: NoteDocument | null; busy: boolean; error: string }
+interface PathDialog { kind: 'path'; owner: number; generation: number; action: 'create' | 'copy' | 'rename'; path: string; format: 'markdown' | 'canvas'; doc: NoteDocument | null; busy: boolean; error: string }
 interface MutationDialog { kind: 'mutation'; snapshotOnly?: boolean; owner: number; generation: number; intent: MutationIntent; doc: NoteDocument | null; busy: boolean; error: string }
 interface DiscardDialog { kind: 'discard'; confirm: (active: () => boolean) => Promise<void>; busy: boolean; error: string }
 interface LinkDialog { kind: 'link'; href: string; busy: boolean; error: string }
@@ -197,7 +197,7 @@ watch(documentKey, () => {
   pausedMutation.value = undefined
   interruptedPrepare.value = undefined
   const active = dialog.value
-  if (active?.kind === 'path' && active.action === 'rename') dialog.value = null
+  if (active?.kind === 'path') dialog.value = null
 }, { flush: 'sync' })
 
 function guardDialogEvent(event: Event) {
@@ -398,8 +398,11 @@ function openDraft(row: DraftSummary) {
   }))
 }
 function openPath(action: 'create' | 'copy', format: 'markdown' | 'canvas' = isCanvas.value ? 'canvas' : 'markdown') {
+  if (disposed || dialog.value || navigationBusy.value || actionBusy.value || session.state.loading
+    || session.state.composing || canvasFieldsPending.value || (action === 'copy' && !session.state.view)) return
   inspectionRevision++
-  dialog.value = { kind: 'path', action, path: '', format, doc: null, busy: false, error: '' }
+  dialog.value = { kind: 'path', owner: documentKey(), generation: session.state.generation,
+    action, path: '', format, doc: null, busy: false, error: '' }
   void nextTick(() => pathInput.value?.focus())
 }
 function notePath(value: string, format: 'markdown' | 'canvas') {
@@ -479,7 +482,7 @@ async function reviewFile(action: 'rename' | 'delete') {
     if (!active()) return
     requireCurrentFile(doc)
     if (action === 'rename') {
-      dialog.value = { kind: 'path', action, path: doc.path, format: /\.canvas$/i.test(doc.path) ? 'canvas' : 'markdown', doc, busy: false, error: '' }
+      dialog.value = { kind: 'path', owner: key, generation, action, path: doc.path, format: /\.canvas$/i.test(doc.path) ? 'canvas' : 'markdown', doc, busy: false, error: '' }
       await nextTick(); pathInput.value?.focus()
     } else {
       const frozen = { kind: action, file_id: doc.file_id, path: doc.path, expected: doc.hash, destination: '' } as const
@@ -491,13 +494,18 @@ async function reviewFile(action: 'rename' | 'delete') {
 }
 async function submitPath() {
   const active = dialog.value
-  if (!active || active.kind !== 'path' || !active.path.trim() || active.busy) return
+  if (disposed || !active || active.kind !== 'path' || !active.path.trim() || active.busy
+    || navigationBusy.value || actionBusy.value || session.state.loading) return
   if (active.action === 'rename' && needsFileCheck.value) return
   const path = notePath(active.path, active.format); active.busy = true; active.error = ''
   try {
-    if (active.action === 'create') await session.create(path)
-    else if (active.action === 'copy') await session.copy(path)
-    else {
+    if (active.owner !== documentKey() || active.generation !== session.state.generation
+      || canvasFieldsPending.value) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+    if (active.action !== 'rename') {
+      const current = () => !disposed && dialog.value === active
+      if (active.action === 'create') await session.create(path, current)
+      else await session.copy(path, current)
+    } else {
       const doc = active.doc
       if (!doc) throw new Error('FILE_NOT_FOUND')
       requireCurrentFile(doc)

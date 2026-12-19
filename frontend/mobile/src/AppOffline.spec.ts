@@ -310,6 +310,49 @@ it.each(['create', 'copy'])('keeps Canvas input and undo after a mismatched fres
   expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(board('original'))
 })
 
+for (const action of ['create', 'copy']) {
+  it.each(['reopen', 'edit', 'undo', 'late input', 'replaced during flush', 'replaced after send'])(
+    action + ' rejects a stale Canvas draft path review (%s)', async scenario => {
+      doc.path = draft.path = 'board.canvas'
+      doc.content = draft.content = board('original')
+      let finish!: () => void
+      const gate = new Promise<void>(resolve => { finish = resolve })
+      host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+        if (request.kind === 'persist_draft' && scenario === 'replaced during flush') await gate
+        if (request.kind === 'create_draft') {
+          await gate
+          return { ...snapshot(), current: null, draft: { ...draft, id: 'new', file_id: null, path: request.path,
+            edit_session: 'new-session', generation: 1, base_hash: '', content: request.content ?? '' } }
+        }
+        return api(request)
+      })
+      await start(); await openBoard()
+      const editor = wrapper!.getComponent({ name: 'MobileCanvas' })
+      if (scenario === 'replaced during flush') editor.vm.$emit('update:modelValue', board('unflushed'))
+      if (action === 'create') await wrapper!.get('.mobile-files button[aria-label="New note"]').trigger('click')
+      else await button('Keep as a new note').trigger('click')
+      await wrapper!.get('.mobile-dialog input').setValue('target')
+      const form = wrapper!.get('.mobile-dialog form')
+      if (scenario === 'reopen') await openBoard()
+      if (scenario === 'edit' || scenario === 'undo') editor.vm.$emit('update:modelValue', board('changed'))
+      if (scenario === 'undo') editor.vm.$emit('update:modelValue', board('original'))
+      await form.trigger('submit'); await flushPromises()
+      if (scenario === 'late input') editor.vm.$emit('update:modelValue', board('changed'))
+      if (scenario.startsWith('replaced')) editor.vm.$emit('link', 'nested/other.md')
+      finish(); await flushPromises()
+      const sends = host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'create_draft')
+      expect(sends).toHaveLength(['late input', 'replaced after send'].includes(scenario) ? 1 : 0)
+      expect(wrapper!.get('.titlebar .file-name').text()).toBe('board.canvas')
+      const text = scenario === 'edit' || scenario === 'late input' ? 'changed'
+        : scenario === 'replaced during flush' ? 'unflushed' : 'original'
+      expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(board(text))
+      if (scenario === 'reopen') expect(wrapper!.find('.mobile-dialog').exists()).toBe(false)
+      else if (scenario.startsWith('replaced')) expect(wrapper!.get('.mobile-dialog').text()).toContain('nested/other.md')
+      else expect(wrapper!.get('.mobile-dialog [role="alert"]').text()).toContain('Current input was kept')
+    },
+  )
+}
+
 async function startBoardSwitch(review: 'image' | 'save' | null) {
   doc.path = draft.path = 'board.canvas'
   doc.content = draft.content = board('first')
