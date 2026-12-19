@@ -73,13 +73,28 @@ const activeNode = computed(() => selected.value.length === 1 ? nodes.value.find
 const activeEdge = computed(() => { revision.value; return model?.document.edges.find(edge => edge.id === edgeId.value) })
 const propertyForm = ref<InstanceType<typeof CanvasProperties>>()
 const propertyOwner = computed(() => JSON.stringify([activeNode.value?.id, activeEdge.value?.id]))
-watch(propertyOwner, () => { cancelPropertyCompositions(); rawFields.value = Object.create(null); invalidFields.value.clear(); batch = crypto.randomUUID() })
+// Vue may batch a close and reopen of the same node into one render. Retire
+// its controls synchronously so a queued input cannot start a new edit.
+const propertyRevision = ref(0), discardRevision = ref(0)
+function retireProperties() {
+  propertyRevision.value++
+  batch = crypto.randomUUID()
+}
+watch(propertyOwner, () => {
+  retireProperties()
+  cancelPropertyCompositions()
+  rawFields.value = Object.create(null)
+  invalidFields.value.clear()
+}, { flush: 'sync' })
+watch(panel, open => { if (!open) retireProperties() }, { flush: 'sync' })
+watch([propertyRevision, () => invalidFields.value.size], () => { discardRevision.value++ }, { flush: 'sync' })
 
 function guardPropertyEvent(event: Event) {
   // The old form can still be mounted before Vue patches the selection. Detached
   // slot controls can also deliver events after the same item has been reopened.
   const form = event.currentTarget as HTMLElement
-  if (addType.value || !panel.value || form !== propertyForm.value?.$el || form.dataset.propertyOwner !== propertyOwner.value) {
+  if (disposed || addType.value || !panel.value || form !== propertyForm.value?.$el
+    || form.dataset.propertyRevision !== String(propertyRevision.value)) {
     event.stopPropagation()
     return
   }
@@ -122,8 +137,10 @@ const nodeFieldKey=(key:string)=>key==='value'?activeNode.value?.type==='text'?'
 function propertyInput(key:string,event:Event,edge=false){field(event,edge?key:nodeFieldKey(key),edge,['x','y','width','height'].includes(key))}
 function propertyEnd(key:string,event:CompositionEvent,edge=false){endComposition(event,edge?key:nodeFieldKey(key),edge)}
 function locateNode(id:string){keyboardSelect(id);if(selected.value[0]!==id||composing.value||invalidFields.value.size||!gestures)return;const node=nodes.value.find(node=>node.id===id);if(node)gestures.viewport={zoom:Math.min(1.5,view.value.zoom),x:dimensions.value.width/2-(node.x+node.width/2)*Math.min(1.5,view.value.zoom),y:dimensions.value.height/2-(node.y+node.height/2)*Math.min(1.5,view.value.zoom)};revision.value++}
-function discardFields() {
+function discardFields(event?: MouseEvent) {
   if (disposed || props.readOnly || composing.value) return
+  if (event && (event.currentTarget as HTMLElement).dataset.review !== String(discardRevision.value)) return
+  retireProperties()
   rawFields.value = Object.create(null)
   invalidFields.value.clear()
   localError.value = ''
@@ -394,7 +411,10 @@ function undo() {
 }
 function redo() {
   guarded(() => {
-    if (model!.redo()) reconcileSelection(model!)
+    if (model!.redo()) {
+      retireProperties()
+      reconcileSelection(model!)
+    }
   })
 }
 function openReference() {
@@ -408,6 +428,7 @@ function applyRepair() {
 function visibility() { if (document.visibilityState === 'hidden') { cancel(); closeToolbar() } }
 watch(() => props.readOnly, value => {
   if (value) { cancel(); cancelPropertyCompositions() }
+  else if (panel.value) retireProperties()
 })
 watch(() => props.modelValue, source => { if (model && source !== model.source) { cancel(); emit('error', 'CANVAS_EDITOR_CONTENT_CHANGED') } })
 // A damaged canvas mounts its viewport only after the user applies a repair.
@@ -473,12 +494,12 @@ defineExpose({ undo, redo, cancel, canInsertImage, source: () => model?.source ?
       </CanvasToolbar>
       </div>
       <p class="canvas-hint" role="status">{{ connecting ? copy.connectHelp : copy.hint }} <span v-if="hasSelection">{{ copy.selected }}: {{ selected.length || 1 }}</span></p>
-      <p v-if="feedback" role="alert">{{ feedback }} <button v-if="invalidFields.size" class="quiet" :disabled="readOnly || composing" @click="discardFields">{{ copy.discardFields }}</button></p>
+      <p v-if="feedback" role="alert">{{ feedback }} <button v-if="invalidFields.size" :key="discardRevision" :data-review="discardRevision" class="quiet" :disabled="readOnly || composing" @click="discardFields">{{ copy.discardFields }}</button></p>
       <CanvasScene ref="scene" :nodes="visibleNodes" :node-lookup="sceneNodeLookup" :node-count="nodes.length" :edges="edges" :order="sceneOrder" :pan="{x:view.x,y:view.y}" :zoom="view.zoom" :selected="selected" :selected-edge="edgeId" :previews="scenePreviews" :read-only="Boolean(readOnly)" :label="copy.canvas" :empty-label="copy.empty" touch
         @pointerdown="down" @pointermove="move" @pointerup="up" @pointercancel="cancel" @lostpointercapture="lost" @node-pointer="down" @resize-pointer="down" @edge-pointer="down" @locate="keyboardSelect" @open="requestOpen" @select-edge="selectEdge" @image-error="imageError" />
       <CanvasInspector v-if="panel" class="canvas-properties" :nodes="nodes" :edges="model?.document.edges ?? []" :selected="selected" :blocked="propertyEditPending || !!addType" :language="language" touch @close="closeProperties" @locate="locateNode" @select-edge="selectEdge">
         <template #hint>{{ copy.hint }}</template>
-        <CanvasProperties ref="propertyForm" :key="propertyOwner" :data-property-owner="propertyOwner"
+        <CanvasProperties ref="propertyForm" :key="propertyRevision" :data-property-revision="propertyRevision"
           @click.capture="guardPropertyEvent" @input.capture="guardPropertyEvent" @change.capture="guardPropertyEvent"
           @compositionstart.capture="guardPropertyEvent" @compositionend.capture="guardPropertyEvent"
           :node="activeNode" :edge="activeEdge" :node-values="nodePropertyValues" :edge-values="edgePropertyValues" :selection-count="selected.length" :read-only="Boolean(readOnly)" :language="language" touch immediate @node-input="propertyInput" @edge-input="(key,event)=>propertyInput(key,event,true)" @node-composition-end="propertyEnd" @edge-composition-end="(key,event)=>propertyEnd(key,event,true)">

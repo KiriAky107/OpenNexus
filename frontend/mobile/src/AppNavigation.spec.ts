@@ -628,7 +628,11 @@ it.each(['undo', 'discard'])('protects unfinished Canvas fields from %s during c
     expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'open_note')).toHaveLength(1)
     await apply()
     await flushPromises()
-    expect(width.element.value).toBe('180')
+    const restored = wrapper.get<HTMLInputElement>('input[aria-label="width"]')
+    expect(restored.element).not.toBe(width.element)
+    expect(restored.element.value).toBe('180')
+    await width.setValue('999')
+    expect(restored.element.value).toBe('180')
     await wrapper.get('button[aria-label="Collapse right sidebar"]').trigger('click')
     expect(wrapper.find('.canvas-properties').exists()).toBe(false)
     await other.trigger('click')
@@ -750,15 +754,18 @@ it.each(['success', 'failure'])('locks Canvas properties while switching files a
     if (outcome === 'success') {
       await field.trigger('compositionend')
       await wrapper.get('[data-node="shared"]').trigger('keydown', { key: 'Enter' })
-      expect(wrapper.get<HTMLTextAreaElement>('.canvas-properties textarea').element.value).toBe('https://example.org/b')
-    } else {
-      expect(field.element.readOnly).toBe(false)
-      field.element.value = 'https://example.org/stale'
-      await field.trigger('compositionend')
-      expect(canvas.props('modelValue')).toBe(before)
-      expect(field.element.value).toBe('https://example.org/a')
-      expect(wrapper.find('.canvas-editor [role="alert"]').exists()).toBe(false)
     }
+    const current = wrapper.get<HTMLTextAreaElement>('.canvas-properties textarea')
+    expect(current.element).not.toBe(field.element)
+    expect(current.element.readOnly).toBe(false)
+    await current.trigger('compositionstart')
+    field.element.value = 'https://example.org/stale'
+    await field.trigger('compositionend')
+    await field.trigger('input')
+    expect(current.element.value).toBe(outcome === 'success' ? 'https://example.org/b' : 'https://example.org/a')
+    await current.trigger('compositionend')
+    if (outcome === 'failure') expect(canvas.props('modelValue')).toBe(before)
+    expect(wrapper.find('.canvas-editor [role="alert"]').exists()).toBe(false)
     expect(host.mobileRequest.mock.calls.some(([r]) => r.kind === 'persist_draft')).toBe(false)
   } finally { wrapper.unmount() }
 })

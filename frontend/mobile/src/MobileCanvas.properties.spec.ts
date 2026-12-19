@@ -99,6 +99,81 @@ function multilineCanvas(type: string) {
   return { key, node, source, wrapper, open, field }
 }
 
+it.each(['Back', 'collapse', 'undo', 'selection round trip', 'redo', 'discard', 'unlock'])(
+  'retires the property form across %s before accepting more input', async mode => {
+    const wrapper = mount(MobileCanvas, { props: { modelValue: original, language: 'en' } })
+    const open = () => wrapper.get('[data-node="text"]').trigger('keydown.enter')
+    const label = () => wrapper.get<HTMLInputElement>('input[aria-label="Label"]')
+    try {
+      await open()
+      if (mode === 'undo' || mode === 'redo') await label().setValue('accepted')
+      if (mode === 'redo') {
+        wrapper.vm.undo()
+        await wrapper.vm.$nextTick()
+        await open()
+      }
+      const stale = label()
+      if (mode === 'unlock') {
+        await stale.trigger('compositionstart')
+        await stale.setValue('unfinished')
+        await wrapper.setProps({ readOnly: true })
+        await wrapper.setProps({ readOnly: false })
+      } else if (mode === 'discard') {
+        await wrapper.get('input[aria-label="width"]').setValue('')
+        wrapper.vm.undo()
+      } else if (mode === 'redo') wrapper.vm.redo()
+      else {
+        if (mode === 'Back') expect(wrapper.vm.handleBack()).toBe(true)
+        if (mode === 'collapse') wrapper.get<HTMLButtonElement>('button[aria-label="Collapse right sidebar"]').element.click()
+        if (mode === 'undo') wrapper.vm.undo()
+        if (mode === 'selection round trip') wrapper.get<HTMLButtonElement>('[data-list-node-id="file"]').element.click()
+        void open()
+      }
+      const expected = wrapper.vm.source()
+      const edits = wrapper.emitted('update:modelValue')?.length ?? 0
+      stale.element.value = 'late event before patch'
+      stale.element.dispatchEvent(new Event('input', { bubbles: true }))
+      await wrapper.vm.$nextTick()
+      expect(wrapper.vm.source()).toBe(expected)
+      const current = label()
+      expect(current.element).not.toBe(stale.element)
+      expect(current.element.value).toBe(mode === 'redo' ? 'accepted' : 'Original node label')
+      await current.trigger('compositionstart')
+      await current.setValue('fresh')
+      await stale.trigger('blur')
+      await stale.trigger('compositionend')
+      await stale.setValue('late event after patch')
+      expect(wrapper.vm.source()).toBe(expected)
+      expect(current.element.value).toBe('fresh')
+      expect(wrapper.emitted('update:modelValue')?.length ?? 0).toBe(edits)
+      await current.trigger('compositionend')
+      expect(JSON.parse(wrapper.vm.source()).nodes[1].label).toBe('fresh')
+      wrapper.vm.undo()
+      expect(wrapper.vm.source()).toBe(expected)
+    } finally { wrapper.unmount() }
+  },
+)
+
+it('retires the property form discard button when the invalid input is resolved', async () => {
+  const { wrapper, open, source } = multilineCanvas('text')
+  const width = () => wrapper.get<HTMLInputElement>('input[aria-label="width"]')
+  const discard = () => wrapper.get<HTMLButtonElement>('[role="alert"] button')
+  try {
+    await open()
+    await width().setValue('')
+    const old = discard()
+    await width().setValue('260')
+    await width().setValue('')
+    await old.trigger('click')
+    expect(width().element.value).toBe('')
+    expect(wrapper.vm.canInsertImage()).toBe(false)
+    await discard().trigger('click')
+    expect(width().element.value).toBe('260')
+    expect(wrapper.vm.canInsertImage()).toBe(true)
+    expect(wrapper.vm.source()).toBe(source)
+  } finally { wrapper.unmount() }
+})
+
 it.each(['text', 'group'])('keeps multiline node %s unchanged on cancelled composition', async type => {
   const { wrapper, open, field, source } = multilineCanvas(type)
   try {
@@ -129,6 +204,7 @@ it.each(['text', 'group'])('restores multiline node %s when composition ends und
     await control.trigger('compositionend')
     await wrapper.setProps({ readOnly: false })
     expect(control.element.value).toBe(before)
+    expect(field().element.value).toBe(before)
     expect(wrapper.vm.source()).toBe(source)
     expect(wrapper.emitted('update:modelValue')).toBeUndefined()
     expect(wrapper.emitted('compositionEnd')).toHaveLength(1)
@@ -243,15 +319,19 @@ it('drops pending previews across a lock without losing committed or invalid fie
     await content.setValue('未完成')
     await wrapper.setProps({ readOnly: true })
     await wrapper.setProps({ readOnly: false })
-    label.element.value = 'late label'
-    label.element.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true }))
-    expect(label.element.value).toBe('accepted')
-    await label.trigger('compositionend')
+    const liveLabel = wrapper.get<HTMLInputElement>('input[aria-label="Label"]')
+    expect(liveLabel.element).not.toBe(label.element)
+    for (const input of [label, liveLabel]) {
+      input.element.value = 'late label'
+      input.element.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true }))
+      expect(liveLabel.element.value).toBe('accepted')
+      await input.trigger('compositionend')
+    }
     content.element.value = 'late text'
     await content.trigger('compositionend')
-    expect(label.element.value).toBe('accepted')
-    expect(content.element.value).toBe(multiline.replace(/\r\n?/g, '\n'))
-    expect(width.element.value).toBe('')
+    expect(liveLabel.element.value).toBe('accepted')
+    expect(field().element.value).toBe(multiline.replace(/\r\n?/g, '\n'))
+    expect(wrapper.get<HTMLInputElement>('input[aria-label="width"]').element.value).toBe('')
     expect(wrapper.vm.canInsertImage()).toBe(false)
     expect(JSON.parse(wrapper.vm.source()).nodes[0]).toEqual({ ...node, label: 'accepted' })
     expect(wrapper.emitted('compositionEnd')).toHaveLength(1)
