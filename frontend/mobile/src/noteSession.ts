@@ -1,10 +1,17 @@
 import { reactive, ref } from 'vue'
 import { rebaseImportedImages } from './mobileMarkdown'
 import { mobileRequest } from './native'
-import type { Draft, DraftView, ImageIntent, NativeRequest, SaveIntent } from './types'
+import type { Draft, DraftView, ImageIntent, NativeRequest, NoteDocument, SaveIntent } from './types'
 
 export function errorCode(error: unknown): string {
   return error instanceof Error ? error.message : typeof error === 'string' ? error : 'MOBILE_OPERATION_FAILED'
+}
+
+export function requireLinkTarget(doc: NoteDocument | null, path: string): asserts doc is NoteDocument {
+  if (!doc || doc.path !== path || typeof doc.file_id !== 'string' || !doc.file_id.trim()
+    || doc.deleted !== false || doc.is_folder !== false || typeof doc.content !== 'string'
+    || typeof doc.hash !== 'string' || !/^[a-f0-9]{64}$/.test(doc.hash)
+    || !Number.isSafeInteger(doc.revision) || doc.revision < 0) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
 }
 
 interface Capture { epoch: number; id: string; session: string; path: string; generation: number; content: string }

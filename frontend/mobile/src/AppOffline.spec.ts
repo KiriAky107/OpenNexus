@@ -753,6 +753,109 @@ it.each(['width', 'composition'])('keeps unfinished %s input if a Canvas picker 
   }
 })
 
+async function recoverInkBoard() {
+  doc.path = draft.path = 'board.canvas'
+  doc.content = board('saved')
+  const recovered = JSON.parse(board('recovered'))
+  recovered.nodes.push({ id: 'b', type: 'file', file: 'linked.md', x: 180, y: 0, width: 120, height: 100 })
+  draft.content = JSON.stringify(recovered) + '\r\n'
+  draft.generation = 2
+  const before = clone(draft)
+  await start()
+  await wrapper!.get('button[title="Recover drafts"]').trigger('click'); await flushPromises()
+  await wrapper!.get('.notes-page .note-row').trigger('click'); await flushPromises()
+  const canvas = wrapper!.getComponent({ name: 'MobileCanvas' })
+  const select = (id: string) => wrapper!.get('[data-node="' + id + '"]').trigger('keydown', { key: 'Enter' })
+  const ink = () => canvas.get('.canvas-toolbar').findAll('button').find(item => item.text() === 'Handwriting')!.trigger('click')
+  const back = () => (canvas.vm as unknown as { handleBack(): boolean }).handleBack()
+  return { before, canvas, select, ink, back }
+}
+
+it.each(['back', 'reselect', 'undo', 'older read', 'late error', 'wrong path', 'deleted', 'current', 'retry'])(
+  'checks handwriting reference ownership on recovered Canvas (%s)', async action => {
+    const { before, canvas, select, ink, back } = await recoverInkBoard()
+    let finish!: () => void, reads = 0
+    const gate = new Promise<void>(resolve => { finish = resolve })
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind !== 'read_path') return api(request)
+      const first = ++reads === 1
+      if (first) await gate
+      if (first && action === 'late error') throw Error('FILE_NOT_FOUND')
+      return { ...doc, file_id: 'linked', path: action === 'wrong path' || (first && action === 'retry') ? 'other.md' : 'linked.md',
+        deleted: action === 'deleted', content: first ? 'first' : 'second' }
+    })
+    await select('b')
+    await ink()
+    expect(reads).toBe(1)
+    if (action === 'back' || action === 'late error') expect(back()).toBe(true)
+    if (action === 'reselect') { await select('a'); await select('b') }
+    if (action === 'undo') {
+      await select('a')
+      await wrapper!.get('.canvas-properties textarea').setValue('temporary')
+      await button('Undo').trigger('click')
+      await select('b')
+    }
+    if (action === 'older read') { await ink(); await flushPromises(); await button('Close').trigger('click') }
+    finish(); await flushPromises()
+    if (action === 'retry') {
+      expect(canvas.find('[role="alert"]').exists()).toBe(true)
+      await ink()
+      await flushPromises()
+    }
+    if (action === 'current' || action === 'retry') {
+      expect(canvas.get('.ink-dialog textarea').element).toHaveProperty('value', action === 'retry' ? 'second' : 'first')
+      expect(back()).toBe(true)
+      await flushPromises()
+    }
+    expect(canvas.find('.ink-dialog').exists()).toBe(false)
+    expect(canvas.find('[role="alert"]').exists()).toBe(['wrong path', 'deleted'].includes(action))
+    expect(canvas.props('modelValue')).toBe(before.content)
+    expect(canvas.emitted('update:modelValue') ?? []).toHaveLength(action === 'undo' ? 2 : 0)
+    expect(doc.content).toBe(board('saved'))
+  },
+)
+
+it('keeps recovered Canvas handwriting separate from background edits and undo', async () => {
+  const { before, canvas, select, ink, back } = await recoverInkBoard()
+  await select('a')
+  const field = wrapper!.get('.canvas-properties textarea')
+  await field.setValue('keep this')
+  await ink()
+  const text = canvas.get('.ink-dialog textarea')
+  await text.setValue('reviewed')
+  await select('b')
+  await field.setValue('stale edit')
+  const editor = canvas.vm as unknown as { undo(): void }
+  editor.undo()
+  await flushPromises()
+  expect(canvas.get('[data-node="a"]').classes()).toContain('selected')
+  expect(canvas.emitted('update:modelValue')).toHaveLength(1)
+  expect(back()).toBe(true)
+  await flushPromises()
+  await button('Keep editing').trigger('click')
+  await button('Save handwriting node').trigger('click')
+  expect(canvas.find('.ink-dialog').exists()).toBe(false)
+  const result = JSON.parse(String(canvas.props('modelValue')))
+  expect(result.nodes[0]).toMatchObject({ id: 'a', text: 'reviewed', vendor: { label: 'recovered' } })
+  expect(result.nodes[1]).toEqual(JSON.parse(before.content).nodes[1])
+  await canvas.get('[data-node="a"] .node-open').trigger('click')
+  expect(canvas.get('.ink-dialog textarea').element).toHaveProperty('value', 'reviewed')
+  expect(back()).toBe(true)
+  await flushPromises()
+  await button('Undo').trigger('click')
+  expect(JSON.parse(String(canvas.props('modelValue'))).nodes[0].text).toBe('keep this')
+  await button('Undo').trigger('click')
+  expect(canvas.props('modelValue')).toBe(before.content)
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+  try { document.dispatchEvent(new Event('visibilitychange')); await flushPromises() }
+  finally { visibility.mockRestore() }
+  expect(draft).toEqual({ ...before, generation: before.generation + 4 })
+  expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'persist_draft').at(-1)?.[0]).toMatchObject({
+    draft_id: before.id, edit_session: before.edit_session, generation: before.generation + 4, content: before.content,
+  })
+  expect(doc.content).toBe(board('saved'))
+})
+
 it.each(['edit', 'delete', 'undo', 'duplicate', 'paste'])(
   'ignores a late drag release after %s on a recovered Canvas draft', async action => {
     doc.path = draft.path = 'board.canvas'

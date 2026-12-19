@@ -12,6 +12,7 @@ import { canvasText } from './canvasLocale'
 import { applyTextareaEdit, textareaDisplay } from './canvasTextarea'
 import MobileHandwritingAi from './MobileHandwritingAi.vue'
 import { mobileRequest } from './native'
+import { requireLinkTarget } from './noteSession'
 import type { NoteDocument } from './types'
 import { emptyHandwriting, handwritingOf, type Handwriting } from '../../src/features/editor/handwriting'
 import { applyHandwritingProposal, type HandwritingProposal } from '../../src/features/editor/handwritingActions'
@@ -23,19 +24,33 @@ const emit = defineEmits<{ 'update:modelValue': [source: string]; error: [code: 
 const handwriting = ref<{ id?: string; source: string; ink: Handwriting; text: string }>()
 const handwritingPanel = ref<InstanceType<typeof MobileHandwritingAi>>()
 
+let handwritingRead: symbol | undefined
 async function openHandwriting(node?: CanvasNode) {
-  if (!model || !canInsertImage() || props.readOnly) return
+  if (!model || !canInsertImage() || props.readOnly || props.modelValue !== model.source) return
+  if (node && geometry?.nodes.get(node.id) !== node) return
   cancel()
   closeToolbar()
   node = node ?? activeNode.value
   const source = model.source
   if (node?.type === 'file' && /\.md$/i.test(node.file ?? '')) {
+    // Undo or reselecting the same file can restore identical bytes and IDs.
+    // Only the latest uninterrupted request may open the panel or show an error.
+    const request = Symbol(), path = node.file!
+    handwritingRead = request
+    const current = () => handwritingRead === request && canInsertImage() && !props.readOnly
+      && model?.source === source && props.modelValue === source && activeNode.value === node
     try {
-      const doc = await mobileRequest<NoteDocument>({ kind: 'read_path', path: node.file! })
-      if (!canInsertImage() || props.readOnly || model?.source !== source || activeNode.value?.id !== node.id) return
+      const doc = await mobileRequest<NoteDocument>({ kind: 'read_path', path })
+      if (!current()) return
+      requireLinkTarget(doc, path)
       if (doc.content.length > 32000) throw Error('HANDWRITING_NOTE_TOO_LARGE')
+      localError.value = ''
       handwriting.value = { source, ink: emptyHandwriting('text'), text: doc.content }
-    } catch { if (!disposed) localError.value = copy.value.invalidValue }
+    } catch {
+      if (current()) localError.value = copy.value.invalidValue
+    } finally {
+      if (handwritingRead === request) handwritingRead = undefined
+    }
     return
   }
   const text = node?.type === 'text' ? node.text ?? '' : ''
@@ -43,12 +58,12 @@ async function openHandwriting(node?: CanvasNode) {
 }
 function applyHandwriting(proposal: HandwritingProposal) {
   const state = handwriting.value
-  if (!model || !gestures || !state) return
+  if (!model || !gestures || !state || props.modelValue !== state.source) return
   let result: ReturnType<typeof applyHandwritingProposal> | undefined
   guarded(() => {
     const point = gestures!.world({ x: dimensions.value.width / 2 - 240, y: dimensions.value.height / 2 - 180 })
     result = applyHandwritingProposal(model!, state.source, state.id, point, proposal)
-  })
+  }, 'handwriting')
   if (!result) return
   handwriting.value = undefined
   edgeId.value = ''
@@ -73,7 +88,7 @@ const rawFields = ref<Record<string, string>>(Object.create(null)), invalidField
 const feedback = computed(() => localError.value || invalidFields.value.size ? copy.value.invalidValue : '')
 let model: CanvasModel | undefined, gestures: CanvasGestures | undefined, geometry: CanvasGeometry | undefined
 const composing = ref(false), toolsMenu = ref<InstanceType<typeof CanvasToolbar>>()
-const propertyEditPending = computed(() => composing.value || invalidFields.value.size > 0)
+const propertyEditPending = computed(() => composing.value || invalidFields.value.size > 0 || Boolean(handwriting.value))
 let batch = '', disposed = false
 // Only the single selected node can remain the source of a two-tap connection.
 watch(selected, ids => {
@@ -106,7 +121,13 @@ function toolbarKeys(event: KeyboardEvent) {
 }
 watch(compactTools, () => closeToolbar())
 const imageCache = createCanvasImages()
-function notify() { if (model) { geometry = new CanvasGeometry(model.document); revision.value++; emit('update:modelValue', model.source) } }
+function notify() {
+  if (!model) return
+  handwritingRead = undefined
+  geometry = new CanvasGeometry(model.document)
+  revision.value++
+  emit('update:modelValue', model.source)
+}
 function initialize(source: string) {
   try { model = new CanvasModel(source); gestures = new CanvasGestures(model, notify); geometry = new CanvasGeometry(model.document); invalid.value = false; revision.value++ }
   catch { invalid.value = true; model = undefined; gestures = undefined; geometry = undefined }
@@ -125,6 +146,7 @@ function retireProperties() {
   batch = crypto.randomUUID()
 }
 watch(propertyOwner, () => {
+  handwritingRead = undefined
   retireProperties()
   cancelPropertyCompositions()
   rawFields.value = Object.create(null)
@@ -137,7 +159,7 @@ function guardPropertyEvent(event: Event) {
   // The old form can still be mounted before Vue patches the selection. Detached
   // slot controls can also deliver events after the same item has been reopened.
   const form = event.currentTarget as HTMLElement
-  if (disposed || addType.value || !panel.value || form !== propertyForm.value?.$el
+  if (disposed || handwriting.value || addType.value || !panel.value || form !== propertyForm.value?.$el
     || form.dataset.propertyRevision !== String(propertyRevision.value)) {
     event.stopPropagation()
     return
@@ -227,10 +249,11 @@ function selectEdge(id: string) {
 const edges = computed(() => { revision.value; return geometry?.project(gestures?.preview ?? new Map()).filter(item => item.geometry && intersects(item.geometry.bounds, bounds.value)) ?? [] })
 const hasSelection = computed(() => Boolean(selected.value.length || activeEdge.value))
 const title = (node: CanvasNode) => node.type === 'text' ? node.text ?? '' : node.type === 'file' ? node.file ?? '' : node.type === 'link' ? node.url ?? '' : node.label ?? ''
-function guarded(action: () => unknown, operation?: 'field' | CanvasNode['type']) {
+function guarded(action: () => unknown, operation?: 'field' | 'handwriting' | CanvasNode['type']) {
   if (addType.value && addType.value !== operation) return false
   const fieldInput = operation === 'field'
-  if (!model || props.readOnly || disposed || (!fieldInput && propertyEditPending.value)) return false
+  if (!model || props.readOnly || disposed || (handwriting.value && operation !== 'handwriting')) return false
+  if (!fieldInput && (composing.value || invalidFields.value.size)) return false
   // A toolbar edit can replace the selection while the first finger is still down.
   // Never commit that older preview on top of the new edit or its undo history.
   if (gestures?.pointers.size) cancel()
@@ -248,6 +271,7 @@ function down(event: PointerEvent) {
   const nodeId = target.closest<HTMLElement>('[data-node]')?.dataset.node
   const edge = target.closest<SVGElement>('[data-edge]')?.dataset.edge
   if ((nodeId && !geometry?.nodes.has(nodeId)) || (edge && !geometry?.edges.has(edge))) return
+  handwritingRead = undefined
   if (gestures.pointers.size) {
     if (gestures.down(event.pointerId, point(event), { kind: 'pan' })) {
       connectionTap = undefined
@@ -307,6 +331,7 @@ function up(event: PointerEvent) {
   }
 }
 function cancel() {
+  handwritingRead = undefined
   connectionTap = undefined
   gestures?.cancel()
   revision.value++
@@ -360,7 +385,9 @@ function property() {
   batch = crypto.randomUUID()
 }
 function closeProperties() {
-  if (!propertyEditPending.value && !addType.value) panel.value = false
+  if (propertyEditPending.value || addType.value) return
+  handwritingRead = undefined
+  panel.value = false
 }
 function keyboardSelect(id: string) {
   const node = geometry?.nodes.get(id)
@@ -380,7 +407,7 @@ function field(event: Event, key: string, edge = false, numeric = false) {
     return
   }
   // A preview started before this edit must not overwrite it on pointer-up.
-  if (gestures?.pointers.size) cancel()
+  if (gestures?.pointers.size || handwritingRead) cancel()
   const raw = control.value, owner = fieldKey(key, edge)
   // Keep the last committed or invalid value available if editing locks during composition.
   if (previewing) { propertyPreviews.value.set(owner, raw); return }
@@ -521,12 +548,13 @@ onBeforeUnmount(() => { disposed = true; cancel(); imageCache.dispose(); documen
 
 // Recovery locks the canvas. Unfinished fields can still exist outside the draft generation.
 function canInsertImage() {
-  return Boolean(model && !disposed && !propertyEditPending.value && !addType.value && !repairOpen.value && !handwriting.value)
+  return Boolean(model && !disposed && !propertyEditPending.value && !addType.value && !repairOpen.value)
 }
 defineExpose({ undo, redo, cancel, canInsertImage, source: () => model?.source ?? props.modelValue,
   handleBack() {
     if (composing.value || invalidFields.value.size) return true
     if (handwriting.value) { handwritingPanel.value?.close(); return true }
+    if (handwritingRead) { handwritingRead = undefined; return true }
     if (gestures?.pointers.size) { cancel(); return true }
     if (addType.value) { if (!addValue.value) closeReference(); return true }
     if (toolsMenu.value?.closeMenu()) return true
@@ -555,8 +583,8 @@ defineExpose({ undo, redo, cancel, canInsertImage, source: () => model?.source ?
       </div>
     </template>
     <template v-else>
-      <div v-if="compactTools" class="canvas-tools-toggle"><button ref="toolbarTrigger" class="button-secondary" :aria-label="copy.tools" :aria-expanded="toolbarOpen" :aria-controls="toolbarId" :disabled="composing" @click="toggleToolbar">{{ copy.tools }}</button></div>
-      <div v-show="!compactTools || toolbarOpen" :id="toolbarId" ref="toolbarArea" class="canvas-tools-area" :class="{ 'floating-canvas-tools': compactTools }" role="region" :aria-label="copy.tools" @keydown="toolbarKeys">
+      <div v-if="compactTools" :inert="!!handwriting" class="canvas-tools-toggle"><button ref="toolbarTrigger" class="button-secondary" :aria-label="copy.tools" :aria-expanded="toolbarOpen" :aria-controls="toolbarId" :disabled="composing" @click="toggleToolbar">{{ copy.tools }}</button></div>
+      <div v-show="!compactTools || toolbarOpen" :id="toolbarId" ref="toolbarArea" :inert="!!handwriting" class="canvas-tools-area" :class="{ 'floating-canvas-tools': compactTools }" role="region" :aria-label="copy.tools" @keydown="toolbarKeys">
       <CanvasToolbar ref="toolsMenu" :language="language" touch :read-only="Boolean(readOnly || composing || addType)" :selection-count="selected.length" :edge-selected="Boolean(edgeId)" :can-undo="Boolean(model?.canUndo)" :can-redo="Boolean(model?.canRedo)" :node-count="nodes.length" :sidebar="panel" :show-inspector="false" :arrange-enabled="false"
         @add-handwriting="openHandwriting()" @add-text="add('text',copy.textName)" @add-file="addReference('file')" @add-link="addReference('link')" @group="add('group',copy.groupName)" @connect="guarded(()=>model!.connect(selected[0]!,selected[1]!))" @undo="undo" @redo="redo" @copy="copySelection" @paste="paste" @remove="remove">
         <template #selection><button class="button-secondary" :disabled="readOnly || propertyEditPending" :aria-pressed="multi" @click="cancel();multi=!multi;connecting=false;connectFrom='';closeToolbar()">{{ copy.select }}</button><button class="button-secondary" :disabled="readOnly || propertyEditPending" :aria-pressed="connecting" @click="cancel();connecting=!connecting;connectFrom='';multi=false;closeToolbar()">{{ copy.connect }}</button><button class="button-secondary" :disabled="!hasSelection || composing" @click="property">{{ copy.properties }}</button><button class="button-secondary" @click="fit">{{ copy.fit }}</button></template>
@@ -565,10 +593,10 @@ defineExpose({ undo, redo, cancel, canInsertImage, source: () => model?.source ?
       </div>
       <p class="canvas-hint" role="status">{{ connecting ? copy.connectHelp : copy.hint }} <span v-if="hasSelection">{{ copy.selected }}: {{ selected.length || 1 }}</span></p>
       <p v-if="feedback" role="alert">{{ feedback }} <button v-if="invalidFields.size" :key="discardRevision" :data-review="discardRevision" class="quiet" :disabled="readOnly || composing" @click="discardFields">{{ copy.discardFields }}</button></p>
-      <CanvasScene ref="scene" :nodes="visibleNodes" :node-lookup="sceneNodeLookup" :node-count="nodes.length" :edges="edges" :order="sceneOrder" :pan="{x:view.x,y:view.y}" :zoom="view.zoom" :selected="selected" :selected-edge="edgeId" :previews="scenePreviews" :read-only="Boolean(readOnly)" :label="copy.canvas" :empty-label="copy.empty" touch
+      <CanvasScene ref="scene" :inert="!!handwriting" :nodes="visibleNodes" :node-lookup="sceneNodeLookup" :node-count="nodes.length" :edges="edges" :order="sceneOrder" :pan="{x:view.x,y:view.y}" :zoom="view.zoom" :selected="selected" :selected-edge="edgeId" :previews="scenePreviews" :read-only="Boolean(readOnly)" :label="copy.canvas" :empty-label="copy.empty" touch
         @edit-handwriting="openHandwriting" @pointerdown="down" @pointermove="move" @pointerup="up" @pointercancel="cancel" @lostpointercapture="lost" @node-pointer="down" @resize-pointer="down" @edge-pointer="down" @locate="keyboardSelect" @open="requestOpen" @select-edge="selectEdge" @image-error="imageError" />
       <MobileHandwritingAi v-if="handwriting" ref="handwritingPanel" :ink="handwriting.ink" :text="handwriting.text" :language="language" :read-only="readOnly || composing" @close="handwriting=undefined" @apply="applyHandwriting"/>
-      <CanvasInspector v-if="panel" class="canvas-properties" :nodes="nodes" :edges="model?.document.edges ?? []" :selected="selected" :blocked="propertyEditPending || !!addType" :language="language" touch @close="closeProperties" @locate="locateNode" @select-edge="selectEdge">
+      <CanvasInspector v-if="panel" :inert="!!handwriting" class="canvas-properties" :nodes="nodes" :edges="model?.document.edges ?? []" :selected="selected" :blocked="propertyEditPending || !!addType" :language="language" touch @close="closeProperties" @locate="locateNode" @select-edge="selectEdge">
         <template #hint>{{ copy.hint }}</template>
         <CanvasProperties ref="propertyForm" :key="propertyRevision" :data-property-revision="propertyRevision"
           @click.capture="guardPropertyEvent" @input.capture="guardPropertyEvent" @change.capture="guardPropertyEvent"

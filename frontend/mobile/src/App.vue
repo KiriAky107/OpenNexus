@@ -22,7 +22,7 @@ import ExportPanel from './ExportPanel.vue'
 import { mobileBackground, mobileCapabilities, mobileOnBack, mobileOpenExternal, mobileRequest, mobileVault, type MobileBackListener } from './native'
 import { mobileVaultPath } from './mobileMarkdown'
 import { matchMutation, matchesPreview, recoverMutation, replacementHash } from './mutationReceipt'
-import { createNoteSession, errorCode, reviewListedSave } from './noteSession'
+import { createNoteSession, errorCode, reviewListedSave, requireLinkTarget } from './noteSession'
 import { createImageSession, reviewListedImage, type ImageSelection } from './imageSession'
 import { errorText, languageKey, savedLanguage, text, type Language } from './locale'
 import { canvasText } from './canvasLocale'
@@ -341,12 +341,6 @@ function reviewLink(href: string) {
   if (disposed || !session.state.view) return
   dialog.value = { kind: 'link', owner: documentKey(), generation: session.state.generation,
     href, path: reviewedPath(href), busy: false, error: '' }
-}
-function requireLinkTarget(doc: NoteDocument | null, path: string): asserts doc is NoteDocument {
-  if (!doc || doc.path !== path || typeof doc.file_id !== 'string' || !doc.file_id.trim()
-    || doc.deleted !== false || doc.is_folder !== false || typeof doc.content !== 'string'
-    || typeof doc.hash !== 'string' || !/^[a-f0-9]{64}$/.test(doc.hash)
-    || !Number.isSafeInteger(doc.revision) || doc.revision < 0) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
 }
 async function openReviewedLink() {
   const review = dialog.value
