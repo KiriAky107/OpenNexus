@@ -205,14 +205,14 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       await persist(c, owner)
     })
   }
-  async function open(target: Checkout, review?: DraftReview) {
+  async function open(target: Checkout, review?: DraftReview, rescueCopy = false) {
     const request = ++navigation, previous = capture(), owner = feedback
     const currentRequest = () => !disposed && request === navigation && (!review || review.active())
     state.loading = true
     try {
       try { await flush() } catch (error) {
         // Only an explicit rescue copy may preserve RAM input after losing the original lease.
-        if (target.kind !== 'create_draft' || target.content === undefined
+        if (!rescueCopy || target.kind !== 'create_draft' || target.content === undefined
           || !['DRAFT_SESSION_CHANGED', 'DRAFT_NOT_FOUND'].includes(errorCode(error))) throw error
       }
       const view = await enqueue(async () => {
@@ -479,7 +479,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     const content = /\.canvas$/i.test(c.path)
       ? c.content
       : rebaseImportedImages(c.content, c.path, path) ?? c.content
-    await open({ kind: 'create_draft', path, content }, active && { active })
+    await open({ kind: 'create_draft', path, content }, active && { active }, true)
   }
   function dispose() { disposed = true; navigation++; epoch.value++; stopTimer() }
   return {
@@ -487,7 +487,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     state, edit, flush, save, saveBusy, saveUnsettled, checkResult, acceptImage, close, reviewDiscard, copy, dispose, clearError, reportError,
     openNote: (file_id: string, review?: DraftReview) => open({ kind: 'open_note', file_id }, review),
     openDraft: (draft_id: string, review?: DraftReview) => open({ kind: 'open_draft', draft_id }, review),
-    create: (path: string, active?: () => boolean) => open({ kind: 'create_draft', path }, active && { active }),
+    create: (path: string, content?: string, active?: () => boolean) => open({ kind: 'create_draft', path, ...(content === undefined ? {} : { content }) }, active && { active }),
     retryOriginal: () => original('apply_save'), cancelOriginal: () => original('cancel_save'),
     compositionStart: () => { state.composing = true; stopTimer() },
     compositionEnd: () => { state.composing = false; schedule() },

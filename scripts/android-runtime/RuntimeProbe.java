@@ -2253,7 +2253,7 @@ public class RuntimeProbe extends Instrumentation {
             activate(waitNode(node -> photoPicker(node) && (label(node,"More",false) || label(node,"More options",false)),
                 "observed Photo Picker overflow"));
             activate(waitNode(node -> photoPicker(node)
-                && (label(node,"Browse",false) || label(node,"Browse…",false)),
+                && (label(node,"Browse",false) || label(node,"Browse...",false) || label(node,"Browse…",false)),
                 "observed Photo Picker Browse… documents action"));
         }
         // Select the owned original through the actual provider, never inject
@@ -2263,7 +2263,7 @@ public class RuntimeProbe extends Instrumentation {
         // A reopened picker can still expose the current Downloads breadcrumb
         // while its drawer animates. Select only the named sidebar root.
         activate(waitNode(node -> documentsUi(node) && label(node, "Downloads", false) && withinDocumentRoots(node),
-            "owned Downloads sidebar root"));
+            "owned Downloads sidebar root"), this::withinDocumentRoots);
         waitForDocumentRootsClosed();
         activate(waitNode(this::originalImageRow, "owned original PNG document row"));
         waitNode(node -> APP.equals(string(node.getPackageName())) && label(node, "Back", false), "return from original system picker");
@@ -2561,8 +2561,9 @@ public class RuntimeProbe extends Instrumentation {
         AccessibilityNodeInfo current = uniqueTarget(value -> APP.equals(string(value.getPackageName()))
             && value.isEditable() && value.isVisibleToUser() && value.isEnabled()
             && label(value, "Markdown note body", false));
-        require(current.isFocused() || current.performAction(AccessibilityNodeInfo.ACTION_FOCUS),
-            "Owned named editor refused input focus; no text sent");
+        // Some WebViews refuse AX focus on empty content. The single physical
+        // tap below still targets the fresh editor and input requires its own InputConnection.
+        if (!current.isFocused()) current.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
         // The requested semantic name is known by the caller. Do not infer it
         // from a soon-to-be-replaced virtual node or retain its resource id.
         progress.append("tap target: owned Markdown note body editable role\n");
@@ -2634,8 +2635,10 @@ public class RuntimeProbe extends Instrumentation {
         point.x=x;point.y=y;point.pressure=action==MotionEvent.ACTION_UP || action==MotionEvent.ACTION_CANCEL ? 0 : 1;point.size=1;
         MotionEvent event=MotionEvent.obtain(start,when,action,1,new MotionEvent.PointerProperties[]{pointer},
             new MotionEvent.PointerCoords[]{point},0,0,1,1,0,0,InputDevice.SOURCE_TOUCHSCREEN,0);
-        require(event.getToolType(0)==MotionEvent.TOOL_TYPE_FINGER,"Owned touch has no finger identity");
         try {
+            require(event.getPointerCount() == 1 && event.getPointerId(0) == 0
+                && event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER
+                && event.getSource() == InputDevice.SOURCE_TOUCHSCREEN, "Unexpected injected finger event shape");
             boolean accepted=ui.injectInputEvent(event,true);
             progress.append("ORIGINAL_TOUCH_RESULT action=").append(event.getActionMasked()).append(" accepted=").append(accepted)
                 .append(" down_ms=").append(event.getDownTime()).append(" time_ms=").append(event.getEventTime()).append('\n');

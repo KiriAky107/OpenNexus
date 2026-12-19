@@ -56,7 +56,7 @@ jobs:
           python-version: '3.13'
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
-          version: '0.9.24'
+          version: '0.13.4'
           enable-cache: true
           cache-dependency-glob: backend/uv.lock
       - uses: dtolnay/rust-toolchain@stable
@@ -111,7 +111,7 @@ jobs:
           python-version: '3.13'
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
-          version: '0.9.24'
+          version: '0.13.4'
           enable-cache: true
           cache-dependency-glob: backend/uv.lock
       - run: uv sync --frozen --directory ../../backend
@@ -200,7 +200,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
-          version: '0.9.24'
+          version: '0.13.4'
           enable-cache: true
           cache-dependency-glob: |
             .build/sync-server/uv.lock
@@ -408,6 +408,8 @@ jobs:
           cargo test --lib --no-default-features --features sync-http --locked records::tests:: -- --skip sync_ --nocapture
       - name: Check the transport without the desktop feature
         run: cargo clippy --lib --no-default-features --features sync-http --locked -- -D warnings
+      - name: Test native handwriting AI response and cancellation boundaries
+        run: 'cargo test --lib --no-default-features --features sync-http --locked native_ai::'
 
   sync-http-android:
     if: github.event_name != 'workflow_dispatch' || inputs.check_scope == 'all' || inputs.check_scope == 'sync-http'
@@ -442,3 +444,6 @@ jobs:
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$toolchain/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
       - name: Check the actual Android TrustManager and JNI types
         run: cargo clippy --lib --target aarch64-linux-android --no-default-features --features sync-http --locked -- -D warnings
+      - name: Check the mobile AI command and Keystore adapter
+        working-directory: frontend/mobile/src-tauri
+        run: cargo check --lib --target aarch64-linux-android --locked

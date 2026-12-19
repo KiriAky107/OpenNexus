@@ -153,7 +153,7 @@ const pendingSaveError = computed(() => session.state.pendingSave?.error)
 const displayError = (code: string) => errorText(code, language.value)
 const number = (value: number) => new Intl.NumberFormat(language.value).format(value)
 
-interface PathDialog { kind: 'path'; owner: number; generation: number; action: 'create' | 'copy' | 'rename'; path: string; format: 'markdown' | 'canvas'; doc: NoteDocument | null; busy: boolean; error: string }
+interface PathDialog { content?: string; kind: 'path'; owner: number; generation: number; action: 'create' | 'copy' | 'rename'; path: string; format: 'markdown' | 'canvas'; doc: NoteDocument | null; busy: boolean; error: string }
 interface MutationDialog { kind: 'mutation'; snapshotOnly?: boolean; owner: number; generation: number; intent: MutationIntent; doc: NoteDocument | null; busy: boolean; error: string }
 interface DiscardDialog { kind: 'discard'; confirm: (active: () => boolean) => Promise<void>; busy: boolean; error: string }
 interface LinkDialog { kind: 'link'; owner: number; generation: number; href: string; path: string | null; busy: boolean; error: string }
@@ -437,12 +437,12 @@ function openDraft(row: DraftSummary) {
     },
   }))
 }
-function openPath(action: 'create' | 'copy', format: 'markdown' | 'canvas' = isCanvas.value ? 'canvas' : 'markdown') {
+function openPath(action: 'create' | 'copy', format: 'markdown' | 'canvas' = isCanvas.value ? 'canvas' : 'markdown', content?: string) {
   if (disposed || dialog.value || navigationBusy.value || actionBusy.value || session.state.loading
     || session.state.composing || canvasFieldsPending.value || (action === 'copy' && !session.state.view)) return
   inspectionRevision++
   dialog.value = { kind: 'path', owner: documentKey(), generation: session.state.generation,
-    action, path: '', format, doc: null, busy: false, error: '' }
+    action, path: '', format, content, doc: null, busy: false, error: '' }
   void nextTick(() => pathInput.value?.focus())
 }
 function notePath(value: string, format: 'markdown' | 'canvas') {
@@ -543,7 +543,7 @@ async function submitPath() {
       || canvasFieldsPending.value) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
     if (active.action !== 'rename') {
       const current = () => !disposed && dialog.value === active
-      if (active.action === 'create') await session.create(path, current)
+      if (active.action === 'create') await session.create(path, active.content, current)
       else await session.copy(path, current)
     } else {
       const doc = active.doc
@@ -854,7 +854,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
       <p v-if="session.state.view.current_error && !unavailableSaveTarget" class="feedback">{{ copy.missing }}</p>
       <MobileCanvas v-if="isCanvas" :key="documentKey()" :image-import-blocked="saveUnsettled" ref="canvas" :model-value="session.state.content" :language="language"
         :read-only="session.state.loading || Boolean(dialog) || exportOpen || actionBusy || imageBlocked || navigationBusy" @update:model-value="session.edit" @composition-start="session.compositionStart"
-        @composition-end="session.compositionEnd" @error="session.reportError" @image="selectImage" @validation="pending => canvasFieldsPending = pending" @link="reviewLink" />
+        @composition-end="session.compositionEnd" @error="session.reportError" @image="selectImage" @markdown="text => openPath('create', 'markdown', text)" @validation="pending => canvasFieldsPending = pending" @link="reviewLink" />
       <RichEditor v-else-if="editorMode==='wysiwyg'" v-show="!preview" :key="documentKey()" ref="editor" :model-value="session.state.content" :path="session.state.view.draft.path" :label="copy.body" :language="language" :theme="resolvedTheme" :read-only="Boolean(dialog) || exportOpen || actionBusy || imageBlocked || navigationBusy" @update:model-value="session.edit" @composition-start="session.compositionStart" @composition-end="session.compositionEnd" @error="session.reportError" @image="selectImage" @link="reviewLink" />
       <MobileEditor v-else v-show="!preview" :key="documentKey()" ref="editor" :model-value="session.state.content" :label="copy.body" :language="language"
         :read-only="Boolean(dialog) || exportOpen || actionBusy || imageBlocked || navigationBusy" @update:model-value="session.edit" @composition-start="session.compositionStart"
