@@ -949,7 +949,10 @@ mod tests {
             })
         );
         assert!(engine.dispatch(request(&reopened)).is_err());
-        assert_eq!(engine.drafts.get(&draft.id).unwrap_err().code, "DRAFT_NOT_FOUND");
+        assert_eq!(
+            engine.drafts.get(&draft.id).unwrap_err().code,
+            "DRAFT_NOT_FOUND"
+        );
     }
 
     #[test]
@@ -973,7 +976,10 @@ mod tests {
         assert_eq!(engine.drafts.get(&draft.id).unwrap().content, "keep me");
         let reviewed = engine.drafts.get(&draft.id).unwrap();
         assert!(engine.drafts.discard(&reviewed).is_err());
-        assert_eq!(engine.drafts.pending(&draft.id).unwrap(), Some(intent.clone()));
+        assert_eq!(
+            engine.drafts.pending(&draft.id).unwrap(),
+            Some(intent.clone())
+        );
         engine
             .drafts
             .cancel_save(&engine.workspace, &intent.operation_id)

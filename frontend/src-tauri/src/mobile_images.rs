@@ -99,8 +99,8 @@ fn canvas_with_image(
     y: i64,
 ) -> Result<serde_json::Value> {
     crate::canvas_contract::validate(before.as_bytes())?;
-    let mut document: serde_json::Value = serde_json::from_str(before)
-        .map_err(|_| HostError::new("CANVAS_INVALID"))?;
+    let mut document: serde_json::Value =
+        serde_json::from_str(before).map_err(|_| HostError::new("CANVAS_INVALID"))?;
     let object = document
         .as_object_mut()
         .ok_or_else(|| HostError::new("CANVAS_INVALID"))?;
@@ -736,7 +736,10 @@ mod tests {
             } else {
                 "DRAFT_GENERATION_CONFLICT"
             };
-            assert_eq!(store.finish_image(&draft, &intent).unwrap_err().code, expected);
+            assert_eq!(
+                store.finish_image(&draft, &intent).unwrap_err().code,
+                expected
+            );
             assert_eq!(store.get(&draft.id).unwrap(), current);
             assert_eq!(store.observe_image(id).unwrap(), operation);
             assert_eq!(
