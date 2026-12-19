@@ -35,6 +35,10 @@ let model: CanvasModel | undefined, gestures: CanvasGestures | undefined, geomet
 const composing = ref(false), toolsMenu = ref<InstanceType<typeof CanvasToolbar>>()
 const propertyEditPending = computed(() => composing.value || invalidFields.value.size > 0)
 let batch = '', disposed = false
+// Only the single selected node can remain the source of a two-tap connection.
+watch(selected, ids => {
+  if (ids.length !== 1 || ids[0] !== connectFrom.value) connectFrom.value = ''
+}, { flush: 'sync' })
 const connectionTapSlop = 8
 let connectionTap: { pointerId: number; nodeId: string; clientX: number; clientY: number } | undefined
 const dimensions = ref({ width: 390, height: 500 })
@@ -176,6 +180,7 @@ const sceneOrder = computed(() => new Map(nodes.value.map((node,index) => [node.
 const sceneNodeLookup = computed(() => { revision.value; return geometry?.nodes })
 function selectEdge(id: string) {
   if (disposed || props.readOnly || propertyEditPending.value || addType.value || !geometry?.edges.has(id)) return
+  if (connectionTap) cancel()
   edgeId.value = id
   selected.value = []
 }
@@ -210,7 +215,7 @@ function down(event: PointerEvent) {
     return
   }
   let action: CanvasGestureTarget = { kind: 'pan' }
-  if (!props.readOnly && edge) { selected.value = []; edgeId.value = edge; panel.value = false; return }
+  if (!props.readOnly && edge) { selectEdge(edge); panel.value = false; return }
   if (!props.readOnly && nodeId && !connecting.value) {
     if (multi.value) { selected.value = selected.value.includes(nodeId) ? selected.value.filter(id => id !== nodeId) : [...selected.value, nodeId]; edgeId.value = ''; return }
     if (!selected.value.includes(nodeId)) { selected.value = [nodeId]; batch = crypto.randomUUID() }
@@ -248,8 +253,9 @@ function up(event: PointerEvent) {
   revision.value++
   if (endpoint && connecting.value && !props.readOnly && !composing.value && !invalidFields.value.size) {
     if (!connectFrom.value) {
-      connectFrom.value = endpoint
+      edgeId.value = ''
       selected.value = [endpoint]
+      connectFrom.value = endpoint
     } else {
       guarded(() => model!.connect(connectFrom.value, endpoint))
       connectFrom.value = ''
@@ -315,7 +321,8 @@ function closeProperties() {
 }
 function keyboardSelect(id: string) {
   const node = geometry?.nodes.get(id)
-  if (!node || disposed || props.readOnly || propertyEditPending.value || addType.value) return
+  // A recovered draft can be inspected while an image receipt still locks edits.
+  if (!node || disposed || propertyEditPending.value || addType.value) return
   cancel(); selected.value = [id]; edgeId.value = ''; panel.value = true; batch = crypto.randomUUID()
   return node
 }
@@ -508,7 +515,7 @@ defineExpose({ undo, redo, cancel, canInsertImage, source: () => model?.source ?
       <div v-show="!compactTools || toolbarOpen" :id="toolbarId" ref="toolbarArea" class="canvas-tools-area" :class="{ 'floating-canvas-tools': compactTools }" role="region" :aria-label="copy.tools" @keydown="toolbarKeys">
       <CanvasToolbar ref="toolsMenu" :language="language" touch :read-only="Boolean(readOnly || composing || addType)" :selection-count="selected.length" :edge-selected="Boolean(edgeId)" :can-undo="Boolean(model?.canUndo)" :can-redo="Boolean(model?.canRedo)" :node-count="nodes.length" :sidebar="panel" :show-inspector="false" :arrange-enabled="false"
         @add-text="add('text',copy.textName)" @add-file="addReference('file')" @add-link="addReference('link')" @group="add('group',copy.groupName)" @connect="guarded(()=>model!.connect(selected[0]!,selected[1]!))" @undo="undo" @redo="redo" @copy="copySelection" @paste="paste" @remove="remove">
-        <template #selection><button class="button-secondary" :disabled="readOnly || propertyEditPending" :aria-pressed="multi" @click="cancel();multi=!multi;connecting=false;closeToolbar()">{{ copy.select }}</button><button class="button-secondary" :disabled="readOnly || propertyEditPending" :aria-pressed="connecting" @click="cancel();connecting=!connecting;connectFrom='';multi=false;closeToolbar()">{{ copy.connect }}</button><button class="button-secondary" :disabled="!hasSelection || composing" @click="property">{{ copy.properties }}</button><button class="button-secondary" @click="fit">{{ copy.fit }}</button></template>
+        <template #selection><button class="button-secondary" :disabled="readOnly || propertyEditPending" :aria-pressed="multi" @click="cancel();multi=!multi;connecting=false;connectFrom='';closeToolbar()">{{ copy.select }}</button><button class="button-secondary" :disabled="readOnly || propertyEditPending" :aria-pressed="connecting" @click="cancel();connecting=!connecting;connectFrom='';multi=false;closeToolbar()">{{ copy.connect }}</button><button class="button-secondary" :disabled="!hasSelection || composing" @click="property">{{ copy.properties }}</button><button class="button-secondary" @click="fit">{{ copy.fit }}</button></template>
         <template #tools><button role="menuitem" :disabled="readOnly || imageImportBlocked || !canInsertImage()" @click="cancel();closeToolbar();emit('image')">{{ copy.importImage }}</button><button role="menuitem" :disabled="readOnly || composing || !selected.length" @click="duplicate">{{ copy.duplicate }}</button></template>
       </CanvasToolbar>
       </div>

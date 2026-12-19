@@ -179,6 +179,45 @@ it.each(['direct', 'redo', 'late release'])('history deletion drops a removed co
   } finally { wrapper.unmount() }
 })
 
+it.each(['edge click', 'edge press', 'keyboard', 'blank', 'pending endpoint', 'multi'])(
+  'resets the connection selection after an intervening %s', async mode => {
+    const wrapper = linkedCanvas()
+    const press = (selector: string) => pointer(wrapper, selector, 'pointerdown', {
+      pointerId: 1, button: 0, clientX: 25, clientY: 35,
+    })
+    const release = () => pointer(wrapper, '.canvas-viewport', 'pointerup', { pointerId: 1, clientX: 25, clientY: 35 })
+    const tap = async (id: string) => { await press('[data-node="' + id + '"]'); await release() }
+    try {
+      await button(wrapper, 'Connect nodes').trigger('click')
+      await tap('a')
+      if (mode === 'pending endpoint') await press('[data-node="b"]')
+      if (mode === 'edge click' || mode === 'pending endpoint') await wrapper.get('[data-edge="ab"]').trigger('click')
+      if (mode === 'pending endpoint') await release()
+      if (mode === 'edge press') { await press('[data-edge="ab"]'); await release() }
+      if (mode === 'keyboard') await wrapper.get('[data-node="b"]').trigger('keydown.enter')
+      if (mode === 'blank') { await press('.canvas-viewport'); await release() }
+      if (mode === 'multi') {
+        await button(wrapper, 'Select several').trigger('click')
+        await tap('b')
+        expect(wrapper.getComponent({ name: 'CanvasToolbar' }).props('selectionCount')).toBe(2)
+        await button(wrapper, 'Connect nodes').trigger('click')
+      }
+      await tap('b')
+      expect(wrapper.vm.source()).toBe(linked)
+      expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+      expect(wrapper.getComponent({ name: 'CanvasToolbar' }).props()).toMatchObject({ selectionCount: 1, edgeSelected: false })
+      expect(wrapper.get('[data-node="b"]').classes()).toContain('selected')
+      await tap('a')
+      expect(JSON.parse(wrapper.vm.source()).edges).toMatchObject([
+        { id: 'ab', fromNode: 'a', toNode: 'b' }, { fromNode: 'b', toNode: 'a' },
+      ])
+      expect(wrapper.emitted('update:modelValue')).toHaveLength(1)
+      wrapper.vm.undo()
+      expect(wrapper.vm.source()).toBe(linked)
+    } finally { wrapper.unmount() }
+  },
+)
+
 it('keeps exact source and plain node text while language changes without document edits', async () => {
   const wrapper = setup()
   expect(wrapper.text()).toContain('<script>bad()</script>'); expect(wrapper.find('script').exists()).toBe(false)

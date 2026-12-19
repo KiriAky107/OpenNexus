@@ -753,6 +753,44 @@ it.each(['width', 'composition'])('keeps unfinished %s input if a Canvas picker 
   }
 })
 
+it('keeps an unrelated edge when deleting a connection selection from a recovered Canvas draft', async () => {
+  doc.path = draft.path = 'board.canvas'
+  doc.content = board('saved')
+  const nodes = ['a', 'b', 'c'].map((id, index) => ({
+    id, type: 'text', text: id, x: index * 120, y: 0, width: 100, height: 80,
+  }))
+  const edge = { id: 'ab', fromNode: 'a', toNode: 'b', vendor: { keep: true } }
+  const recovered = { nodes, edges: [edge], vendor: ['preserve'] }
+  draft.content = JSON.stringify(recovered, null, 2) + '\r\n'
+  draft.generation = 2
+  const before = clone(draft)
+  await start()
+  await wrapper!.get('button[title="Recover drafts"]').trigger('click'); await flushPromises()
+  await wrapper!.get('.notes-page .note-row').trigger('click'); await flushPromises()
+  const canvas = wrapper!.getComponent({ name: 'MobileCanvas' })
+  await wrapper!.get('[data-edge="ab"]').trigger('click')
+  await button('Connect nodes').trigger('click')
+  const touch = { pointerId: 1, button: 0, clientX: 250, clientY: 15 }
+  await wrapper!.get('[data-node="c"]').trigger('pointerdown', touch)
+  await wrapper!.get('.canvas-viewport').trigger('pointerup', touch)
+  expect(wrapper!.get('[data-node="c"]').classes()).toContain('selected')
+  await wrapper!.get('button[aria-label="More canvas actions"]').trigger('click')
+  await button('Delete selected').trigger('click')
+  expect(JSON.parse(String(canvas.props('modelValue')))).toEqual({ ...recovered, nodes: nodes.slice(0, 2) })
+  await button('Undo').trigger('click')
+  expect(canvas.props('modelValue')).toBe(before.content)
+  expect(canvas.emitted('update:modelValue')).toHaveLength(2)
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+  try { document.dispatchEvent(new Event('visibilitychange')); await flushPromises() }
+  finally { visibility.mockRestore() }
+  expect(draft).toEqual({ ...before, generation: before.generation + 2 })
+  expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'persist_draft').at(-1)?.[0]).toMatchObject({
+    draft_id: before.id, edit_session: before.edit_session, generation: before.generation + 2, content: before.content,
+  })
+  expect(doc.content).toBe(board('saved'))
+  expect(host.mobileRequest.mock.calls.some(([r]) => ['apply_save', 'discard_draft'].includes(r.kind))).toBe(false)
+})
+
 it('retains the selected node and later Canvas text across cancellation and a status recheck', async () => {
   doc.path = draft.path = 'board.canvas'
   doc.content = '{"nodes":[],"edges":[]}'
@@ -771,6 +809,11 @@ it('retains the selected node and later Canvas text across cancellation and a st
   const selected = wrapper!.get('[data-node-id="keep"]')
   await selected.trigger('keydown', { key: 'Enter' })
   expect(selected.classes()).toContain('selected')
+  const locked = wrapper!.get<HTMLTextAreaElement>('.canvas-properties textarea')
+  expect(locked.element.readOnly).toBe(true)
+  await locked.setValue('unconfirmed edit')
+  expect(locked.element.value).toBe(node.text)
+  expect(wrapper!.getComponent({ name: 'MobileCanvas' }).emitted('update:modelValue')).toBeUndefined()
   host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
     if (request.kind === 'draft_status') return { ...snapshot(), draft: { ...draft, base_hash: 'wrong' } }
     return api(request)
