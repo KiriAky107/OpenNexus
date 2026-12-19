@@ -156,7 +156,7 @@ const number = (value: number) => new Intl.NumberFormat(language.value).format(v
 interface PathDialog { kind: 'path'; owner: number; generation: number; action: 'create' | 'copy' | 'rename'; path: string; format: 'markdown' | 'canvas'; doc: NoteDocument | null; busy: boolean; error: string }
 interface MutationDialog { kind: 'mutation'; snapshotOnly?: boolean; owner: number; generation: number; intent: MutationIntent; doc: NoteDocument | null; busy: boolean; error: string }
 interface DiscardDialog { kind: 'discard'; confirm: (active: () => boolean) => Promise<void>; busy: boolean; error: string }
-interface LinkDialog { kind: 'link'; href: string; busy: boolean; error: string }
+interface LinkDialog { kind: 'link'; owner: number; generation: number; href: string; path: string | null; busy: boolean; error: string }
 const dialog = ref<PathDialog | MutationDialog | DiscardDialog | LinkDialog | null>(null), pathInput = ref<HTMLInputElement>()
 const dialogRevision = ref(0)
 const pausedMutation = shallowRef<MutationDialog>()
@@ -197,7 +197,7 @@ watch(documentKey, () => {
   pausedMutation.value = undefined
   interruptedPrepare.value = undefined
   const active = dialog.value
-  if (active?.kind === 'path') dialog.value = null
+  if (active?.kind === 'path' || active?.kind === 'link') dialog.value = null
 }, { flush: 'sync' })
 
 function guardDialogEvent(event: Event) {
@@ -334,22 +334,62 @@ async function openExport() {
   })
 }
 function reviewedPath(href: string) { const source = session.state.view?.draft.path; return !source ? null : isCanvas.value ? resolveCanvasFile(href)?.slice(1) ?? null : mobileVaultPath(source, href) }
-function canOpenLink(href: string) { return /^https?:\/\//i.test(href) ? externalAllowed.value : Boolean(reviewedPath(href)) }
+function canOpenLink(review: LinkDialog) {
+  return /^https?:\/\//i.test(review.href) ? externalAllowed.value : Boolean(review.path)
+}
+function reviewLink(href: string) {
+  if (disposed || !session.state.view) return
+  dialog.value = { kind: 'link', owner: documentKey(), generation: session.state.generation,
+    href, path: reviewedPath(href), busy: false, error: '' }
+}
+function requireLinkTarget(doc: NoteDocument | null, path: string): asserts doc is NoteDocument {
+  if (!doc || doc.path !== path || typeof doc.file_id !== 'string' || !doc.file_id.trim()
+    || doc.deleted !== false || doc.is_folder !== false || typeof doc.content !== 'string'
+    || typeof doc.hash !== 'string' || !/^[a-f0-9]{64}$/.test(doc.hash)
+    || !Number.isSafeInteger(doc.revision) || doc.revision < 0) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+}
 async function openReviewedLink() {
-  const active=dialog.value;if (!active || active.kind!=='link' || active.busy) return
-  active.busy=true;active.error=''
+  const review = dialog.value
+  if (!review || review.kind !== 'link' || review.busy || disposed) return
+  const active = () => !disposed && dialog.value === review && review.owner === documentKey()
+  const { path, href, generation } = review
+  const checkSource = () => {
+    if (!active() || generation !== session.state.generation || session.state.composing
+      || canvasFieldsPending.value || path !== reviewedPath(href)) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+  }
+  review.busy = true
+  review.error = ''
   try {
-    if (/^https?:\/\//i.test(active.href)) await mobileOpenExternal(active.href)
-    else {
-      const path=reviewedPath(active.href)
-      if (!path) throw Error('MOBILE_LINK_UNSUPPORTED')
-      const document=await mobileRequest<NoteDocument>({kind:'read_path',path})
-      if (dialog.value!==active) return
-      await session.openNote(document.file_id)
+    checkSource()
+    if (!canOpenLink(review)) throw Error('MOBILE_LINK_UNSUPPORTED')
+    if (/^https?:\/\//i.test(href)) await mobileOpenExternal(href)
+    else if (path) {
+      const target = await mobileRequest<NoteDocument>({ kind: 'read_path', path })
+      if (!active()) return
+      checkSource()
+      requireLinkTarget(target, path)
+      const { file_id, revision, hash, content } = target
+      // Checking out our own file would replace the edit session and undo history.
+      if (file_id !== session.state.view?.draft.file_id) {
+        await session.openNote(file_id, {
+          active,
+          validate({ draft, current, current_error }) {
+            checkSource()
+            requireLinkTarget(current, path)
+            // A recovered dirty draft may predate the disk version or a rename.
+            if (current_error !== null || current.file_id !== file_id || current.revision !== revision
+              || current.hash !== hash || current.content !== content || !draft
+              || (draft.generation === draft.saved_generation
+                && (draft.path !== path || draft.base_hash !== hash || draft.content !== content))) {
+              throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+            }
+          },
+        })
+      }
     }
-    if (dialog.value===active) dialog.value=null
-  } catch (error) { if (dialog.value===active) active.error=errorCode(error) }
-  finally { if (dialog.value===active) active.busy=false }
+    if (active()) dialog.value = null
+  } catch (error) { if (active()) review.error = errorCode(error) }
+  finally { if (active()) review.busy = false }
 }
 // Only the controls that displayed this receipt can act on it.
 function currentReview(event: Event, panel?: HTMLElement) {
@@ -814,13 +854,13 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
       <p v-if="session.state.view.current_error && !unavailableSaveTarget" class="feedback">{{ copy.missing }}</p>
       <MobileCanvas v-if="isCanvas" :key="documentKey()" :image-import-blocked="saveUnsettled" ref="canvas" :model-value="session.state.content" :language="language"
         :read-only="session.state.loading || Boolean(dialog) || exportOpen || actionBusy || imageBlocked || navigationBusy" @update:model-value="session.edit" @composition-start="session.compositionStart"
-        @composition-end="session.compositionEnd" @error="session.reportError" @image="selectImage" @validation="pending => canvasFieldsPending = pending" @link="href => dialog = { kind: 'link', href, busy: false, error: '' }" />
-      <RichEditor v-else-if="editorMode==='wysiwyg'" v-show="!preview" :key="documentKey()" ref="editor" :model-value="session.state.content" :path="session.state.view.draft.path" :label="copy.body" :language="language" :theme="resolvedTheme" :read-only="Boolean(dialog) || exportOpen || actionBusy || imageBlocked || navigationBusy" @update:model-value="session.edit" @composition-start="session.compositionStart" @composition-end="session.compositionEnd" @error="session.reportError" @image="selectImage" @link="href => dialog = { kind: 'link', href, busy: false, error: '' }" />
+        @composition-end="session.compositionEnd" @error="session.reportError" @image="selectImage" @validation="pending => canvasFieldsPending = pending" @link="reviewLink" />
+      <RichEditor v-else-if="editorMode==='wysiwyg'" v-show="!preview" :key="documentKey()" ref="editor" :model-value="session.state.content" :path="session.state.view.draft.path" :label="copy.body" :language="language" :theme="resolvedTheme" :read-only="Boolean(dialog) || exportOpen || actionBusy || imageBlocked || navigationBusy" @update:model-value="session.edit" @composition-start="session.compositionStart" @composition-end="session.compositionEnd" @error="session.reportError" @image="selectImage" @link="reviewLink" />
       <MobileEditor v-else v-show="!preview" :key="documentKey()" ref="editor" :model-value="session.state.content" :label="copy.body" :language="language"
         :read-only="Boolean(dialog) || exportOpen || actionBusy || imageBlocked || navigationBusy" @update:model-value="session.edit" @composition-start="session.compositionStart"
         @composition-end="session.compositionEnd" @error="session.reportError" />
       <MobilePreview v-if="preview" :content="session.state.content" :path="session.state.view.draft.path" :label="copy.preview"
-        :image-unavailable="copy.imageUnavailable" :image-limit="copy.imageLimit" @link="href => dialog = { kind: 'link', href, busy: false, error: '' }" />
+        :image-unavailable="copy.imageUnavailable" :image-limit="copy.imageLimit" @link="reviewLink" />
     </main>
 
     <WorkspaceLanding v-else-if="tab === 'notes' && !query && !directory" :notes="fileNodes.filter(node => node.type === 'file')" :error="listError || session.state.error" @new-note="openPath('create', 'markdown')" @open-note="path => { const entry = notePage.items.find(item => item.path === path); if (entry) openNote(entry) }">
@@ -894,7 +934,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
         <template v-else-if="dialog.kind === 'link'">
           <h2 id="dialog-title">{{ copy.linkAddress }}</h2><pre>{{ dialog.href }}</pre>
           <p v-if="dialog.error" role="alert">{{ displayError(dialog.error) }}</p>
-          <div class="button-row"><button class="quiet" :disabled="dialog.busy" @click="cancelDialog">{{ copy.close }}</button><button :disabled="dialog.busy || !canOpenLink(dialog.href)" @click="openReviewedLink">{{ copy.open }}</button></div>
+          <div class="button-row"><button class="quiet" :disabled="dialog.busy" @click="cancelDialog">{{ copy.close }}</button><button :disabled="dialog.busy || !canOpenLink(dialog)" @click="openReviewedLink">{{ copy.open }}</button></div>
         </template>
         <template v-else>
           <h2 id="dialog-title">{{ copy.discardTitle }}</h2><p>{{ copy.discardHelp }}</p>

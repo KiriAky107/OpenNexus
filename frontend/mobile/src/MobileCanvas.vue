@@ -139,7 +139,13 @@ const scenePreviews = computed(() => Object.fromEntries(nodes.value.flatMap(node
   return [path, { url: image?.url, text: image?.error === 'limit' ? copy.value.imageLimit : image?.url ? undefined : copy.value.imageUnavailable }]
 })))
 function imageError(path: string) { const key = canvasImagePath(path); if (key) imageCache.failed(key) }
-function requestOpen(node: CanvasNode) { if (props.readOnly || propertyEditPending.value || addType.value) return; if (node.type === 'link') emit('link',node.url!); else if (node.type === 'file' && resolveCanvasFile(node.file)) emit('link',node.file!) }
+function requestOpen(node: CanvasNode) {
+  if (disposed || props.readOnly || propertyEditPending.value || addType.value) return
+  const live = nodes.value.find(item => item.id === node.id)
+  if (!live || live.type !== node.type) return
+  if (live.type === 'link' && live.url && live.url === node.url) emit('link', live.url)
+  else if (live.type === 'file' && live.file === node.file && resolveCanvasFile(live.file)) emit('link', live.file!)
+}
 const sceneOrder = computed(() => new Map(nodes.value.map((node,index) => [node.id,index])))
 const sceneNodeLookup = computed(() => { revision.value; return geometry?.nodes })
 function selectEdge(id: string) { if (composing.value || invalidFields.value.size || props.readOnly) return; edgeId.value = id; selected.value = [] }
@@ -473,7 +479,7 @@ defineExpose({ undo, redo, cancel, canInsertImage, source: () => model?.source ?
       <CanvasInspector v-if="panel" class="canvas-properties" :nodes="nodes" :edges="model?.document.edges ?? []" :selected="selected" :blocked="propertyEditPending || !!addType" :language="language" touch @close="closeProperties" @locate="locateNode" @select-edge="selectEdge">
         <template #hint>{{ copy.hint }}</template>
         <CanvasProperties ref="propertyForm" :key="propertyOwner" :data-property-owner="propertyOwner"
-          @input.capture="guardPropertyEvent" @change.capture="guardPropertyEvent"
+          @click.capture="guardPropertyEvent" @input.capture="guardPropertyEvent" @change.capture="guardPropertyEvent"
           @compositionstart.capture="guardPropertyEvent" @compositionend.capture="guardPropertyEvent"
           :node="activeNode" :edge="activeEdge" :node-values="nodePropertyValues" :edge-values="edgePropertyValues" :selection-count="selected.length" :read-only="Boolean(readOnly)" :language="language" touch immediate @node-input="propertyInput" @edge-input="(key,event)=>propertyInput(key,event,true)" @node-composition-end="propertyEnd" @edge-composition-end="(key,event)=>propertyEnd(key,event,true)">
           <template #nodeExtra><label v-if="activeNode?.type!=='group'">{{ copy.label }}<input class="input" :aria-label="copy.label" :value="fieldValue('label')" :readonly="readOnly" @input="field($event,'label')" @compositionend="endComposition($event,'label')" /></label><label v-if="activeNode?.type==='group'">{{ copy.background }}<input class="input" :aria-label="copy.background" :value="fieldValue('background')" :readonly="readOnly" @input="field($event,'background')" @compositionend="endComposition($event,'background')" /></label></template>

@@ -100,6 +100,7 @@ it('resolves a reviewed local link through a bounded native path read before swi
     if(request.kind==='read_path')return {...doc,file_id:'linked-file',path:'dir/中文.md',content:'linked original'}
     if(request.kind==='open_note' && request.file_id==='linked-file'){
       draft={...draft,id:'linked-draft',file_id:'linked-file',path:'dir/中文.md',content:'linked original',edit_session:'linked-lease'}
+      doc={...doc,file_id:'linked-file',path:draft.path,content:draft.content}
       return snapshot()
     }
     return api(request)
@@ -179,6 +180,110 @@ async function openBoard() {
   await wrapper!.get('.tree-node[aria-label="board.canvas"]').trigger('click')
   await flushPromises()
 }
+
+function linkFixture() {
+  doc.path = draft.path = 'board.canvas'
+  doc.content = draft.content = board('original')
+  const target = { ...doc, path: 'Notes/target.md', file_id: 'linked', content: 'on disk', hash: 'b'.repeat(64) }
+  const view = { ...snapshot(), current: clone(target), draft: { ...draft, id: 'linked-draft', edit_session: 'linked-session',
+    file_id: target.file_id, path: target.path, content: target.content, base_hash: target.hash } }
+  return { target, view }
+}
+
+it.each(['wrong path', 'empty id', 'folder', 'deleted', 'bad hash', 'bad revision', 'bad content',
+  'moved', 'wrong id', 'new revision', 'other hash', 'changed content', 'missing current', 'read error',
+  'clean path', 'clean base', 'clean content', 'dirty recovery', 'self'])(
+  'binds Canvas reference review to both native reads (%s)', async scenario => {
+    const { target, view } = linkFixture()
+    if (scenario === 'self') Object.assign(target, doc)
+    const path = target.path
+    const badRead: Record<string, object> = {
+      'wrong path': { path: 'foreign.md' }, 'empty id': { file_id: ' ' }, folder: { is_folder: true },
+      deleted: { deleted: true }, 'bad hash': { hash: '' }, 'bad revision': { revision: -1 }, 'bad content': { content: null },
+    }
+    if (badRead[scenario]) Object.assign(target, badRead[scenario])
+    if (scenario === 'moved') view.current.path = 'other.md'
+    if (scenario === 'wrong id') view.current.file_id = 'other'
+    if (scenario === 'new revision') view.current.revision++
+    if (scenario === 'other hash') view.current.hash = 'c'.repeat(64)
+    if (scenario === 'changed content') view.current.content = 'foreign'
+    if (scenario === 'missing current') Object.assign(view, { current: null })
+    if (scenario === 'read error') view.current_error = 'FILE_NOT_FOUND'
+    if (scenario === 'clean path') view.draft.path = 'elsewhere.md'
+    if (scenario === 'clean base') view.draft.base_hash = 'c'.repeat(64)
+    if (scenario === 'clean content') view.draft.content = 'foreign'
+    if (scenario === 'dirty recovery') Object.assign(view.draft, {
+      generation: 2, content: 'recovered edits', path: 'before.md', base_hash: 'c'.repeat(64),
+    })
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'read_path') return target
+      if (request.kind === 'open_note' && request.file_id === 'linked') return view
+      return api(request)
+    })
+    await start(); await openBoard()
+    await (await selectBoardText()).setValue('keep this')
+    const editor = wrapper!.getComponent({ name: 'MobileCanvas' })
+    editor.vm.$emit('link', path); await flushPromises()
+    await button('Open').trigger('click'); await flushPromises()
+    expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'open_note')).toHaveLength(
+      badRead[scenario] || scenario === 'self' ? 1 : 2)
+    if (scenario === 'dirty recovery') {
+      expect(wrapper!.get('.cm-editor').text()).toContain('recovered edits')
+      return
+    }
+    if (scenario === 'self') expect(wrapper!.find('.mobile-dialog').exists()).toBe(false)
+    else {
+      expect(wrapper!.get('.mobile-dialog [role="alert"]').text()).toContain('Current input was kept')
+      await wrapper!.get('.mobile-dialog .quiet').trigger('click'); await flushPromises()
+    }
+    expect(wrapper!.get('.titlebar .file-name').text()).toBe('board.canvas')
+    expect(editor.props('modelValue')).toContain('keep this')
+    await button('Undo').trigger('click'); await flushPromises()
+    expect(editor.props('modelValue')).toBe(board('original'))
+  },
+)
+
+it.each(['edit', 'late input', 'reopen', 'replace read', 'replace checkout', 'replace failed checkout', 'late checkout'])(
+  'retires an obsolete Canvas reference review (%s)', async scenario => {
+    const { target, view } = linkFixture()
+    let finish!: () => void
+    const gate = new Promise<void>(resolve => { finish = resolve })
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'read_path') {
+        if (!scenario.endsWith('checkout')) await gate
+        return target
+      }
+      if (request.kind === 'open_note' && request.file_id === target.file_id) {
+        await gate
+        if (scenario === 'replace failed checkout') throw Error('FILE_NOT_FOUND')
+        return view
+      }
+      return api(request)
+    })
+    await start(); await openBoard()
+    const editor = wrapper!.getComponent({ name: 'MobileCanvas' })
+    editor.vm.$emit('link', target.path); await flushPromises()
+    if (scenario === 'edit') editor.vm.$emit('update:modelValue', board('changed'))
+    const confirm = button('Open')
+    await confirm.trigger('click'); await confirm.trigger('click'); await flushPromises()
+    if (scenario.startsWith('late')) editor.vm.$emit('update:modelValue', board('changed'))
+    if (scenario === 'reopen') await openBoard()
+    if (scenario.startsWith('replace')) editor.vm.$emit('link', 'next.md')
+    finish(); await flushPromises()
+    expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'read_path')).toHaveLength(scenario === 'edit' ? 0 : 1)
+    expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'open_note' && r.file_id === target.file_id))
+      .toHaveLength(scenario.endsWith('checkout') ? 1 : 0)
+    expect(wrapper!.get('.titlebar .file-name').text()).toBe('board.canvas')
+    if (scenario === 'reopen') expect(wrapper!.find('.mobile-dialog').exists()).toBe(false)
+    else if (scenario.startsWith('replace')) {
+      expect(wrapper!.get('.mobile-dialog pre').text()).toBe('next.md')
+      expect(wrapper!.find('.mobile-dialog [role="alert"]').exists()).toBe(false)
+    } else {
+      expect(editor.props('modelValue')).toBe(board('changed'))
+      expect(wrapper!.get('.mobile-dialog [role="alert"]').text()).toContain('Current input was kept')
+    }
+  },
+)
 
 async function selectBoardText() {
   await wrapper!.get('[data-node-id="a"]').trigger('keydown', { key: 'Enter' })

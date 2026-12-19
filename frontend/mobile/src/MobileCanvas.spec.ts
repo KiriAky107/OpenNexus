@@ -532,6 +532,25 @@ it('shows the committed drag position after a numeric property was edited', asyn
   wrapper.unmount()
 })
 
+it('ignores stale scene and detached property controls in a reference review', async () => {
+  const nodes = ['a', 'b'].map((id, i) => ({ id, type: 'file', file: id + '.md', x: 160 * i, y: 0, width: 150, height: 100 }))
+  const wrapper = mount(MobileCanvas, { props: { modelValue: JSON.stringify({ nodes, edges: [] }), language: 'en' } })
+  try {
+    await wrapper.get('[data-node-id="a"]').trigger('keydown', { key: 'Enter' })
+    const stale = button(wrapper, 'Review file or link')
+    await wrapper.get('[data-node-id="b"]').trigger('keydown', { key: 'Enter' })
+    await stale.trigger('click')
+    const scene = wrapper.getComponent({ name: 'CanvasScene' })
+    scene.vm.$emit('open', { ...nodes[0], file: 'changed.md' })
+    scene.vm.$emit('open', { ...nodes[0], id: 'gone' })
+    scene.vm.$emit('open', { ...nodes[0], type: 'link', url: 'https://example.invalid' })
+    expect(wrapper.emitted('link')).toBeUndefined()
+    await button(wrapper, 'Review file or link').trigger('click')
+    await wrapper.get('[data-node-id="a"] .node-open').trigger('click')
+    expect(wrapper.emitted('link')).toEqual([['b.md'], ['a.md']])
+  } finally { wrapper.unmount() }
+})
+
 it('reviews a Canvas file using its original Vault-relative path', async () => {
   const wrapper = setup(); await button(wrapper, 'Note / image').trigger('click')
   await wrapper.get('.canvas-dialog input').setValue('Notes/original.md'); await wrapper.get('.canvas-dialog form').trigger('submit')
