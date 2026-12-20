@@ -4,6 +4,7 @@ import { EditorView } from '@codemirror/view'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { installTestDialogApi } from './dialogTestSupport'
 import App from './App.vue'
+import * as handwritingAi from './handwritingAi'
 import MobilePreview from './MobilePreview.vue'
 import type { Draft, DraftView, ImageIntent, MobileRequest, MutationIntent, NoteDocument, SaveIntent } from './types'
 
@@ -917,6 +918,37 @@ it.each(['Back', 'Save handwriting node', 'Add text node', 'Text to handwriting'
     expect(doc.content).toBe(board('saved'))
   },
 )
+
+it('lets a recovered Canvas keep the source while rewriting an empty handwriting preview', async () => {
+  const analyze = vi.spyOn(handwritingAi, 'analyzeHandwriting').mockResolvedValue('suggestion')
+  try {
+    const { before, canvas, select, ink } = await recoverInkBoard()
+    await select('a')
+    await ink()
+    await button('Generate preview').trigger('click')
+    await flushPromises()
+    const field = canvas.get<HTMLTextAreaElement>('.ink-dialog textarea[rows="7"]')
+    await field.setValue('')
+    expect(canvas.find('textarea[rows="7"]').exists()).toBe(true)
+    await field.setValue('   ')
+    const save = () => canvas.findAll('.ink-ai button').find(item => item.text() === 'Save as Markdown')!
+    await save().trigger('click')
+    expect(canvas.emitted('markdown')).toBeUndefined()
+    await field.setValue('校对后的正文')
+    await save().trigger('click')
+    await flushPromises()
+    expect(canvas.emitted('markdown')).toEqual([['校对后的正文']])
+    expect(analyze).toHaveBeenCalledTimes(1)
+    const source = JSON.parse(String(canvas.props('modelValue')))
+    expect(source.nodes[0]).toMatchObject({ id: 'a', text: 'recovered' })
+    expect(source.nodes[1]).toEqual(JSON.parse(before.content).nodes[1])
+    await wrapper!.get('.mobile-dialog input').setValue('Summary')
+    await button('Create and edit').trigger('click')
+    await flushPromises()
+    expect(draft).toMatchObject({ id: 'new-draft', path: 'Summary.md', content: '校对后的正文' })
+    expect(doc.content).toBe(board('saved'))
+  } finally { analyze.mockRestore() }
+})
 
 it('keeps recovered Canvas handwriting separate from background edits and undo', async () => {
   const { before, canvas, select, ink, back } = await recoverInkBoard()

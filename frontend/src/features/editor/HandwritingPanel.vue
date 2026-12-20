@@ -12,13 +12,41 @@ const initialInk=cloneInk(props.ink??emptyHandwriting())
 const ink=ref(fitHandwrittenText(props.text??'',initialInk)??initialInk), text=ref(props.text??''), color=ref<string>(HANDWRITING_COLORS.ink), width=ref(3), penOnly=ref(false), eraser=ref(false)
 const input=new InkInput(), revision=ref(0), surface=ref<HTMLElement>(), drawing=ref(false), dirty=ref(false), discard=ref(false)
 const past: string[]=[], future: string[]=[]
-const error=ref(''), result=ref(''), instruction=ref(''), action=ref<HandwritingAction>('recognize'), busy=ref(false)
+const error=ref(''), instruction=ref(''), action=ref<HandwritingAction>('recognize'), busy=ref(false)
 const dialog=ref<HTMLElement>()
 // Vue defers v-model until composition ends. A late event from another field
 // must not release a pending edit or let a command use the previous value.
 const pendingFields = shallowReactive(new Set<HTMLTextAreaElement>())
 const composing = computed(() => pendingFields.size > 0)
 const actionsBlocked = computed(() => props.readOnly || busy.value || drawing.value || composing.value)
+const preview = ref<{ id: number; text: string; edited: boolean; reviewId: number | null }>()
+const previewBlocked = computed(() => {
+  const current = preview.value
+  return actionsBlocked.value || !current || !current.text.trim() || current.reviewId !== null
+})
+
+// Detached controls must not write through v-model or apply a later response.
+function guardPreview(event: Event) {
+  const current = preview.value
+  if (disposed || props.readOnly || busy.value || !current
+    || (event.currentTarget as HTMLElement).dataset.preview !== String(current.id)) {
+    event.preventDefault()
+    event.stopImmediatePropagation()
+    return
+  }
+  if (event.type === 'input') current.edited = true
+}
+function applyPreview(kind: 'text' | 'handwrite' | 'markdown') {
+  const current = preview.value
+  if (!current || previewBlocked.value) return
+  if (kind === 'handwrite') writeText(current.text)
+  else apply(kind, current.text)
+}
+function reviewPreview(event: Event) {
+  const current = preview.value
+  if (!current || current.reviewId === null || actionsBlocked.value || !current.text.trim()) return
+  if ((event.currentTarget as HTMLElement).dataset.review === String(current.reviewId)) current.reviewId = null
+}
 function startComposition(this: HTMLTextAreaElement) { pendingFields.add(this) }
 function finishComposition(this: HTMLTextAreaElement) { pendingFields.delete(this) }
 function markEdited() { dirty.value = true }
@@ -43,9 +71,9 @@ let controller: AbortController|undefined, generation=0, disposed=false
 let resizeObserver:ResizeObserver|undefined
 const draft=computed(()=>{void revision.value;return input.draft?strokePath(input.draft):undefined})
 const overflow=computed(()=>ink.value.mode==='text'&&layoutHandwrittenText(text.value,ink.value).overflow)
-function remember(value=JSON.stringify(ink.value)){past.push(value);let size=past.reduce((n,s)=>n+s.length*2,0);while(past.length>1&&(past.length>40||size>8*1024*1024))size-=past.shift()!.length*2;future.length=0;dirty.value=true;revision.value++}
-function undo(){input.cancel();drawing.value=false;const previous=past.pop();if(previous){future.push(JSON.stringify(ink.value));ink.value=JSON.parse(previous);dirty.value=true;revision.value++}}
-function redo(){const next=future.pop();if(next){past.push(JSON.stringify(ink.value));ink.value=JSON.parse(next);dirty.value=true;revision.value++}}
+function remember(value=JSON.stringify(ink.value)){past.push(value);let size=past.reduce((n,s)=>n+s.length*2,0);while(past.length>1&&(past.length>40||size>8*1024*1024))size-=past.shift()!.length*2;future.length=0;dirty.value=true;revision.value++;invalidateAi()}
+function undo(){input.cancel();drawing.value=false;const previous=past.pop();if(previous){future.push(JSON.stringify(ink.value));ink.value=JSON.parse(previous);dirty.value=true;revision.value++;invalidateAi()}}
+function redo(){const next=future.pop();if(next){past.push(JSON.stringify(ink.value));ink.value=JSON.parse(next);dirty.value=true;revision.value++;invalidateAi()}}
 function point(event:PointerEvent): InkPoint {
   const rect=surface.value!.getBoundingClientRect()
   return {x:Math.max(0,Math.min(ink.value.width,(event.clientX-rect.left)*ink.value.width/rect.width)),y:Math.max(0,Math.min(ink.value.height,(event.clientY-rect.top)*ink.value.height/rect.height)),pressure:event.pointerType==='pen'?Math.max(.05,Math.min(1,event.pressure)):.5}
@@ -72,11 +100,17 @@ function up(event:PointerEvent){
 function cancelPointer(event?:PointerEvent){input.cancel(event?.pointerId);drawing.value=false;revision.value++}
 function close(){if(busy.value){cancelAi();return}if(dirty.value||composing.value)discard.value=true;else emit('close')}
 function cancelAi(){generation++;controller?.abort();controller=undefined;busy.value=false}
-function invalidateAi(){cancelAi();result.value='';error.value=''}
+function invalidateAi() {
+  cancelAi()
+  if (preview.value?.edited) preview.value.reviewId = generation
+  else preview.value = undefined
+  error.value = ''
+}
 function visibility(){if(document.visibilityState==='hidden'){cancelPointer();cancelAi()}}
 function trapTab(event:KeyboardEvent){const items=[...dialog.value!.querySelectorAll<HTMLElement>('button:not(:disabled),input:not(:disabled),textarea:not(:disabled),select:not(:disabled),summary,[tabindex="0"]')].filter(item=>!item.closest('details:not([open])')||item.closest('summary'));if(!items.length)return;const first=items[0]!,last=items.at(-1)!;if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus()}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus()}}
 watch(()=>props.readOnly,value=>{if(value){cancelPointer();cancelAi()}})
-watch(text,()=>{dirty.value=true;result.value=''})
+watch(text, () => { dirty.value = true; invalidateAi() }, { flush: 'sync' })
+watch([action, instruction], invalidateAi, { flush: 'sync' })
 function apply(kind:HandwritingProposal['kind'],value?:string,outputInk?:Handwriting){if(actionsBlocked.value)return;emit('apply',{kind,original:{ink:cloneInk(ink.value),text:text.value},output:value===undefined?undefined:{text:value,ink:outputInk}})}
 function save(){if(!overflow.value)apply('save')}
 async function image():Promise<string>{
@@ -90,12 +124,19 @@ async function image():Promise<string>{
 async function run(){
   if(!props.analyze||actionsBlocked.value)return
   if(action.value!=='generate'&&!text.value.trim()&&!ink.value.strokes.length)return
-  cancelPointer();const current=++generation;controller=new AbortController();busy.value=true;error.value='';result.value=''
+  cancelPointer()
+  const current = ++generation
+  const request = new AbortController()
+  controller = request
+  busy.value = true
+  error.value = ''
   try{
-    const value=await props.analyze({action:action.value,text:text.value,image:action.value==='generate'?'':await image(),instruction:instruction.value},controller.signal)
+    const snapshot = action.value === 'generate' ? '' : await image()
+    if (disposed || current !== generation || props.readOnly) return
+    const value = await props.analyze({ action: action.value, text: text.value, image: snapshot, instruction: instruction.value }, request.signal)
     if(disposed||current!==generation||props.readOnly)return
     if(typeof value!=='string'||!value.trim()||value.length>64000)throw Error(t('模型没有返回完整有效的文字。','The model returned no complete text.'))
-    result.value=value
+    preview.value = { id: current, text: value, edited: false, reviewId: null }
   }catch(cause){if(!disposed&&current===generation)error.value=cause instanceof Error?cause.message:String(cause)}
   finally{if(current===generation){busy.value=false;controller=undefined}}
 }
@@ -125,7 +166,25 @@ defineExpose({close,cancel:cancelPointer})
         <label>{{ ink.mode==='ink'?t('转写或原文（可校对）','Transcript (editable)'):t('原始文字','Source text') }}<textarea v-model="text" v-ink-field :readonly="readOnly||busy" rows="6" maxlength="32000"/></label>
         <div class="ink-actions"><button :disabled="!text.trim()||actionsBlocked" @click="apply('text',text)">{{ t('加入文字节点','Add text node') }}</button><button :disabled="!text.trim()||actionsBlocked" @click="writeText(text)">{{ t('文字转手写','Text to handwriting') }}</button><button :disabled="!text.trim()||actionsBlocked" @click="apply('markdown',text)">{{ t('另存为 Markdown','Save as Markdown') }}</button></div>
         <p v-if="overflow" role="alert">{{ t('文字超出纸面，请减小字号或拆分内容。','Text exceeds the page. Reduce the size or split the content.') }}</p>
-        <section v-if="analyze" class="ink-ai"><h3>{{ t('Agent 识别与整理','Agent recognition and organization') }}</h3><slot name="model" :busy="busy" :invalidate="invalidateAi"/><select v-model="action" :disabled="busy" :aria-label="t('处理方式','Action')"><option value="recognize">{{ t('手写转文字','Recognize handwriting') }}</option><option value="summarize">{{ t('总结要点','Summarize') }}</option><option value="organize">{{ t('规整为结构化笔记','Organize notes') }}</option><option value="generate">{{ t('Agent 编写手写内容','Agent handwriting') }}</option></select><label>{{ t('补充要求','Instructions') }}<textarea v-model="instruction" v-ink-field rows="2" maxlength="4000" :readonly="busy"/></label><p>{{ t('仅发送此页内容到所选模型。请核对识别结果，模糊处不应当作已确认事实。','Only this page is sent to the selected model. Review its result and uncertain passages.') }}</p><button :disabled="actionsBlocked" @click="run">{{ t('生成预览','Generate preview') }}</button><button v-if="busy" @click="cancelAi">{{ t('取消请求','Cancel request') }}</button><label v-if="result">{{ t('结果预览（可修改）','Preview (editable)') }}<textarea v-model="result" v-ink-field rows="7" maxlength="64000"/></label><div v-if="result" class="ink-actions"><button :disabled="actionsBlocked" @click="apply('text',result)">{{ t('加入文字节点','Add text node') }}</button><button :disabled="actionsBlocked" @click="writeText(result)">{{ t('加入手写节点','Add handwriting node') }}</button><button :disabled="actionsBlocked" @click="apply('markdown',result)">{{ t('另存为 Markdown','Save as Markdown') }}</button></div></section>
+        <section v-if="analyze" class="ink-ai"><h3>{{ t('Agent 识别与整理','Agent recognition and organization') }}</h3><slot name="model" :busy="busy" :invalidate="invalidateAi"/><select v-model="action" :disabled="busy" :aria-label="t('处理方式','Action')"><option value="recognize">{{ t('手写转文字','Recognize handwriting') }}</option><option value="summarize">{{ t('总结要点','Summarize') }}</option><option value="organize">{{ t('规整为结构化笔记','Organize notes') }}</option><option value="generate">{{ t('Agent 编写手写内容','Agent handwriting') }}</option></select><label>{{ t('补充要求','Instructions') }}<textarea v-model="instruction" v-ink-field rows="2" maxlength="4000" :readonly="busy"/></label><p>{{ t('仅发送此页内容到所选模型。请核对识别结果，模糊处不应当作已确认事实。','Only this page is sent to the selected model. Review its result and uncertain passages.') }}</p>
+          <button :disabled="actionsBlocked" @click="run">{{ preview?.edited ? t('重新生成并替换已编辑的预览','Replace edited preview') : t('生成预览','Generate preview') }}</button>
+          <button v-if="busy" @click="cancelAi">{{ t('取消请求','Cancel request') }}</button>
+          <div v-if="preview" :key="preview.id" :data-preview="preview.id" class="ink-preview"
+            @input.capture="guardPreview" @click.capture="guardPreview">
+            <label>{{ t('结果预览（可修改）','Preview (editable)') }}
+              <textarea v-model="preview.text" v-ink-field rows="7" maxlength="64000" :readonly="readOnly || busy"/>
+            </label>
+            <template v-if="preview.reviewId !== null">
+              <p role="status">{{ t('输入或设置已更改。请对照当前内容核对预览，再使用编辑结果。','The input or settings changed. Review the edited preview against the current content before using it.') }}</p>
+              <button :key="preview.reviewId" :data-review="preview.reviewId" :disabled="actionsBlocked || !preview.text.trim()" @click="reviewPreview">{{ t('我已核对更改','I reviewed the changes') }}</button>
+            </template>
+            <div class="ink-actions">
+              <button :disabled="previewBlocked" @click="applyPreview('text')">{{ t('加入文字节点','Add text node') }}</button>
+              <button :disabled="previewBlocked" @click="applyPreview('handwrite')">{{ t('加入手写节点','Add handwriting node') }}</button>
+              <button :disabled="previewBlocked" @click="applyPreview('markdown')">{{ t('另存为 Markdown','Save as Markdown') }}</button>
+            </div>
+          </div>
+        </section>
         <p v-else>{{ t('可在 PC 的同一画布上调用 Agent 识别与整理；本页笔迹和文字可离线保存。','Open this canvas on PC for Agent recognition. Ink and text can be saved offline.') }}</p>
         <p v-if="error" role="alert">{{ error }}</p>
       </div>
@@ -135,5 +194,5 @@ defineExpose({close,cancel:cancelPointer})
 </div>
 </template>
 <style scoped>
-.ink-dialog{position:fixed;inset:0;z-index:1000;background:var(--color-background-overlay);display:grid;place-items:center;padding:12px;color:var(--color-text-primary)}.ink-panel{width:min(1300px,100%);max-height:95dvh;display:flex;flex-direction:column;background:var(--color-surface-primary);border-radius:12px;overflow:hidden}.ink-panel header,.ink-panel footer,.ink-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:12px;border-bottom:1px solid var(--color-border-default)}h2,h3{margin:0;font-size:17px}.ink-panel header{justify-content:space-between}.ink-panel footer{justify-content:flex-end}.ink-columns{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(260px,1fr);overflow:auto;gap:16px;padding:14px;min-height:0}.ink-paper-wrap{min-width:0}.ink-surface{width:100%;touch-action:none;user-select:none;overflow:hidden;border:1px solid var(--color-border-default);cursor:crosshair}.ink-content{display:grid;align-content:start;gap:12px}.ink-content label{display:grid;gap:6px}.ink-panel textarea{width:100%;box-sizing:border-box;resize:vertical;min-height:64px}.ink-panel textarea,.ink-panel select{background:var(--color-background-primary);color:inherit;border:1px solid var(--color-border-default);border-radius:6px;padding:8px}.ink-panel button{min-height:40px;padding:6px 12px;border:1px solid var(--color-border-default);border-radius:6px;background:var(--color-background-primary);color:inherit}.ink-panel button[aria-pressed=true]{outline:2px solid var(--color-border-focus)}.ink-panel button:disabled{opacity:.45}.ink-toolbar label{display:flex;align-items:center;gap:5px}.ink-toolbar input[type=range]{width:80px}.ink-actions{display:flex;flex-wrap:wrap;gap:6px}.ink-ai{display:grid;gap:8px;padding-top:12px;border-top:1px solid var(--color-border-default)}p{font-size:12px;color:var(--color-text-secondary);margin:4px 0}p[role=alert]{color:var(--color-error)}@media(max-width:720px){.ink-columns{grid-template-columns:1fr}.ink-dialog{padding:0}.ink-panel{max-height:100dvh;height:100dvh;border-radius:0}.ink-toolbar button{min-width:44px;min-height:44px}}
+.ink-dialog{position:fixed;inset:0;z-index:1000;background:var(--color-background-overlay);display:grid;place-items:center;padding:12px;color:var(--color-text-primary)}.ink-panel{width:min(1300px,100%);max-height:95dvh;display:flex;flex-direction:column;background:var(--color-surface-primary);border-radius:12px;overflow:hidden}.ink-panel header,.ink-panel footer,.ink-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:12px;border-bottom:1px solid var(--color-border-default)}h2,h3{margin:0;font-size:17px}.ink-panel header{justify-content:space-between}.ink-panel footer{justify-content:flex-end}.ink-columns{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(260px,1fr);overflow:auto;gap:16px;padding:14px;min-height:0}.ink-paper-wrap{min-width:0}.ink-surface{width:100%;touch-action:none;user-select:none;overflow:hidden;border:1px solid var(--color-border-default);cursor:crosshair}.ink-content{display:grid;align-content:start;gap:12px}.ink-content label{display:grid;gap:6px}.ink-panel textarea{width:100%;box-sizing:border-box;resize:vertical;min-height:64px}.ink-panel textarea,.ink-panel select{background:var(--color-background-primary);color:inherit;border:1px solid var(--color-border-default);border-radius:6px;padding:8px}.ink-panel button{min-height:40px;padding:6px 12px;border:1px solid var(--color-border-default);border-radius:6px;background:var(--color-background-primary);color:inherit}.ink-panel button[aria-pressed=true]{outline:2px solid var(--color-border-focus)}.ink-panel button:disabled{opacity:.45}.ink-toolbar label{display:flex;align-items:center;gap:5px}.ink-toolbar input[type=range]{width:80px}.ink-actions{display:flex;flex-wrap:wrap;gap:6px}.ink-preview{display:grid;gap:8px}.ink-ai{display:grid;gap:8px;padding-top:12px;border-top:1px solid var(--color-border-default)}p{font-size:12px;color:var(--color-text-secondary);margin:4px 0}p[role=alert]{color:var(--color-error)}@media(max-width:720px){.ink-columns{grid-template-columns:1fr}.ink-dialog{padding:0}.ink-panel{max-height:100dvh;height:100dvh;border-radius:0}.ink-toolbar button{min-width:44px;min-height:44px}}
 </style>

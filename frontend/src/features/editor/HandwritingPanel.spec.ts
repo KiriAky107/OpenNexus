@@ -96,6 +96,103 @@ it('releases only the removed preview field after overlapping handwriting IME ed
   } finally { wrapper.unmount() }
 })
 
+function previewPanel(analyze: () => Promise<string>) {
+  return mount(HandwritingPanel, { props: { ink: emptyHandwriting('text'), text: 'original', language: 'en', analyze } })
+}
+
+it('keeps an edited handwriting preview for review when the source changes', async () => {
+  const wrapper = previewPanel(async () => 'preview')
+  try {
+    await button(wrapper, 'Generate preview').trigger('click')
+    await flushPromises()
+    const field = wrapper.get<HTMLTextAreaElement>('textarea[rows="7"]')
+    await field.setValue('my edits')
+    await wrapper.get('textarea[rows="6"]').setValue('changed')
+    expect(wrapper.get<HTMLTextAreaElement>('textarea[rows="7"]').element.value).toBe('my edits')
+    await button(wrapper, 'Add handwriting node').trigger('click')
+    expect(wrapper.emitted('apply')).toBeUndefined()
+    await button(wrapper, 'I reviewed the changes').trigger('click')
+    await button(wrapper, 'Add handwriting node').trigger('click')
+    expect(wrapper.emitted('apply')).toEqual([[expect.objectContaining({
+      original: expect.objectContaining({ text: 'changed' }), output: expect.objectContaining({ text: 'my edits' }),
+    })]])
+  } finally { wrapper.unmount() }
+})
+
+it.each(['input', 'click'])('ignores detached handwriting preview %s after replacement', async event => {
+  const wrapper = previewPanel(vi.fn().mockResolvedValueOnce('first').mockResolvedValueOnce('second'))
+  try {
+    await button(wrapper, 'Generate preview').trigger('click')
+    await flushPromises()
+    const oldField = wrapper.get('textarea[rows="7"]')
+    const oldButton = button(wrapper, 'Add handwriting node')
+    await wrapper.get('textarea[rows="6"]').setValue('new source')
+    expect(wrapper.find('textarea[rows="7"]').exists()).toBe(false)
+    await button(wrapper, 'Generate preview').trigger('click')
+    await flushPromises()
+    const field = wrapper.get<HTMLTextAreaElement>('textarea[rows="7"]')
+    await field.setValue('new edits')
+    if (event === 'input') await oldField.setValue('stale')
+    else await oldButton.trigger('click')
+    expect(wrapper.emitted('apply')).toBeUndefined()
+    expect(field.element.value).toBe('new edits')
+    await button(wrapper, 'Add handwriting node').trigger('click')
+    expect(wrapper.emitted('apply')).toEqual([[expect.objectContaining({
+      output: expect.objectContaining({ text: 'new edits' }),
+    })]])
+  } finally { wrapper.unmount() }
+})
+
+it.each(['cancel', 'fail'])('keeps an edited handwriting preview when regeneration ends in %s', async ending => {
+  let finish!: (value: string) => void
+  const wrapper = previewPanel(vi.fn().mockResolvedValueOnce('first').mockImplementationOnce(() =>
+    new Promise<string>(resolve => { finish = resolve })))
+  try {
+    await button(wrapper, 'Generate preview').trigger('click')
+    await flushPromises()
+    await wrapper.get('textarea[rows="7"]').setValue('retained')
+    await button(wrapper, 'Replace edited preview').trigger('click')
+    await flushPromises()
+    if (ending === 'cancel') await button(wrapper, 'Cancel request').trigger('click')
+    finish(ending === 'cancel' ? 'late reply' : '')
+    await flushPromises()
+    expect(wrapper.get<HTMLTextAreaElement>('textarea[rows="7"]').element.value).toBe('retained')
+    expect(wrapper.emitted('apply')).toBeUndefined()
+  } finally { wrapper.unmount() }
+})
+
+it('rejects a late handwriting preview confirmation after another input change', async () => {
+  const wrapper = previewPanel(async () => 'preview')
+  try {
+    await button(wrapper, 'Generate preview').trigger('click')
+    await flushPromises()
+    await wrapper.get('textarea[rows="7"]').setValue('retained')
+    const source = wrapper.get('textarea[rows="6"]')
+    await source.setValue('first revision')
+    const confirmation = button(wrapper, 'I reviewed the changes')
+    await confirmation.trigger('click')
+    await source.setValue('next revision')
+    await confirmation.trigger('click')
+    await button(wrapper, 'Add handwriting node').trigger('click')
+    expect(wrapper.emitted('apply')).toBeUndefined()
+    expect(wrapper.get<HTMLTextAreaElement>('textarea[rows="7"]').element.value).toBe('retained')
+  } finally { wrapper.unmount() }
+})
+
+it('does not send a handwriting preview request invalidated before analysis starts', async () => {
+  const analyze = vi.fn().mockResolvedValue('stale')
+  const wrapper = previewPanel(analyze)
+  try {
+    const source = wrapper.get<HTMLTextAreaElement>('textarea[rows="6"]')
+    button(wrapper, 'Generate preview').element.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    source.element.value = 'updated'
+    source.element.dispatchEvent(new Event('input', { bubbles: true }))
+    await flushPromises()
+    expect(analyze).not.toHaveBeenCalled()
+    expect(wrapper.find('textarea[rows="7"]').exists()).toBe(false)
+  } finally { wrapper.unmount() }
+})
+
 it('disables saving into a read-only document',async()=>{
   const wrapper=mount(HandwritingPanel,{props:{ink:emptyHandwriting(),language:'en',readOnly:true}})
   expect(button(wrapper,'Save handwriting node').attributes('disabled')).toBeDefined()
