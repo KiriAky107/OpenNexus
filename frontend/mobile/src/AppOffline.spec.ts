@@ -815,6 +815,74 @@ it.each(['back', 'reselect', 'undo', 'older read', 'late error', 'wrong path', '
   },
 )
 
+it.each(['retry', 'cancel and undo', 'composing path', 'unchanged composition', 'late events'])(
+  'protects recovered Canvas handwriting during Markdown conversion (%s)', async scenario => {
+    const { before, canvas, select, ink } = await recoverInkBoard()
+    let fail = scenario === 'retry'
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (fail && request.kind === 'persist_draft') throw Error('DRAFT_SESSION_CHANGED')
+      return api(request)
+    })
+    const creates = () => host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind === 'create_draft')
+    const convert = async (text: string) => {
+      await select('a')
+      await ink()
+      await canvas.get('.ink-dialog textarea').setValue(text)
+      await button('Save as Markdown').trigger('click'); await flushPromises()
+      const input = wrapper!.get<HTMLInputElement>('.mobile-dialog input')
+      await input.setValue('Notes/First')
+      return { input, form: wrapper!.get('.mobile-dialog form'), cancel: button('Cancel') }
+    }
+    const { input, form, cancel } = await convert('reviewed')
+    const original = String(canvas.props('modelValue'))
+    expect(JSON.parse(original).nodes[0]).toMatchObject({ id: 'a', text: 'reviewed', vendor: { label: 'recovered' } })
+    expect(JSON.parse(original).nodes[1]).toEqual(JSON.parse(before.content).nodes[1])
+    if (scenario === 'retry') {
+      await form.trigger('submit'); await flushPromises()
+      expect(wrapper!.get('.mobile-dialog [role="alert"]').text()).not.toBe('')
+      expect(input.element.value).toBe('Notes/First')
+      expect(canvas.props('modelValue')).toBe(original)
+      expect(draft).toEqual(before)
+      fail = false
+    } else if (scenario === 'composing path' || scenario === 'unchanged composition') {
+      await input.trigger('compositionstart')
+      if (scenario === 'composing path') input.element.value = 'Notes/Final'
+      await input.trigger('input')
+      await form.trigger('submit'); await flushPromises()
+      expect(creates()).toEqual([])
+      await input.trigger('compositionend')
+      if (scenario === 'unchanged composition') await input.setValue('Notes/Final')
+    } else {
+      await cancel.trigger('click'); await flushPromises()
+      await button('Undo').trigger('click')
+      expect(canvas.props('modelValue')).toBe(before.content)
+      if (scenario === 'late events') {
+        const next = await convert('new review')
+        await next.input.setValue('Notes/Final')
+        await input.trigger('compositionstart')
+        await input.setValue('stale')
+        await form.trigger('submit'); await cancel.trigger('click'); await flushPromises()
+        expect(next.input.element.value).toBe('Notes/Final')
+      }
+    }
+    expect(creates()).toEqual([])
+    if (scenario !== 'cancel and undo') {
+      const source = String(canvas.props('modelValue'))
+      await button('Create and edit').trigger('click'); await flushPromises()
+      expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'persist_draft').at(-1)?.[0]).toMatchObject({
+        draft_id: before.id, edit_session: before.edit_session, content: source,
+        generation: before.generation + (scenario === 'late events' ? 3 : 1),
+      })
+      expect(creates()).toEqual([{ kind: 'create_draft', path: scenario === 'retry' ? 'Notes/First.md' : 'Notes/Final.md',
+        content: scenario === 'late events' ? 'new review' : 'reviewed' }])
+      expect(draft.id).toBe('new-draft')
+      expect(wrapper!.find('.mobile-dialog').exists()).toBe(false)
+    }
+    expect(doc.content).toBe(board('saved'))
+    expect(pending).toBeNull()
+  },
+)
+
 it('keeps recovered Canvas handwriting separate from background edits and undo', async () => {
   const { before, canvas, select, ink, back } = await recoverInkBoard()
   await select('a')

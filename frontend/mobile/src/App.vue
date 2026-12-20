@@ -159,6 +159,10 @@ interface DiscardDialog { kind: 'discard'; confirm: (active: () => boolean) => P
 interface LinkDialog { kind: 'link'; owner: number; generation: number; href: string; path: string | null; busy: boolean; error: string }
 const dialog = ref<PathDialog | MutationDialog | DiscardDialog | LinkDialog | null>(null), pathInput = ref<HTMLInputElement>()
 const dialogRevision = ref(0)
+const pathComposing = ref(false)
+function setPathComposition(event: Event, composing: boolean) {
+  if (event.currentTarget === pathInput.value) pathComposing.value = composing
+}
 const pausedMutation = shallowRef<MutationDialog>()
 // Pending-list reviews can outlive their row. Retain receipts, never their document previews.
 const pausedFiles = shallowReactive(new Map<string, MutationIntent>())
@@ -189,7 +193,7 @@ watch(() => session.state.view, view => {
 }, { flush: 'sync' })
 const needsFileCheck = computed(() => Boolean(pausedMutation.value || interruptedPrepare.value || hasPausedFile.value))
 const resumeButton = ref<HTMLButtonElement>()
-watch(dialog, () => { dialogRevision.value++ }, { flush: 'sync' })
+watch(dialog, () => { dialogRevision.value++; pathComposing.value = false }, { flush: 'sync' })
 watch(documentKey, () => {
   // An identical file reopened under a new checkout needs a new review.
   const receipt = pausedMutation.value?.intent
@@ -530,6 +534,8 @@ async function submitPath() {
   const active = dialog.value
   if (disposed || !active || active.kind !== 'path' || !active.path.trim() || active.busy
     || navigationBusy.value || actionBusy.value || session.state.loading) return
+  // During IME composition the displayed path can already differ from the last committed v-model value.
+  if (pathComposing.value || pathInput.value?.value !== active.path) return
   if (active.action === 'rename' && needsFileCheck.value) return
   const path = notePath(active.path, active.format); active.busy = true; active.error = ''
   try {
@@ -905,11 +911,13 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
         <label class="language dialog-language"><span class="sr-only">{{ copy.language }}</span><select v-model="language" :aria-label="copy.language"><option value="zh-CN">中文</option><option value="en">English</option></select></label><details class="theme-choice"><summary>{{ copy.theme }}</summary><ThemeChoices v-model="themeChoice" :resolved="resolvedTheme" :label="copy.theme" /></details>
         <form v-if="dialog.kind === 'path'" @submit.prevent="submitPath">
           <h2 id="dialog-title">{{ dialog.action === 'create' ? (dialog.format === 'canvas' ? canvasCopy.newCanvas : copy.createTitle) : dialog.action === 'copy' ? copy.copyTitle : copy.renameTitle }}</h2>
-          <label>{{ copy.path }}<input ref="pathInput" v-model="dialog.path" :disabled="dialog.busy" :aria-label="copy.path" autocomplete="off" autocapitalize="off" /></label>
+          <label>{{ copy.path }}<input ref="pathInput" v-model="dialog.path" :disabled="dialog.busy"
+            @compositionstart="setPathComposition($event, true)" @compositionend="setPathComposition($event, false)"
+            @change="setPathComposition($event, false)" :aria-label="copy.path" autocomplete="off" autocapitalize="off" /></label>
           <p>{{ dialog.format === 'canvas' ? (language === 'zh-CN' ? '使用相对路径，例如 画布/想法.canvas。未填写 .canvas 时会自动添加。' : 'Use a relative path such as Canvas/ideas.canvas. The .canvas extension is added when omitted.') : copy.pathHelp }}</p><p v-if="dialog.action !== 'rename'">{{ copy.draftHelp }}</p>
           <details v-if="dialog.doc"><summary>{{ copy.currentVersion }}</summary><pre>{{ dialog.doc.content }}</pre></details>
           <p v-if="dialog.error" role="alert">{{ displayError(dialog.error) }}</p>
-          <div class="button-row"><button type="button" class="quiet" :disabled="dialog.busy" @click="cancelDialog">{{ copy.cancel }}</button><button :disabled="dialog.busy || !dialog.path.trim() || (dialog.action === 'rename' && needsFileCheck)">{{ dialog.action === 'rename' ? copy.review : copy.create }}</button></div>
+          <div class="button-row"><button type="button" class="quiet" :disabled="dialog.busy" @click="cancelDialog">{{ copy.cancel }}</button><button :disabled="dialog.busy || pathComposing || !dialog.path.trim() || (dialog.action === 'rename' && needsFileCheck)">{{ dialog.action === 'rename' ? copy.review : copy.create }}</button></div>
         </form>
         <template v-else-if="dialog.kind === 'mutation'">
           <h2 id="dialog-title">{{ dialog.intent.kind === 'delete' ? copy.deleteTitle : copy.renameTitle }}</h2>
