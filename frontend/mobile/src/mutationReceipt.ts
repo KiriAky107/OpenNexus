@@ -5,11 +5,15 @@ type State = MutationIntent['state']
 
 function invalid(): never { throw new Error('MOBILE_MUTATION_NOT_CONFIRMED') }
 
-export async function replacementHash(text: string | undefined, expected: string) {
-  if (text === undefined) return undefined
+export async function contentHash(text: string) {
   const bytes = new TextEncoder().encode(text)
   const digest = await crypto.subtle.digest('SHA-256', bytes)
-  const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+}
+
+export async function replacementHash(text: string | undefined, expected: string) {
+  if (text === undefined) return undefined
+  const hash = await contentHash(text)
   return hash === expected ? undefined : hash
 }
 

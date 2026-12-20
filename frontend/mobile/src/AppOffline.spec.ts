@@ -2168,6 +2168,7 @@ it('keeps the first save confirmed when reading back the new note fails', async 
   let failedRead = false
   host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
     if (request.kind === 'draft_status' && !failedRead) {
+      draft.base_hash = doc.hash = '28951dc958555a232bf6cecbc44a351bce728be4ece38a98d8481c74ca169bda'
       failedRead = true
       throw Error('MOBILE_HOST_INTERRUPTED')
     }
@@ -2191,7 +2192,7 @@ it('keeps the first save confirmed when reading back the new note fails', async 
   expect(editor.state.doc.toString()).toBe('Saved 中文 😀 later edit')
   expect(doc.content).toBe('Saved 中文 😀')
   expect(wrapper!.get('.save-status').text()).not.toBe('Saved')
-  expect((button('Save').element as HTMLButtonElement).disabled).toBe(false)
+  await vi.waitFor(() => expect((button('Save').element as HTMLButtonElement).disabled).toBe(false))
   expect(wrapper!.text()).not.toContain('The note was saved, but its status could not be refreshed.')
   const requests = host.mobileRequest.mock.calls.map(([request]) => request)
   expect(requests.filter(request => request.kind === 'prepare_save')).toHaveLength(1)

@@ -12,6 +12,12 @@ function fileView(id: string, content?: string) {
   result.draft.base_hash = 'a'.repeat(64)
   return result
 }
+function savedView(initial: DraftView, frozen: SaveIntent, hash: string): DraftView {
+  const file_id = 'native-file'
+  const { path, generation, content } = frozen
+  return { ...initial, draft: { ...initial.draft, file_id, content, generation, saved_generation: generation, base_hash: hash },
+    current: { file_id, path, hash, content, revision: 1, deleted: false, is_folder: false } }
+}
 function intent(draft: Draft, content: string, generation = 2): SaveIntent {
   return { operation_id: 'original-save-id', draft_id: draft.id, generation, file_id: draft.file_id,
     path: draft.path, expected: draft.base_hash, content, state: 'prepared', error: null }
@@ -137,6 +143,7 @@ describe('mobile editor persistence and request ownership', () => {
     const { s } = session(async r => {
       if (r.kind === 'open_draft') return a
       if (r.kind === 'persist_draft') return { ...a.draft, generation: r.generation, content: r.content,
+        base_hash: r.generation === 1 ? '' : 'cae662172fd450bb0cd710a769079c05bfc5d8e35efa6576edc7d0377afdd4a2',
         file_id: r.generation === 1 ? null : 'new-file', saved_generation: r.generation === 1 || scenario === 'wrong generation' ? 0 : 1 }
       if (r.kind === 'prepare_save') return frozen
       if (r.kind === 'apply_save') return { ...frozen, state: 'committed' }
@@ -214,7 +221,7 @@ describe('mobile editor persistence and request ownership', () => {
       if (request.kind === 'persist_draft') return { ...initial.draft, generation: request.generation, content: request.content }
       if (request.kind === 'prepare_save') return prepared.promise
       if (request.kind === 'apply_save') {
-        Object.assign(initial.draft, { content: 'first', generation: 2, saved_generation: 2, file_id: 'native-file' })
+        Object.assign(initial, savedView(initial, frozen, 'a7937b64b8caa58f03721bb6bacf5c78cb235febe0e70b1b84cd99541461a08e'))
         return { ...frozen, state: 'committed' }
       }
       if (request.kind === 'draft_status') return initial
@@ -243,8 +250,9 @@ describe('mobile editor persistence and request ownership', () => {
         if (!failed) { failed = true; throw Error('MOBILE_HOST_INTERRUPTED') }
         committed = true; return { ...frozen, state: 'committed' }
       }
-      if (request.kind === 'draft_status') return { ...initial,
-        draft: { ...initial.draft, content: 'changed', generation: 2, saved_generation: committed ? 2 : 0 }, pending_save: committed ? null : frozen }
+      if (request.kind === 'draft_status') return committed
+        ? savedView(initial, frozen, 'd67e2e944994496c8d8ec76eed0cf9f09679448d584b532bebf941852a37f5ed')
+        : { ...initial, draft: { ...initial.draft, content: 'changed', generation: 2 }, pending_save: frozen }
       throw Error(`Unexpected ${request.kind}`)
     })
     await s.openDraft('a'); s.edit('changed')
@@ -258,6 +266,7 @@ describe('mobile editor persistence and request ownership', () => {
       { kind: 'apply_save', operation_id: 'original-save-id' }, { kind: 'apply_save', operation_id: 'original-save-id' },
     ])
     expect(s.state.unknownSave).toBe(false); expect(s.state.savedGeneration).toBe(2)
+    expect(s.state.saveRefreshError).toBeNull()
   })
 
   it.each(['retryOriginal', 'cancelOriginal'] as const)(
@@ -476,7 +485,7 @@ describe('mobile editor persistence and request ownership', () => {
       if (request.kind === 'persist_draft') { if (failing) throw Error('QUOTA_EXCEEDED'); return { ...a.draft, generation: 2, content: 'keep me' } }
       if (request.kind === 'prepare_save') return frozen
       if (request.kind === 'apply_save') return { ...frozen, state: 'committed' }
-      if (request.kind === 'draft_status') return { ...a, draft: { ...a.draft, generation: 2, content: 'keep me', saved_generation: 2 } }
+      if (request.kind === 'draft_status') return savedView(a, frozen, '8dfef3faa531cad70736cb40ad8932ffb50887f5a8fffd209193b545c4e354ae')
       throw Error(`Unexpected ${request.kind}`)
     })
     await s.openDraft('a'); s.edit('keep me')
@@ -484,6 +493,7 @@ describe('mobile editor persistence and request ownership', () => {
     expect(s.state.content).toBe('keep me'); expect(s.state.savedGeneration).toBe(0)
     expect(rpc.mock.calls.some(([r]) => r.kind === 'prepare_save')).toBe(false)
     failing = false; await s.save(); expect(s.state.savedGeneration).toBe(2)
+    expect(s.state.saveRefreshError).toBeNull()
   })
 
   it.each(['DRAFT_SESSION_CHANGED', 'DRAFT_NOT_FOUND'])(

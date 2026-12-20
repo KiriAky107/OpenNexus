@@ -1,5 +1,6 @@
 import { reactive, ref } from 'vue'
 import { rebaseImportedImages } from './mobileMarkdown'
+import { contentHash } from './mutationReceipt'
 import { mobileRequest } from './native'
 import type { Draft, DraftView, ImageIntent, NativeRequest, NoteDocument, SaveIntent } from './types'
 
@@ -133,6 +134,48 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   let draftFailureFeedback = -1
   // Keep the clicked version until a lost prepare response is reconciled, even after later edits.
   let unconfirmedPrepare: SavePayload | null = null
+  // A new file has no ID in the frozen save intent. A later draft write can
+  // corroborate its identity, but only a status read can install it.
+  let firstCommit: SavePayload | null = null
+  let firstFileId: string | null = null
+  function resetFirstSave() { firstCommit = null; firstFileId = null }
+  function confirmSave(frozen: SavePayload) {
+    if (frozen.file_id === null) firstCommit = frozen
+    state.savedGeneration = frozen.generation
+  }
+  async function requireFirstFile(draft: Draft) {
+    const frozen = firstCommit ?? state.pendingSave ?? unconfirmedPrepare
+    if (!frozen || frozen.file_id !== null || frozen.expected !== '' || frozen.generation < 1
+      || frozen.generation !== draft.saved_generation
+      || frozen.generation > draft.generation || typeof draft.file_id !== 'string' || !draft.file_id.trim()
+      || (firstFileId !== null && firstFileId !== draft.file_id)
+      || draft.base_hash !== await contentHash(frozen.content)) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+    return frozen.content
+  }
+  async function firstSaveStatus(result: DraftView) {
+    const invalid = 'MOBILE_EDITOR_CONTENT_CHANGED'
+    const draft = { ...result.draft }
+    if (draft.saved_generation === 0) {
+      if (firstFileId !== null || draft.file_id !== null || draft.base_hash !== ''
+        || result.current !== null || result.current_error !== null) throw Error(invalid)
+      return result
+    }
+    // The saved base belongs to the click. The file on disk can already
+    // have a newer revision, and live input may have advanced again.
+    const snapshot = { ...result, draft, current: result.current && { ...result.current } }
+    const doc = snapshot.current
+    const text = await requireFirstFile(draft)
+    if (doc === null) {
+      if (typeof snapshot.current_error !== 'string' || !snapshot.current_error.trim()) throw Error(invalid)
+    } else {
+      requireLinkTarget(doc, draft.path)
+      if (snapshot.current_error !== null || doc.file_id !== draft.file_id) throw Error(invalid)
+      if (doc.hash === draft.base_hash ? doc.content !== text : doc.hash !== await contentHash(doc.content)) {
+        throw Error(invalid)
+      }
+    }
+    return snapshot
+  }
   // The last acknowledged draft can differ from both the open view and live input.
   let persistedContent = ''
   function rememberDraft(generation: number, content: string) {
@@ -169,6 +212,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   function applyView(response: DraftView) {
     const view = { ...response, draft: { ...response.draft }, pending_save: response.pending_save && { ...response.pending_save } }
     epoch.value++
+    resetFirstSave()
     unconfirmedPrepare = null
     state.view = view; state.content = view.draft.content; state.generation = view.draft.generation
     rememberDraft(view.draft.generation, view.draft.content)
@@ -182,18 +226,21 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     const fileId = state.view!.draft.file_id
     state.persisting = true
     try {
-      const result = await rpc<Draft>({ kind: 'persist_draft', draft_id: c.id, edit_session: c.session, generation: c.generation, content: c.content })
-      // A first save can assign an ID before status refresh succeeds. Only
-      // the status read may install it. Existing file identities stay fixed.
-      const saveGeneration = state.pendingSave?.generation ?? unconfirmedPrepare?.generation
-        ?? (state.saveRefreshError?.outcome === 'committed' ? state.savedGeneration : undefined)
-      const firstSave = fileId === null && saveGeneration !== undefined && saveGeneration > 0
-        && result?.saved_generation === saveGeneration && saveGeneration <= c.generation
-        && typeof result.file_id === 'string' && result.file_id.trim().length > 0
-      if (!result || result.id !== c.id || result.edit_session !== c.session || result.path !== c.path
-        || (result.file_id !== fileId && !firstSave)
+      const result = { ...await rpc<Draft>({
+        kind: 'persist_draft', draft_id: c.id, edit_session: c.session, generation: c.generation, content: c.content,
+      }) }
+      if (result.id !== c.id || result.edit_session !== c.session || result.path !== c.path
+        || (fileId !== null && result.file_id !== fileId)
         || result.generation !== c.generation || result.content !== c.content) {
         throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
+      }
+      if (fileId === null) {
+        if (result.file_id !== null) {
+          await requireFirstFile(result)
+          if (current(c)) firstFileId = result.file_id
+        } else if (firstFileId !== null || firstCommit || result.saved_generation !== 0 || result.base_hash !== '') {
+          throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+        }
       }
       if (current(c)) {
         if (c.generation >= state.persistedGeneration) rememberDraft(c.generation, c.content)
@@ -266,7 +313,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     return pending.operation_id === original.operation_id && matchesSave(pending, original)
   }
   async function refresh(c: Capture, source: 'status' | 'image' | 'cancel-image' = 'status') {
-    const result = await rpc<DraftView>({ kind: 'draft_status', draft_id: c.id })
+    let result = await rpc<DraftView>({ kind: 'draft_status', draft_id: c.id })
     if (!current(c)) return
     const draft = result?.draft, fileId = state.view?.draft.file_id
     if (!draft || draft.edit_session !== c.session) throw new Error('DRAFT_SESSION_CHANGED')
@@ -288,8 +335,13 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       || (source === 'cancel-image' && draft.generation !== state.persistedGeneration))) {
       throw new Error('MOBILE_IMAGE_NOT_CONFIRMED')
     }
+    if (source === 'status' && fileId === null) {
+      result = await firstSaveStatus(result)
+      if (!current(c)) return
+      resetFirstSave()
+    }
     state.view = result
-    rememberDraft(draft.generation, draft.content)
+    rememberDraft(result.draft.generation, result.draft.content)
     if (source !== 'status') return
     unconfirmedPrepare = null
     state.savedGeneration = result.draft.saved_generation
@@ -341,7 +393,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
           requireSaveReceipt(result, frozen, ['committed'], id)
           if (!current(c)) return
         }
-        state.savedGeneration = c.generation; state.pendingSave = null; state.unknownSave = false
+        confirmSave(frozen); state.pendingSave = null; state.unknownSave = false
         await refreshAfterSave(c, 'committed')
       } catch (error) {
         if (current(c) && phase !== 'persist') {
@@ -422,7 +474,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         receivedResult = true
         state.pendingSave = null
         state.unknownSave = false
-        if (result.state === 'committed') state.savedGeneration = frozen.generation
+        if (result.state === 'committed') confirmSave(frozen)
         if (result.state === 'rejected') {
           const reason = result.error ?? 'SAVE_REQUIRES_REVIEW'
           await refreshAfterSave(c, 'rejected', reason)
@@ -450,6 +502,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   }
   function clearView() {
     stopTimer()
+    resetFirstSave()
     unconfirmedPrepare = null
     navigation++; epoch.value++; state.loading = false; state.view = null; state.content = ''; persistedContent = ''; clearError()
   }

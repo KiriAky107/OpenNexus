@@ -24,6 +24,120 @@ const other = { ...initial, draft: { ...initial.draft, id: 'other', file_id: 'fi
 const first = '{"nodes":[],"edges":[],"label":"first"}'
 const latest = '{"nodes":[],"edges":[],"label":"最新修改"}\r\n'
 
+const firstHash = '63d0a0f75865f1cbe967efffd33c6113d2d79c8a93ede41d514609b014d7927d'
+
+async function firstSaveRecovery(lost: boolean) {
+  const calls: MobileRequest[] = []
+  const draft = { ...initial.draft, file_id: null, base_hash: '', saved_generation: 0, content: first }
+  const intent = { operation_id: 'save-first', draft_id: draft.id, file_id: null, expected: '',
+    generation: 1, path: draft.path, content: first, state: 'prepared', error: null }
+  const saved = { ...draft, file_id: 'new-file', base_hash: firstHash, saved_generation: 1 }
+  const current = { file_id: saved.file_id, path: saved.path, content: first, hash: firstHash,
+    deleted: false, is_folder: false, revision: 1 }
+  const status: DraftView = { ...initial, draft: { ...saved }, current }
+  let failRead = !lost
+  const rpc = async (request: MobileRequest) => {
+    calls.push(request)
+    if (request.kind === 'open_draft') return { ...initial, draft }
+    if (request.kind === 'persist_draft') return { ...(request.generation === 1 ? draft : saved),
+      generation: request.generation, content: request.content }
+    if (request.kind === 'prepare_save') return intent
+    if (request.kind === 'apply_save') {
+      if (lost) throw Error('MOBILE_HOST_INTERRUPTED')
+      return { ...intent, state: 'committed' }
+    }
+    if (request.kind === 'draft_status') {
+      if (failRead) { failRead = false; throw Error('MOBILE_HOST_INTERRUPTED') }
+      return status
+    }
+    throw Error('Unexpected ' + request.kind)
+  }
+  const session = createNoteSession(rpc as NativeRequest)
+  await session.openDraft(draft.id)
+  if (lost) await expect(session.save()).rejects.toThrow('MOBILE_HOST_INTERRUPTED')
+  else await session.save()
+  return { session, calls, saved, status, current }
+}
+
+it.each([true, false])('binds the first Canvas save to the original version after newer typing (lost apply: %s)', async lost => {
+  const { session, calls, saved, status, current } = await firstSaveRecovery(lost)
+  try {
+    session.edit(latest)
+    await session.flush()
+    const newer = { ...saved, generation: 2, content: latest }
+    const unrelated = { ...newer, file_id: 'foreign' }
+    for (const wrong of [
+      { draft: unrelated, current: { ...current, file_id: 'foreign' } },
+      { draft: { ...newer, file_id: null } }, { draft: { ...newer, saved_generation: 2 } },
+      { draft: { ...newer, base_hash: 'a'.repeat(64) } }, { current: { ...current, path: 'b.canvas' } },
+      { current: { ...current, file_id: 'other' } }, { current: { ...current, content: latest } },
+      { current: null }, { current_error: 'FILE_NOT_FOUND' },
+    ]) {
+      Object.assign(status, { draft: newer, current, current_error: null }, wrong)
+      await expect(session.checkResult()).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+      expect(session.state.view?.draft.file_id).toBeNull()
+      expect(session.state.content).toBe(latest)
+      if (lost) expect(session.state.pendingSave?.operation_id).toBe('save-first')
+      else expect(session.state.saveRefreshError?.outcome).toBe('committed')
+    }
+    Object.assign(status, { draft: newer, current, current_error: null })
+    await session.checkResult()
+    expect(session.state.view?.draft).toEqual(newer)
+    expect(session.state).toMatchObject({ content: latest, generation: 2, persistedGeneration: 2, savedGeneration: 1,
+      pendingSave: null, unknownSave: false, saveRefreshError: null })
+    expect(calls.filter(r => r.kind.endsWith('_save')).map(r => r.kind)).toEqual(['prepare_save', 'apply_save'])
+  } finally { session.dispose() }
+})
+
+it.each(['other-file', null])('rejects a changed file ID after the first Canvas save (%s)', async fileId => {
+  const { session, saved, calls } = await firstSaveRecovery(false)
+  try {
+    session.edit(latest)
+    await session.flush()
+    Object.assign(saved, { file_id: fileId })
+    session.edit(latest + ' ')
+    await expect(session.close()).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+    expect(session.state.persistedGeneration).toBe(2)
+    expect(session.state.content).toBe(latest + ' ')
+    expect(session.state.view?.draft.file_id).toBeNull()
+    expect(calls.filter(r => r.kind === 'apply_save')).toHaveLength(1)
+  } finally { session.dispose() }
+})
+
+it('refuses a file assignment before the first Canvas save', async () => {
+  const draft = { ...initial.draft, file_id: null, base_hash: '', saved_generation: 0 }
+  const session = createNoteSession((async (request: MobileRequest) => {
+    if (request.kind === 'open_draft') return { ...initial, draft }
+    if (request.kind === 'draft_status') return { ...initial, draft: { ...draft, file_id: 'foreign' } }
+    throw Error('Unexpected ' + request.kind)
+  }) as NativeRequest)
+  try {
+    await session.openDraft(draft.id)
+    await expect(session.checkResult()).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+    expect(session.state.view?.draft).toEqual(draft)
+  } finally { session.dispose() }
+})
+
+it.each(['unavailable', 'external edit'])('checks the first Canvas save separately from a later file read (%s)', async scenario => {
+  const { session, status, current, saved } = await firstSaveRecovery(true)
+  try {
+    session.edit(latest)
+    status.draft = { ...saved, base_hash: 'a'.repeat(64) }
+    await expect(session.checkResult()).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+    status.draft = saved
+    if (scenario === 'unavailable') {
+      status.current = null
+      status.current_error = 'FILE_NOT_FOUND'
+    } else {
+      status.current = { ...current, revision: 2, content: 'changed',
+        hash: 'd67e2e944994496c8d8ec76eed0cf9f09679448d584b532bebf941852a37f5ed' }
+    }
+    await session.checkResult()
+    expect(session.state.view).toEqual(status)
+    expect(session.state).toMatchObject({ content: latest, generation: 2, savedGeneration: 1, persistedGeneration: 1 })
+  } finally { session.dispose() }
+})
+
 async function editingCanvas(openOther?: () => Promise<DraftView>) {
   const calls: MobileRequest[] = []
   let resolve!: (value: unknown) => void, reject!: (error: Error) => void
