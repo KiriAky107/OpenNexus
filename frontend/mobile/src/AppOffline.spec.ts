@@ -950,6 +950,105 @@ it('lets a recovered Canvas keep the source while rewriting an empty handwriting
   } finally { analyze.mockRestore() }
 })
 
+async function applyReviewedInk() {
+  const analyze = vi.spyOn(handwritingAi, 'analyzeHandwriting').mockResolvedValue('suggestion')
+  try {
+    const { before, canvas, select, ink } = await recoverInkBoard()
+    await select('a')
+    await ink()
+    await button('Generate preview').trigger('click')
+    await flushPromises()
+    await canvas.get('textarea[rows="7"]').setValue('校对结果')
+    await canvas.findAll('.ink-ai button').find(item => item.text() === 'Add text node')!.trigger('click')
+    const content = String(canvas.props('modelValue'))
+    const nodes = JSON.parse(content).nodes
+    expect(nodes).toHaveLength(3)
+    expect(nodes[0]).toMatchObject({ id: 'a', text: 'recovered' })
+    expect(nodes[1]).toEqual(JSON.parse(before.content).nodes[1])
+    expect(nodes[2]).toMatchObject({ type: 'text', text: '校对结果' })
+    expect(analyze).toHaveBeenCalledTimes(1)
+    return { before, canvas, content }
+  } finally { analyze.mockRestore() }
+}
+
+it.each(['disk full', 'lost receipt', 'foreign file', 'undo'])(
+  'keeps a recovered handwriting draft through a failed switch and explicit retry (%s)', async scenario => {
+    const other = { ...doc, file_id: 'file-b', path: 'other.canvas', content: board('second') }
+    const writes: MobileRequest[] = []
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'list_notes') return { items: [clone(doc), other], total: 2, directories: [], unsearched_large_notes: 0 }
+      if (request.kind === 'open_note') {
+        expect(request.file_id).toBe(other.file_id)
+        return { ...snapshot(), current: other, draft: { ...draft, id: 'draft-b', file_id: other.file_id,
+          path: other.path, content: other.content, edit_session: 'lease-b', generation: 0, saved_generation: 0 } }
+      }
+      if (request.kind === 'persist_draft') {
+        writes.push(request)
+        if (writes.length === 1) {
+          if (scenario === 'disk full') throw Error('DISK_FULL')
+          if (scenario === 'foreign file') return { ...draft, generation: request.generation, content: request.content, file_id: other.file_id }
+          await api(request)
+          throw Error('MOBILE_HOST_INTERRUPTED')
+        }
+      }
+      return api(request)
+    })
+    const { before, canvas, content } = await applyReviewedInk()
+    const switchFile = async () => {
+      await wrapper!.get('.tree-node[aria-label="other.canvas"]').trigger('click')
+      await flushPromises()
+    }
+    await switchFile()
+    expect(host.mobileRequest.mock.calls.some(([r]) => r.kind === 'open_note')).toBe(false)
+    expect(canvas.props('modelValue')).toBe(content)
+    const first = { kind: 'persist_draft', draft_id: before.id, edit_session: before.edit_session, generation: 3, content }
+    expect(writes).toEqual([first])
+    if (scenario === 'undo') await button('Undo').trigger('click')
+    else { await button('Keep draft again').trigger('click'); await flushPromises() }
+    await switchFile()
+    const latest = scenario === 'undo' ? { generation: 4, content: before.content } : { generation: 3, content }
+    expect(writes).toEqual([first, { ...first, ...latest }])
+    expect(draft).toEqual({ ...before, ...latest })
+    expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(other.content)
+    expect(doc.content).toBe(board('saved'))
+    expect(pending).toBeNull()
+  },
+)
+
+it.each(['DISK_FULL', 'MOBILE_HOST_INTERRUPTED'])(
+  'clears a late handwriting draft failure after the queued undo is kept (%s)', async code => {
+    const { before, canvas, content } = await applyReviewedInk()
+    let finish!: () => void
+    const gate = new Promise<void>(resolve => { finish = resolve })
+    const writes: MobileRequest[] = []
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'persist_draft') {
+        writes.push(request)
+        if (writes.length === 1) {
+          if (code === 'MOBILE_HOST_INTERRUPTED') await api(request)
+          await gate
+          throw Error(code)
+        }
+      }
+      return api(request)
+    })
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    try {
+      document.dispatchEvent(new Event('visibilitychange')); await flushPromises()
+      await button('Undo').trigger('click')
+      document.dispatchEvent(new Event('visibilitychange')); await flushPromises()
+      expect(writes).toHaveLength(1)
+    } finally { finish(); visibility.mockRestore() }
+    await flushPromises()
+    const owner = { kind: 'persist_draft', draft_id: before.id, edit_session: before.edit_session }
+    expect(writes).toEqual([{ ...owner, generation: 3, content }, { ...owner, generation: 4, content: before.content }])
+    expect(draft).toEqual({ ...before, generation: 4 })
+    expect(canvas.props('modelValue')).toBe(before.content)
+    expect(wrapper!.text()).not.toContain(code)
+    expect(wrapper!.text()).toContain('Draft kept on this device')
+  },
+)
+
 it('keeps recovered Canvas handwriting separate from background edits and undo', async () => {
   const { before, canvas, select, ink, back } = await recoverInkBoard()
   await select('a')

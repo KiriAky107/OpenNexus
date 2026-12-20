@@ -84,6 +84,80 @@ describe('mobile editor persistence and request ownership', () => {
     expect(s.state.error).toBe('newer feedback'); expect(s.state.persistedGeneration).toBe(3)
   })
 
+  it.each(['acknowledged', 'failed', 'newer feedback'])(
+    'scopes a late handwriting draft error to the next queued receipt (%s)', async outcome => {
+      const a = fileView('a'), first = deferred<Draft>(), second = deferred<Draft>()
+      const { s } = session(async request => {
+        if (request.kind === 'open_draft') return a
+        if (request.kind === 'persist_draft') return request.generation === 2 ? first.promise : second.promise
+        throw Error('Unexpected request')
+      })
+      await s.openDraft('a')
+      s.edit('first')
+      const older = s.flush()
+      await tick()
+      s.edit('latest')
+      const newer = s.flush()
+      first.reject(Error('DISK_FULL'))
+      await expect(older).rejects.toThrow('DISK_FULL')
+      expect(s.state.error).toBe('DISK_FULL')
+      if (outcome === 'failed') {
+        second.reject(Error('DRAFT_SESSION_CHANGED'))
+        await expect(newer).rejects.toThrow('DRAFT_SESSION_CHANGED')
+        expect(s.state.error).toBe('DRAFT_SESSION_CHANGED')
+        expect(s.state.persistedGeneration).toBe(1)
+      } else {
+        if (outcome === 'newer feedback') s.reportError('newer feedback')
+        second.resolve({ ...a.draft, generation: 3, content: 'latest' })
+        await newer
+        expect(s.state.persistedGeneration).toBe(3)
+        expect(s.state.error).toBe(outcome === 'newer feedback' ? 'newer feedback' : '')
+      }
+      expect(s.state.content).toBe('latest')
+    },
+  )
+
+  it('does not acknowledge a handwriting draft receipt that lost the original file ID', async () => {
+    const a = fileView('a')
+    const { s } = session(async r => {
+      if (r.kind === 'open_draft') return a
+      if (r.kind === 'persist_draft') return { ...a.draft, file_id: null, generation: r.generation, content: r.content }
+      throw Error('Unexpected request')
+    })
+    await s.openDraft('a')
+    s.edit('latest')
+    await expect(s.close()).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+    expect(s.state.view?.draft.file_id).toBe('a')
+    expect(s.state.persistedGeneration).toBe(1)
+    expect(s.state.content).toBe('latest')
+  })
+
+  it.each(['committed', 'no save', 'wrong generation'])('checks handwriting draft file identity during a first save (%s)', async scenario => {
+    const a = view(), frozen = intent(a.draft, 'base', 1)
+    const { s } = session(async r => {
+      if (r.kind === 'open_draft') return a
+      if (r.kind === 'persist_draft') return { ...a.draft, generation: r.generation, content: r.content,
+        file_id: r.generation === 1 ? null : 'new-file', saved_generation: r.generation === 1 || scenario === 'wrong generation' ? 0 : 1 }
+      if (r.kind === 'prepare_save') return frozen
+      if (r.kind === 'apply_save') return { ...frozen, state: 'committed' }
+      if (r.kind === 'draft_status') throw Error('MOBILE_HOST_INTERRUPTED')
+      throw Error('Unexpected request')
+    })
+    await s.openDraft('a')
+    if (scenario !== 'no save') await s.save()
+    s.edit('latest')
+    if (scenario === 'committed') {
+      await s.flush()
+      expect(s.state.saveRefreshError?.outcome).toBe('committed')
+      expect(s.state.persistedGeneration).toBe(2)
+    } else {
+      await expect(s.close()).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+      expect(s.state.persistedGeneration).toBe(1)
+    }
+    expect(s.state.view?.draft.file_id).toBeNull()
+    expect(s.state.content).toBe('latest')
+  })
+
   it('does not reflush a draft after the native discard was already acknowledged', async () => {
     const { s, rpc } = session(async request => {
       if (request.kind === 'open_draft' || request.kind === 'draft_status') return { ...view(), pending_image: null }
@@ -139,8 +213,11 @@ describe('mobile editor persistence and request ownership', () => {
       if (request.kind === 'open_draft') return initial
       if (request.kind === 'persist_draft') return { ...initial.draft, generation: request.generation, content: request.content }
       if (request.kind === 'prepare_save') return prepared.promise
-      if (request.kind === 'apply_save') return { ...frozen, state: 'committed' }
-      if (request.kind === 'draft_status') return { ...initial, draft: { ...initial.draft, content: 'first', generation: 2, saved_generation: 2, file_id: 'native-file' } }
+      if (request.kind === 'apply_save') {
+        Object.assign(initial.draft, { content: 'first', generation: 2, saved_generation: 2, file_id: 'native-file' })
+        return { ...frozen, state: 'committed' }
+      }
+      if (request.kind === 'draft_status') return initial
       throw Error(`Unexpected ${request.kind}`)
     })
     await s.openDraft('a'); s.edit('first')

@@ -128,6 +128,9 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   const epoch = ref(0)
   let navigation = 0, disposed = false
   let feedback = 0
+  // A queued write can start after an earlier write reported its failure.
+  // Only draft failures may be superseded without owning the original feedback.
+  let draftFailureFeedback = -1
   // Keep the clicked version until a lost prepare response is reconciled, even after later edits.
   let unconfirmedPrepare: SavePayload | null = null
   // The last acknowledged draft can differ from both the open view and live input.
@@ -176,19 +179,31 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   }
   async function persist(c: Capture, owner: number) {
     if (!current(c)) throw new Error('DRAFT_SESSION_CHANGED')
+    const fileId = state.view!.draft.file_id
     state.persisting = true
     try {
       const result = await rpc<Draft>({ kind: 'persist_draft', draft_id: c.id, edit_session: c.session, generation: c.generation, content: c.content })
+      // A first save can assign an ID before status refresh succeeds. Only
+      // the status read may install it. Existing file identities stay fixed.
+      const saveGeneration = state.pendingSave?.generation ?? unconfirmedPrepare?.generation
+        ?? (state.saveRefreshError?.outcome === 'committed' ? state.savedGeneration : undefined)
+      const firstSave = fileId === null && saveGeneration !== undefined && saveGeneration > 0
+        && result?.saved_generation === saveGeneration && saveGeneration <= c.generation
+        && typeof result.file_id === 'string' && result.file_id.trim().length > 0
       if (!result || result.id !== c.id || result.edit_session !== c.session || result.path !== c.path
+        || (result.file_id !== fileId && !firstSave)
         || result.generation !== c.generation || result.content !== c.content) {
         throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
       }
       if (current(c)) {
         if (c.generation >= state.persistedGeneration) rememberDraft(c.generation, c.content)
-        if (state.error && feedback === owner) clearError()
+        if (state.error && (feedback === owner || feedback === draftFailureFeedback)) clearError()
       }
     } catch (error) {
-      if (feedback === owner || !state.error) fail(c, error)
+      if (current(c) && (feedback === owner || feedback === draftFailureFeedback || !state.error)) {
+        reportError(errorCode(error))
+        draftFailureFeedback = feedback
+      }
       throw error
     } finally { if (current(c)) state.persisting = false }
   }

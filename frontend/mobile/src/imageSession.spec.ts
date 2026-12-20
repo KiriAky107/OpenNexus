@@ -148,8 +148,9 @@ it('freezes the actual rich-editor candidate instead of guessing raw Markdown of
   expect(h.inserted()).toBe(1);expect(h.notes.state.content).toBe(`**中文 😀**\r\n![](../${imagePath})\r\n`)
 })
 
-async function interruptedCanvas() {
+async function interruptedCanvas(newFile = false) {
   const h = harness('lost-prepare', true)
+  if (newFile) Object.assign(h.draft(), { file_id: null, saved_generation: 0, base_hash: '' })
   await h.notes.openDraft('a'); h.image.bind()
   await h.image.importFile(h.file, { x: 30, y: 70 }, h.key, 1)
   return h
@@ -342,9 +343,8 @@ it('keeps a missing status field distinct from confirmed absence', async () => {
 
 it.each(['base', 'new file', 'missing image', 'other image', 'missing mutation', 'unconfirmed edit'])(
   'keeps the reopened Canvas draft intact on a mismatched cancellation status (%s)', async variant => {
-    const h = await interruptedCanvas()
+    const h = await interruptedCanvas(variant === 'new file')
     h.notes.edit('{"nodes":[],"edges":[],"later":true}')
-    if (variant === 'new file') h.draft().file_id = null
     await h.notes.openDraft('a'); h.image.bind()
     const before = clone(h.notes.state.view)
     const original = clone(h.image.state.pending!)
