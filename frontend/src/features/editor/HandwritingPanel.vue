@@ -10,8 +10,12 @@ const emit=defineEmits<{close:[];apply:[proposal:HandwritingProposal]}>()
 const t=(zh:string,en:string)=>props.language==='en'?en:zh
 const initialInk=cloneInk(props.ink??emptyHandwriting())
 const ink=ref(fitHandwrittenText(props.text??'',initialInk)??initialInk), text=ref(props.text??''), color=ref<string>(HANDWRITING_COLORS.ink), width=ref(3), penOnly=ref(false), eraser=ref(false)
-const input=new InkInput(), revision=ref(0), surface=ref<HTMLElement>(), drawing=ref(false), dirty=ref(false), discard=ref(false)
-const past: string[]=[], future: string[]=[]
+const input=new InkInput(), revision=ref(0), surface=ref<HTMLElement>(), dirty=ref(false), discard=ref(false)
+// InkInput ignores palm contacts while a pen owns the stroke. Their release
+// or loss of capture must not unlock actions until the actual pen finishes.
+const drawing = computed(() => { void revision.value; return !!input.draft })
+// A short stroke can start and finish before Vue paints the draft.
+const past = shallowReactive<string[]>([]), future = shallowReactive<string[]>([])
 const error=ref(''), instruction=ref(''), action=ref<HandwritingAction>('recognize'), busy=ref(false)
 const dialog=ref<HTMLElement>()
 // Vue defers v-model until composition ends. A late event from another field
@@ -72,8 +76,27 @@ let resizeObserver:ResizeObserver|undefined
 const draft=computed(()=>{void revision.value;return input.draft?strokePath(input.draft):undefined})
 const overflow=computed(()=>ink.value.mode==='text'&&layoutHandwrittenText(text.value,ink.value).overflow)
 function remember(value=JSON.stringify(ink.value)){past.push(value);let size=past.reduce((n,s)=>n+s.length*2,0);while(past.length>1&&(past.length>40||size>8*1024*1024))size-=past.shift()!.length*2;future.length=0;dirty.value=true;revision.value++;invalidateAi()}
-function undo(){input.cancel();drawing.value=false;const previous=past.pop();if(previous){future.push(JSON.stringify(ink.value));ink.value=JSON.parse(previous);dirty.value=true;revision.value++;invalidateAi()}}
-function redo(){const next=future.pop();if(next){past.push(JSON.stringify(ink.value));ink.value=JSON.parse(next);dirty.value=true;revision.value++;invalidateAi()}}
+function undo() {
+  if (drawing.value) return
+  input.cancel()
+  const previous = past.pop()
+  if (!previous) return
+  future.push(JSON.stringify(ink.value))
+  ink.value = JSON.parse(previous)
+  dirty.value = true
+  revision.value++
+  invalidateAi()
+}
+function redo() {
+  if (drawing.value) return
+  const next = future.pop()
+  if (!next) return
+  past.push(JSON.stringify(ink.value))
+  ink.value = JSON.parse(next)
+  dirty.value = true
+  revision.value++
+  invalidateAi()
+}
 function point(event:PointerEvent): InkPoint {
   const rect=surface.value!.getBoundingClientRect()
   return {x:Math.max(0,Math.min(ink.value.width,(event.clientX-rect.left)*ink.value.width/rect.width)),y:Math.max(0,Math.min(ink.value.height,(event.clientY-rect.top)*ink.value.height/rect.height)),pressure:event.pointerType==='pen'?Math.max(.05,Math.min(1,event.pressure)):.5}
@@ -82,7 +105,9 @@ function down(event:PointerEvent){
   if(props.readOnly||busy.value||ink.value.mode!=='ink'||event.button!==0)return
   event.preventDefault();surface.value?.setPointerCapture?.(event.pointerId)
   if(eraser.value){if(!event.isPrimary)return;const previous=JSON.stringify(ink.value);if(eraseStroke(ink.value,point(event)))remember(previous);return}
-  input.down(event.pointerId,event.pointerType,point(event),color.value,width.value,penOnly.value);drawing.value=!!input.draft;revision.value++
+  input.down(event.pointerId,event.pointerType,point(event),color.value,width.value,penOnly.value)
+  if (input.draft) discard.value = false
+  revision.value++
 }
 function move(event:PointerEvent){
   if(props.readOnly||busy.value)return
@@ -91,14 +116,19 @@ function move(event:PointerEvent){
 }
 function up(event:PointerEvent){
   if(!props.readOnly&&!busy.value)input.move(event.pointerId,[point(event)])
-  const stroke=input.up(event.pointerId);drawing.value=false;revision.value++
+  const stroke=input.up(event.pointerId);revision.value++
   if(input.overflowed){error.value=t('本笔画超过采样上限，未保存不完整笔画；请分段书写。','This stroke exceeds the sample limit. No partial stroke was saved. Use shorter strokes.');return}
   if(!stroke||props.readOnly||busy.value)return
   if(ink.value.strokes.length>=1000||ink.value.strokes.reduce((n,s)=>n+s.points.length,0)+stroke.points.length>MAX_INK_POINTS){error.value=t('这一页笔迹已达上限，请保存后新建手写节点。','This page is full. Save it and add another handwriting node.');return}
   remember();ink.value.strokes.push(stroke)
 }
-function cancelPointer(event?:PointerEvent){input.cancel(event?.pointerId);drawing.value=false;revision.value++}
-function close(){if(busy.value){cancelAi();return}if(dirty.value||composing.value)discard.value=true;else emit('close')}
+function cancelPointer(event?:PointerEvent){input.cancel(event?.pointerId);revision.value++}
+function close() {
+  if (drawing.value) return
+  if (busy.value) { cancelAi(); return }
+  if (dirty.value || composing.value) discard.value = true
+  else emit('close')
+}
 function cancelAi(){generation++;controller?.abort();controller=undefined;busy.value=false}
 function invalidateAi() {
   cancelAi()
@@ -154,9 +184,9 @@ defineExpose({close,cancel:cancelPointer})
 <template>
 <div ref="dialog" class="ink-dialog" role="dialog" aria-modal="true" :aria-label="t('手写画布','Handwriting canvas')" @keydown.esc.stop.prevent="close" @keydown.tab="trapTab" @pointerdown.stop @keydown.stop>
   <section class="ink-panel">
-    <header><h2>{{ t('手写画布','Handwriting canvas') }}</h2><button type="button" @click="close">{{ t('关闭','Close') }}</button></header>
+    <header><h2>{{ t('手写画布','Handwriting canvas') }}</h2><button type="button" :disabled="drawing" @click="close">{{ t('关闭','Close') }}</button></header>
     <div class="ink-toolbar">
-      <template v-if="ink.mode==='ink'"><button type="button" :aria-pressed="!eraser" @click="eraser=false">{{ t('画笔','Pen') }}</button><button type="button" :aria-pressed="eraser" @click="eraser=true">{{ t('笔画橡皮','Stroke eraser') }}</button><label>{{ t('墨色','Ink') }}<input v-model="color" type="color"/></label><label>{{ t('笔宽','Width') }}<input v-model.number="width" type="range" min="1" max="12"/></label><label><input v-model="penOnly" type="checkbox"/>{{ t('仅手写笔','Stylus only') }}</label><button :disabled="!past.length||readOnly||busy" @click="undo">{{ t('撤销笔画','Undo stroke') }}</button><button :disabled="!future.length||readOnly||busy" @click="redo">{{ t('重做','Redo') }}</button></template>
+      <template v-if="ink.mode==='ink'"><button type="button" :aria-pressed="!eraser" @click="eraser=false">{{ t('画笔','Pen') }}</button><button type="button" :aria-pressed="eraser" @click="eraser=true">{{ t('笔画橡皮','Stroke eraser') }}</button><label>{{ t('墨色','Ink') }}<input v-model="color" type="color"/></label><label>{{ t('笔宽','Width') }}<input v-model.number="width" type="range" min="1" max="12"/></label><label><input v-model="penOnly" type="checkbox"/>{{ t('仅手写笔','Stylus only') }}</label><button :disabled="!past.length||readOnly||busy||drawing" @click="undo">{{ t('撤销笔画','Undo stroke') }}</button><button :disabled="!future.length||readOnly||busy||drawing" @click="redo">{{ t('重做','Redo') }}</button></template>
       <template v-else><label>{{ t('字号','Size') }}<input v-model.number="ink.fontSize" type="range" min="12" max="48" @input="dirty=true"/></label><label>{{ t('行距','Line spacing') }}<input v-model.number="ink.lineHeight" type="range" min="1" max="3" step="0.1" @input="dirty=true"/></label><label>{{ t('字距','Letter spacing') }}<input v-model.number="ink.spacing" type="range" min="0" max="12" @input="dirty=true"/></label><label>{{ t('自然变化','Variation') }}<input v-model.number="ink.variation" type="range" min="0" max="0.3" step="0.01" @input="dirty=true"/></label></template>
       <label>{{ t('纸张','Paper') }}<select v-model="ink.paper" @change="dirty=true"><option value="plain">{{ t('空白','Plain') }}</option><option value="ruled">{{ t('横线','Ruled') }}</option><option value="grid">{{ t('方格','Grid') }}</option></select></label>
     </div>
@@ -189,7 +219,7 @@ defineExpose({close,cancel:cancelPointer})
         <p v-if="error" role="alert">{{ error }}</p>
       </div>
     </div>
-    <footer><template v-if="discard"><span>{{ t('放弃本次尚未保存的修改？','Discard unsaved changes?') }}</span><button @click="emit('close')">{{ t('放弃修改','Discard') }}</button><button @click="discard=false">{{ t('继续编辑','Keep editing') }}</button></template><button :disabled="actionsBlocked||overflow" @click="save">{{ t('保存手写节点','Save handwriting node') }}</button></footer>
+    <footer><template v-if="discard"><span>{{ t('放弃本次尚未保存的修改？','Discard unsaved changes?') }}</span><button :disabled="drawing" @click="discard && !drawing && emit('close')">{{ t('放弃修改','Discard') }}</button><button @click="discard=false">{{ t('继续编辑','Keep editing') }}</button></template><button :disabled="actionsBlocked||overflow" @click="save">{{ t('保存手写节点','Save handwriting node') }}</button></footer>
   </section>
 </div>
 </template>

@@ -754,6 +754,90 @@ it.each(['width', 'composition'])('keeps unfinished %s input if a Canvas picker 
   }
 })
 
+it.each(['pointerup', 'pointercancel', 'lostpointercapture', 'back', 'switch'])(
+  'preserves pen input across a late first save status and %s', async action => {
+    const first = board('first')
+    draft = { ...draft, file_id: null, path: 'board.canvas', base_hash: '', generation: 1, content: first }
+    const other = { ...doc, file_id: 'file-b', path: 'other.canvas', content: board('other') }
+    const lost = action === 'pointerup' || action === 'back' || action === 'switch'
+    let release!: () => void
+    const reading = new Promise<void>(resolve => { release = resolve })
+    let reads = 0
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'list_notes') return { items: [other], directories: [], total: 1, unsearched_large_notes: 0 }
+      if (request.kind === 'open_note') return { ...snapshot(), current: other,
+        draft: { ...draft, id: 'other', file_id: other.file_id, edit_session: 'other-lease', path: other.path,
+          base_hash: other.hash, content: other.content, generation: 0, saved_generation: 0 } }
+      if (request.kind === 'apply_save') {
+        const applied = await api(request)
+        draft.base_hash = doc.hash = 'fd312ecf9311a5ec8cf369fbf1152636daeda6e11023f0f1453f5da602008ac9'
+        if (lost) throw Error('MOBILE_HOST_INTERRUPTED')
+        return applied
+      }
+      if (request.kind === 'draft_status') {
+        if (++reads === 1 && !lost) throw Error('MOBILE_HOST_INTERRUPTED')
+        const result = snapshot()
+        await reading
+        return result
+      }
+      return api(request)
+    })
+    await start()
+    await wrapper!.get('button[title="Recover drafts"]').trigger('click'); await flushPromises()
+    await wrapper!.get('.notes-page .note-row').trigger('click'); await flushPromises()
+    await button('Save').trigger('click'); await flushPromises()
+    await button(lost ? 'Check original result' : 'Refresh note status').trigger('click'); await flushPromises()
+    expect(reads).toBe(lost ? 1 : 2)
+    const canvas = wrapper!.getComponent({ name: 'MobileCanvas' })
+    await button('Handwriting').trigger('click')
+    const surface = canvas.get<HTMLElement>('.ink-surface').element
+    vi.spyOn(surface, 'getBoundingClientRect').mockReturnValue(new DOMRect(10, 20, 480, 320))
+    function pointer(type: string, id: number, x: number) {
+      const event = new Event(type, { bubbles: true, cancelable: true })
+      Object.assign(event, { button: 0, pointerId: id, pointerType: id === 1 ? 'pen' : 'touch',
+        pressure: .6, clientX: x, clientY: 30, isPrimary: true })
+      surface.dispatchEvent(event)
+    }
+    const switchFile = () => wrapper!.get('.tree-node[aria-label="other.canvas"]').trigger('click')
+    pointer('pointerdown', 1, 20)
+    pointer('pointermove', 1, 30)
+    if (action === 'back') (canvas.vm as unknown as { handleBack(): boolean }).handleBack()
+    else if (action !== 'switch') {
+      pointer('pointerdown', 2, 150)
+      pointer(action, 2, 160)
+    }
+    await switchFile()
+    if (action !== 'switch') {
+      release()
+      await vi.waitFor(() => expect(wrapper!.text()).not.toContain(lost ? 'Check original result' : 'Refresh note status'))
+    }
+    expect(canvas.find('.ink-dialog').exists()).toBe(true)
+    expect((button('Save handwriting node').element as HTMLButtonElement).disabled).toBe(true)
+    expect(wrapper!.get('.save-status').text()).not.toBe('Saved')
+    pointer('pointerup', 1, 40)
+    await flushPromises()
+    await button('Save handwriting node').trigger('click')
+    const updated = String(canvas.props('modelValue'))
+    const nodes = JSON.parse(updated).nodes
+    expect(nodes[0]).toEqual(JSON.parse(first).nodes[0])
+    expect(nodes[1].opennexusHandwriting.strokes).toMatchObject([{ points: [
+      { x: 20, y: 20, pressure: .6 }, { x: 40, y: 20, pressure: .6 }, { x: 60, y: 20, pressure: .6 },
+    ] }])
+    await switchFile()
+    if (action === 'switch') {
+      await flushPromises()
+      expect(host.mobileRequest.mock.calls.some(([r]) => r.kind === 'open_note')).toBe(false)
+      release()
+    }
+    await vi.waitFor(() => expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(other.content))
+    expect(draft).toMatchObject({ file_id: 'file-a', content: updated, generation: 2, saved_generation: 1 })
+    expect(doc.content).toBe(first)
+    const calls = host.mobileRequest.mock.calls.map(([r]) => r)
+    expect(calls.filter(r => r.kind.endsWith('_save')).map(r => r.kind)).toEqual(['prepare_save', 'apply_save'])
+    expect(calls.filter(r => r.kind === 'open_note')).toEqual([{ kind: 'open_note', file_id: 'file-b' }])
+  },
+)
+
 async function recoverInkBoard() {
   doc.path = draft.path = 'board.canvas'
   doc.content = board('saved')

@@ -210,7 +210,7 @@ it('fits a long imported note and rejects oversized conversion without emitting 
   expect(wrapper.text()).toContain('source was not truncated')
   wrapper.unmount()
 })
-it('maps actual pointer coordinates into the page and does not save cancelled ink',async()=>{
+function drawingPanel() {
   const wrapper=mount(HandwritingPanel,{props:{language:'en'}})
   const surface=wrapper.get('.ink-surface').element as HTMLElement
   vi.spyOn(surface,'getBoundingClientRect').mockReturnValue({left:10,top:20,width:480,height:320,right:490,bottom:340,x:10,y:20,toJSON:()=>({})})
@@ -219,6 +219,42 @@ it('maps actual pointer coordinates into the page and does not save cancelled in
     Object.assign(event,{button:0,pointerId:id,pointerType:'pen',pressure:.6,clientX:x,clientY:y,isPrimary:true})
     surface.dispatchEvent(event)
   }
+  return { wrapper, pointer }
+}
+
+it.each(['pointercancel', 'lostpointercapture'])('keeps stroke history until the active pen receives %s', async end => {
+  const { wrapper, pointer } = drawingPanel()
+  try {
+    pointer('pointerdown', 1, 20, 30)
+    pointer('pointerup', 1, 40, 50)
+    pointer('pointerdown', 2, 40, 50)
+    pointer('pointerup', 2, 60, 70)
+    await flushPromises()
+    await button(wrapper, 'Undo stroke').trigger('click')
+    await button(wrapper, 'Close').trigger('click')
+    const discard = button(wrapper, 'Discard')
+    pointer('pointerdown', 3, 60, 70)
+    await discard.trigger('click')
+    expect(wrapper.emitted('close')).toBeUndefined()
+    expect(wrapper.text()).not.toContain('Discard unsaved changes?')
+    for (const name of ['Close', 'Undo stroke', 'Redo', 'Save handwriting node']) {
+      expect(button(wrapper, name).attributes('disabled'), name).toBeDefined()
+    }
+    pointer(end, 3, 70, 80)
+    pointer('pointerup', 3, 90, 100)
+    await flushPromises()
+    for (const name of ['Close', 'Undo stroke', 'Redo', 'Save handwriting node']) {
+      expect(button(wrapper, name).attributes('disabled'), name).toBeUndefined()
+    }
+    await button(wrapper, 'Redo').trigger('click')
+    await button(wrapper, 'Save handwriting node').trigger('click')
+    const proposal = wrapper.emitted('apply')![0]![0] as { original: { ink: { strokes: unknown[] } } }
+    expect(proposal.original.ink.strokes).toHaveLength(2)
+  } finally { wrapper.unmount() }
+})
+
+it('maps actual pointer coordinates into the page and does not save cancelled ink',async()=>{
+  const { wrapper, pointer } = drawingPanel()
   pointer('pointerdown',1,20,30);pointer('pointermove',1,40,50);pointer('pointerup',1,40,50)
   pointer('pointerdown',2,100,100);pointer('pointercancel',2,120,120);pointer('pointerup',2,120,120)
   await button(wrapper,'Save handwriting node').trigger('click')
