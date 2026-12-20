@@ -213,14 +213,72 @@ it('fits a long imported note and rejects oversized conversion without emitting 
 function drawingPanel() {
   const wrapper=mount(HandwritingPanel,{props:{language:'en'}})
   const surface=wrapper.get('.ink-surface').element as HTMLElement
-  vi.spyOn(surface,'getBoundingClientRect').mockReturnValue({left:10,top:20,width:480,height:320,right:490,bottom:340,x:10,y:20,toJSON:()=>({})})
+  const bounds = vi.spyOn(surface,'getBoundingClientRect').mockReturnValue({left:10,top:20,width:480,height:320,right:490,bottom:340,x:10,y:20,toJSON:()=>({})})
   const pointer=(type:string,id:number,x:number,y:number)=>{
     const event=new Event(type,{bubbles:true,cancelable:true})
     Object.assign(event,{button:0,pointerId:id,pointerType:'pen',pressure:.6,clientX:x,clientY:y,isPrimary:true})
     surface.dispatchEvent(event)
   }
-  return { wrapper, pointer }
+  return { wrapper, pointer, bounds }
 }
+
+it('keeps a stroke layout through initial and duplicate size notifications', async () => {
+  let notify!: () => void
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(callback: () => void) { notify = callback }
+    observe() {}
+    disconnect() {}
+  })
+  try {
+    const { wrapper, pointer, bounds } = drawingPanel()
+    try {
+      pointer('pointerdown', 1, 20, 30)
+      notify()
+      pointer('pointermove', 1, 40, 50)
+      notify()
+      await flushPromises()
+      expect(button(wrapper, 'Save handwriting node').attributes('disabled')).toBeDefined()
+      pointer('pointerup', 1, 50, 60)
+      pointer('pointerdown', 2, 70, 80)
+      bounds.mockReturnValue(new DOMRect(10, 20, 240, 160))
+      notify()
+      await flushPromises()
+      expect(wrapper.get('[role="alert"]').text()).toContain('redraw the unfinished stroke')
+      expect(button(wrapper, 'Save handwriting node').attributes('disabled')).toBeUndefined()
+      pointer('pointerup', 2, 90, 100)
+      await button(wrapper, 'Save handwriting node').trigger('click')
+      expect(wrapper.emitted('apply')![0]![0]).toMatchObject({ original: { ink: { strokes: [
+        { points: [{ x: 20, y: 20 }, { x: 60, y: 60 }, { x: 80, y: 80 }] },
+      ] } } })
+    } finally { wrapper.unmount() }
+  } finally { vi.unstubAllGlobals() }
+})
+
+it.each(['move', 'resize', 'collapse', 'invalid start'])('never joins samples across a stroke layout change (%s)', async scenario => {
+  const { wrapper, pointer, bounds } = drawingPanel()
+  try {
+    pointer('pointerdown', 1, 20, 30)
+    pointer('pointerup', 1, 40, 50)
+    const collapsed = new DOMRect(10, 20, 0, 0)
+    if (scenario === 'invalid start') bounds.mockReturnValue(collapsed)
+    pointer('pointerdown', 2, 10, 20)
+    const next = scenario === 'move' ? new DOMRect(15, 40, 480, 320) : new DOMRect(10, 20, 240, 160)
+    bounds.mockReturnValue(scenario === 'collapse' ? collapsed : next)
+    if (scenario === 'move') pointer('pointermove', 2, 30, 50)
+    pointer('pointerup', 2, 50, 60)
+    await flushPromises()
+    expect(button(wrapper, 'Save handwriting node').attributes('disabled')).toBeUndefined()
+    bounds.mockReturnValue(next)
+    pointer('pointerdown', 3, next.left + next.width / 2, next.top + next.height / 2)
+    pointer('pointerup', 3, next.left + next.width, next.top + next.height)
+    await flushPromises()
+    await button(wrapper, 'Save handwriting node').trigger('click')
+    expect(wrapper.emitted('apply')![0]![0]).toMatchObject({ original: { ink: { strokes: [
+      { points: [{ x: 20, y: 20 }, { x: 60, y: 60 }] },
+      { points: [{ x: 480, y: 320 }, { x: 960, y: 640 }] },
+    ] } } })
+  } finally { wrapper.unmount() }
+})
 
 it.each(['pointercancel', 'lostpointercapture'])('keeps stroke history until the active pen receives %s', async end => {
   const { wrapper, pointer } = drawingPanel()

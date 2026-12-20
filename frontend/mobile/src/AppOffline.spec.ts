@@ -754,7 +754,7 @@ it.each(['width', 'composition'])('keeps unfinished %s input if a Canvas picker 
   }
 })
 
-it.each(['pointerup', 'pointercancel', 'lostpointercapture', 'back', 'switch'])(
+it.each(['pointerup', 'pointercancel', 'lostpointercapture', 'back', 'switch', 'background'])(
   'preserves pen input across a late first save status and %s', async action => {
     const first = board('first')
     draft = { ...draft, file_id: null, path: 'board.canvas', base_hash: '', generation: 1, content: first }
@@ -801,7 +801,18 @@ it.each(['pointerup', 'pointercancel', 'lostpointercapture', 'back', 'switch'])(
     const switchFile = () => wrapper!.get('.tree-node[aria-label="other.canvas"]').trigger('click')
     pointer('pointerdown', 1, 20)
     pointer('pointermove', 1, 30)
-    if (action === 'back') (canvas.vm as unknown as { handleBack(): boolean }).handleBack()
+    if (action === 'background') {
+      pointer('pointerup', 1, 40)
+      pointer('pointerdown', 1, 80)
+      const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+      try {
+        document.dispatchEvent(new Event('visibilitychange'))
+        pointer('pointerup', 1, 100)
+        pointer('pointerdown', 1, 110)
+        pointer('pointerup', 1, 120)
+      } finally { visibility.mockRestore() }
+      pointer('pointerdown', 1, 30)
+    } else if (action === 'back') (canvas.vm as unknown as { handleBack(): boolean }).handleBack()
     else if (action !== 'switch') {
       pointer('pointerdown', 2, 150)
       pointer(action, 2, 160)
@@ -820,9 +831,14 @@ it.each(['pointerup', 'pointercancel', 'lostpointercapture', 'back', 'switch'])(
     const updated = String(canvas.props('modelValue'))
     const nodes = JSON.parse(updated).nodes
     expect(nodes[0]).toEqual(JSON.parse(first).nodes[0])
-    expect(nodes[1].opennexusHandwriting.strokes).toMatchObject([{ points: [
+    const strokes = nodes[1].opennexusHandwriting.strokes
+    expect(strokes).toHaveLength(action === 'background' ? 2 : 1)
+    expect(strokes[0].points).toEqual([
       { x: 20, y: 20, pressure: .6 }, { x: 40, y: 20, pressure: .6 }, { x: 60, y: 20, pressure: .6 },
-    ] }])
+    ])
+    if (action === 'background') expect(strokes[1].points).toEqual([
+      { x: 40, y: 20, pressure: .6 }, { x: 60, y: 20, pressure: .6 },
+    ])
     await switchFile()
     if (action === 'switch') {
       await flushPromises()

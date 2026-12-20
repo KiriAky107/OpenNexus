@@ -97,25 +97,66 @@ function redo() {
   revision.value++
   invalidateAi()
 }
-function point(event:PointerEvent): InkPoint {
-  const rect=surface.value!.getBoundingClientRect()
-  return {x:Math.max(0,Math.min(ink.value.width,(event.clientX-rect.left)*ink.value.width/rect.width)),y:Math.max(0,Math.min(ink.value.height,(event.clientY-rect.top)*ink.value.height/rect.height)),pressure:event.pointerType==='pen'?Math.max(.05,Math.min(1,event.pressure)):.5}
+// ResizeObserver also reports the initial layout. Check the actual surface
+// at input time as a move or rotation can precede the next notification.
+let strokeBounds: DOMRect | undefined
+function drawingBounds() {
+  if (disposed || document.visibilityState === 'hidden') {
+    if (input.draft) cancelPointer()
+    return
+  }
+  const rect = surface.value?.getBoundingClientRect()
+  if (rect && rect.width > 0 && rect.height > 0
+    && [rect.left, rect.top, rect.width, rect.height].every(Number.isFinite)) {
+    if (!input.draft) return rect
+    if (strokeBounds && rect.left === strokeBounds.left && rect.top === strokeBounds.top
+      && rect.width === strokeBounds.width && rect.height === strokeBounds.height) return rect
+  }
+  if (input.draft) {
+    cancelPointer()
+    error.value = t('书写区域已变化，请重写未完成的这一笔。', 'The drawing area changed. Please redraw the unfinished stroke.')
+  }
 }
-function down(event:PointerEvent){
-  if(props.readOnly||busy.value||ink.value.mode!=='ink'||event.button!==0)return
-  event.preventDefault();surface.value?.setPointerCapture?.(event.pointerId)
-  if(eraser.value){if(!event.isPrimary)return;const previous=JSON.stringify(ink.value);if(eraseStroke(ink.value,point(event)))remember(previous);return}
-  input.down(event.pointerId,event.pointerType,point(event),color.value,width.value,penOnly.value)
-  if (input.draft) discard.value = false
+function point(event: PointerEvent, rect: DOMRect): InkPoint {
+  return {
+    x: Math.max(0, Math.min(ink.value.width, (event.clientX - rect.left) * ink.value.width / rect.width)),
+    y: Math.max(0, Math.min(ink.value.height, (event.clientY - rect.top) * ink.value.height / rect.height)),
+    pressure: event.pointerType === 'pen' ? Math.max(.05, Math.min(1, event.pressure)) : .5,
+  }
+}
+function down(event: PointerEvent) {
+  if (props.readOnly || busy.value || ink.value.mode !== 'ink' || event.button !== 0) return
+  const rect = drawingBounds()
+  if (!rect) return
+  event.preventDefault()
+  surface.value?.setPointerCapture?.(event.pointerId)
+  if (eraser.value) {
+    if (!event.isPrimary || input.draft) return
+    const previous = JSON.stringify(ink.value)
+    if (eraseStroke(ink.value, point(event, rect))) remember(previous)
+    return
+  }
+  input.down(event.pointerId, event.pointerType, point(event, rect), color.value, width.value, penOnly.value)
+  if (input.draft) {
+    strokeBounds = rect
+    discard.value = false
+  }
   revision.value++
 }
-function move(event:PointerEvent){
-  if(props.readOnly||busy.value)return
-  const samples=event.getCoalescedEvents?.()??[event]
-  input.move(event.pointerId,(samples.length?samples:[event]).map(point));revision.value++
+function move(event: PointerEvent) {
+  if (!input.draft || props.readOnly || busy.value) return
+  const rect = drawingBounds()
+  if (!rect) return
+  const samples = event.getCoalescedEvents?.() ?? []
+  input.move(event.pointerId, (samples.length ? samples : [event]).map(sample => point(sample, rect)))
+  revision.value++
 }
-function up(event:PointerEvent){
-  if(!props.readOnly&&!busy.value)input.move(event.pointerId,[point(event)])
+function up(event: PointerEvent) {
+  if (input.draft && !props.readOnly && !busy.value) {
+    const rect = drawingBounds()
+    if (!rect) return
+    input.move(event.pointerId, [point(event, rect)])
+  }
   const stroke=input.up(event.pointerId);revision.value++
   if(input.overflowed){error.value=t('本笔画超过采样上限，未保存不完整笔画；请分段书写。','This stroke exceeds the sample limit. No partial stroke was saved. Use shorter strokes.');return}
   if(!stroke||props.readOnly||busy.value)return
@@ -177,7 +218,17 @@ function writeText(value:string){
   if(!fitted){error.value=t('文字超出最大纸面，请分成多个节点；原文未截断。','The text exceeds the maximum page. Split it into several nodes; the source was not truncated.');return}
   apply('handwrite',value,fitted)
 }
-onMounted(()=>{previousFocus=document.activeElement as HTMLElement;dialog.value?.querySelector<HTMLButtonElement>('header button')?.focus();document.addEventListener('visibilitychange',visibility);if(typeof ResizeObserver!=='undefined'&&surface.value){resizeObserver=new ResizeObserver(()=>cancelPointer());resizeObserver.observe(surface.value)}})
+onMounted(() => {
+  previousFocus = document.activeElement as HTMLElement
+  dialog.value?.querySelector<HTMLButtonElement>('header button')?.focus()
+  document.addEventListener('visibilitychange', visibility)
+  if (typeof ResizeObserver !== 'undefined' && surface.value) {
+    resizeObserver = new ResizeObserver(() => {
+      if (!disposed && input.draft) drawingBounds()
+    })
+    resizeObserver.observe(surface.value)
+  }
+})
 onBeforeUnmount(()=>{disposed=true;cancelPointer();cancelAi();resizeObserver?.disconnect();document.removeEventListener('visibilitychange',visibility);if(dialog.value?.contains(document.activeElement)&&previousFocus?.isConnected)previousFocus.focus()})
 defineExpose({close,cancel:cancelPointer})
 </script>
