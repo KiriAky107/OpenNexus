@@ -883,6 +883,41 @@ it.each(['retry', 'cancel and undo', 'composing path', 'unchanged composition', 
   },
 )
 
+it.each(['Back', 'Save handwriting node', 'Add text node', 'Text to handwriting', 'Save as Markdown'])(
+  'preserves pending handwriting IME input on a recovered Canvas during %s', async action => {
+    const { before, canvas, select, ink, back } = await recoverInkBoard()
+    await select('a')
+    await ink()
+    const field = canvas.get<HTMLTextAreaElement>('.ink-dialog textarea')
+    await field.trigger('compositionstart')
+    field.element.value = 'recovered中文'
+    await field.trigger('input')
+    if (action === 'Back') expect(back()).toBe(true)
+    else await button(action).trigger('click')
+    await flushPromises()
+    expect(canvas.find('.ink-dialog').exists()).toBe(true)
+    expect(canvas.emitted('update:modelValue')).toBeUndefined()
+    expect(canvas.emitted('markdown')).toBeUndefined()
+    expect(draft).toEqual(before)
+    await field.trigger('compositionend')
+    if (action === 'Back') await button('Keep editing').trigger('click')
+    await button(action === 'Back' ? 'Save handwriting node' : action).trigger('click')
+    await flushPromises()
+    const nodes = JSON.parse(String(canvas.props('modelValue'))).nodes
+    expect(nodes[0]).toMatchObject({ id: 'a', text: 'recovered中文' })
+    expect(nodes[1]).toEqual(JSON.parse(before.content).nodes[1])
+    if (action === 'Add text node' || action === 'Text to handwriting') expect(nodes[2].text).toBe('recovered中文')
+    if (action === 'Save as Markdown') {
+      expect(canvas.emitted('markdown')).toEqual([['recovered中文']])
+      await button('Cancel').trigger('click')
+    }
+    expect(canvas.emitted('update:modelValue')).toHaveLength(1)
+    await button('Undo').trigger('click')
+    expect(canvas.props('modelValue')).toBe(before.content)
+    expect(doc.content).toBe(board('saved'))
+  },
+)
+
 it('keeps recovered Canvas handwriting separate from background edits and undo', async () => {
   const { before, canvas, select, ink, back } = await recoverInkBoard()
   await select('a')

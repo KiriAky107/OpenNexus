@@ -24,6 +24,78 @@ it('cancels late results and never applies them after a close/unmount',async()=>
   expect(wrapper.text()).not.toContain('late result');expect(wrapper.emitted('apply')).toBeUndefined()
   wrapper.unmount()
 })
+it('waits for handwriting IME input in instructions and the editable preview', async () => {
+  const analyze = vi.fn().mockResolvedValue('preview')
+  const wrapper = mount(HandwritingPanel, { props: { ink: emptyHandwriting('text'), text: 'source', language: 'en', analyze } })
+  try {
+    const instructions = wrapper.get<HTMLTextAreaElement>('textarea[rows="2"]')
+    await instructions.trigger('compositionstart')
+    instructions.element.value = '生成摘要'
+    await instructions.trigger('input')
+    await button(wrapper, 'Generate preview').trigger('click')
+    expect(analyze).not.toHaveBeenCalled()
+    await instructions.trigger('compositionend')
+    await button(wrapper, 'Generate preview').trigger('click')
+    await flushPromises()
+    expect(analyze).toHaveBeenCalledTimes(1)
+    expect(analyze.mock.calls[0]![0].instruction).toBe('生成摘要')
+    const preview = wrapper.get<HTMLTextAreaElement>('textarea[rows="7"]')
+    await preview.trigger('compositionstart')
+    preview.element.value = '校对结果'
+    await preview.trigger('input')
+    await instructions.trigger('compositionstart')
+    await instructions.trigger('compositionend')
+    await button(wrapper, 'Add handwriting node').trigger('click')
+    expect(wrapper.emitted('apply')).toBeUndefined()
+    await preview.trigger('change')
+    await button(wrapper, 'Add handwriting node').trigger('click')
+    expect(wrapper.emitted('apply')).toEqual([[expect.objectContaining({
+      kind: 'handwrite', output: expect.objectContaining({ text: '校对结果' }),
+    })]])
+  } finally { wrapper.unmount() }
+})
+
+it('retains handwriting IME edits when closing immediately after preview composition', async () => {
+  const wrapper = mount(HandwritingPanel, { props: {
+    ink: emptyHandwriting('text'), text: 'source', language: 'en', analyze: async () => 'preview',
+  } })
+  try {
+    await button(wrapper, 'Generate preview').trigger('click')
+    await flushPromises()
+    const preview = wrapper.get<HTMLTextAreaElement>('textarea[rows="7"]')
+    await preview.trigger('compositionstart')
+    preview.element.value = '新内容'
+    await preview.trigger('input')
+    await preview.trigger('compositionend')
+    await button(wrapper, 'Close').trigger('click')
+    expect(wrapper.emitted('close')).toBeUndefined()
+    await button(wrapper, 'Keep editing').trigger('click')
+    expect(preview.element.value).toBe('新内容')
+  } finally { wrapper.unmount() }
+})
+
+it('releases only the removed preview field after overlapping handwriting IME edits', async () => {
+  const wrapper = mount(HandwritingPanel, { props: {
+    ink: emptyHandwriting('text'), text: 'source', language: 'en', analyze: async () => 'preview',
+  } })
+  try {
+    await button(wrapper, 'Generate preview').trigger('click')
+    await flushPromises()
+    const preview = wrapper.get<HTMLTextAreaElement>('textarea[rows="7"]')
+    const source = wrapper.get<HTMLTextAreaElement>('textarea[rows="6"]')
+    await preview.trigger('compositionstart')
+    await source.trigger('compositionstart')
+    source.element.value = '修订原文'
+    await source.trigger('compositionend')
+    expect(wrapper.find('textarea[rows="7"]').exists()).toBe(false)
+    await preview.trigger('compositionstart')
+    await button(wrapper, 'Save handwriting node').trigger('click')
+    expect(wrapper.emitted('apply')).toEqual([[expect.objectContaining({
+      kind: 'save', original: expect.objectContaining({ text: '修订原文' }),
+    })]])
+  } finally { wrapper.unmount() }
+})
+
 it('disables saving into a read-only document',async()=>{
   const wrapper=mount(HandwritingPanel,{props:{ink:emptyHandwriting(),language:'en',readOnly:true}})
   expect(button(wrapper,'Save handwriting node').attributes('disabled')).toBeDefined()
