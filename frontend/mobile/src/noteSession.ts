@@ -123,7 +123,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   const state = reactive({
     view: null as DraftView | null, content: '', generation: 0, persistedGeneration: 0, savedGeneration: 0,
     loading: false, saving: false, checkingSave: false, persisting: false, composing: false, error: '',
-    pendingSave: null as SaveIntent | null, unknownSave: false, saveRefreshError: null as SaveRefreshFailure | null,
+    pendingSave: null as SaveIntent | null, saveReviewNeedsCheck: false, unknownSave: false, saveRefreshError: null as SaveRefreshFailure | null,
   })
   // A new checkout owns a fresh editor even if the host reuses its draft keys.
   const epoch = ref(0)
@@ -218,8 +218,14 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     rememberDraft(view.draft.generation, view.draft.content)
     state.savedGeneration = view.draft.saved_generation
     state.pendingSave = view.pending_save; state.unknownSave = Boolean(view.pending_save)
+    state.saveReviewNeedsCheck = false
     state.saveRefreshError = null
     clearError(); state.composing = false
+  }
+  function checkSaveOwnership(c: Capture, error: unknown) {
+    if (current(c) && state.pendingSave && ['DRAFT_SESSION_CHANGED', 'DRAFT_NOT_FOUND', 'MOBILE_EDITOR_CONTENT_CHANGED'].includes(errorCode(error))) {
+      state.saveReviewNeedsCheck = true
+    }
   }
   async function persist(c: Capture, owner: number) {
     if (!current(c)) throw new Error('DRAFT_SESSION_CHANGED')
@@ -247,6 +253,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         if (state.error && (feedback === owner || feedback === draftFailureFeedback)) clearError()
       }
     } catch (error) {
+      checkSaveOwnership(c, error)
       if (current(c) && (feedback === owner || feedback === draftFailureFeedback || !state.error)) {
         reportError(errorCode(error))
         draftFailureFeedback = feedback
@@ -305,6 +312,12 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       const view = await enqueue(async () => {
         if (!currentRequest()) return
         requireUnchanged(previous)
+        // Native checkout rotates the edit session before the returned view is validated.
+        // A rejected or interrupted reopen must not leave the old save controls armed.
+        if (state.pendingSave && ((target.kind === 'open_note' && target.file_id === state.view?.draft.file_id)
+          || (target.kind === 'open_draft' && target.draft_id === previous?.id))) {
+          state.saveReviewNeedsCheck = true
+        }
         return rpc<DraftView>({ ...target })
       })
       if (currentRequest()) {
@@ -365,6 +378,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     unconfirmedPrepare = null
     state.savedGeneration = result.draft.saved_generation
     state.pendingSave = result.pending_save; state.unknownSave = Boolean(result.pending_save)
+    state.saveReviewNeedsCheck = false
     state.saveRefreshError = null
   }
   // The operation and the subsequent status read have independent outcomes.
@@ -443,6 +457,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
           if (recoveringSavedView.reason && !state.error && !state.pendingSave) reportError(recoveringSavedView.reason)
         } else if (feedback === owner) clearError()
       } catch (error) {
+        checkSaveOwnership(c, error)
         if (current(c) && recoveringSavedView) state.saveRefreshError = { ...recoveringSavedView, code: errorCode(error) }
         else if (feedback === owner || !state.error) fail(c, error)
         throw error
@@ -466,14 +481,14 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   }
   async function original(action: 'apply_save' | 'cancel_save') {
     const c = capture(), pending = state.pendingSave
-    if (!c || !pending || saveBusy() || state.saveRefreshError) return
+    if (!c || !pending || saveBusy() || state.saveRefreshError || state.saveReviewNeedsCheck) return
     const frozen = { ...pending }, id = frozen.operation_id
     state.saving = true; clearError()
     const owner = feedback
     return enqueue(async () => {
       let receivedResult = false
       try {
-        if (!current(c) || state.pendingSave?.operation_id !== id) return
+        if (!current(c) || state.saveReviewNeedsCheck || state.pendingSave?.operation_id !== id) return
         const draft = state.view!.draft
         if (frozen.draft_id !== c.id || frozen.path !== c.path || frozen.file_id !== draft.file_id
           || frozen.expected !== draft.base_hash || typeof id !== 'string' || !id.trim()

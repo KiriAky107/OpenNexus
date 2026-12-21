@@ -1471,6 +1471,97 @@ it.each(['wrong operation', 'missing operation', 'prepared', 'committed', 'late 
   },
 )
 
+it.each(['retry', 'cancel', 'status', 'persist', 'missing', 'verified', 'copy', 'copy failed'])(
+  'protects a handwriting save after a disputed checkout (%s)', async scenario => {
+    const { before, canvas, content } = await applyReviewedInk(true)
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'apply_save') throw Error('MOBILE_HOST_INTERRUPTED')
+      if (request.kind === 'cancel_save') throw Error('Unexpected cancellation')
+      if (request.kind === 'open_note' || request.kind === 'draft_status') {
+        const view = snapshot()
+        if (request.kind === 'draft_status' && scenario === 'verified') return view
+        view.draft.edit_session = 'rotated'
+        if (request.kind === 'open_note') view.pending_save!.operation_id = 'different-save'
+        return view
+      }
+      if (request.kind === 'persist_draft' && request.generation > 3) {
+        throw Error(scenario === 'missing' ? 'DRAFT_NOT_FOUND' : 'DRAFT_SESSION_CHANGED')
+      }
+      if (request.kind === 'create_draft') {
+        if (scenario === 'copy failed') throw Error('DISK_FULL')
+        return { ...snapshot(), pending_save: null, current: null,
+          draft: { id: 'rescued', edit_session: 'fresh', path: request.path, file_id: null, base_hash: '',
+            content: request.content, generation: 1, saved_generation: 0 } }
+      }
+      return api(request)
+    })
+    await button('Save').trigger('click')
+    await flushPromises()
+    const original = clone(pending)
+    const saveRequests = () => host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind.endsWith('_save'))
+    const sent = [
+      { kind: 'prepare_save', draft_id: before.id, edit_session: before.edit_session, generation: 3 },
+      { kind: 'apply_save', operation_id: 'original-native-save' },
+    ]
+    expect(saveRequests()).toEqual(sent)
+    if (scenario === 'status') {
+      await button('Check original result').trigger('click')
+      await flushPromises()
+    } else if (!['persist', 'missing'].includes(scenario)) await openBoard()
+    expect(canvas.props('modelValue')).toBe(content)
+    const field = await selectBoardText()
+    await field.setValue('more input')
+    const latest = String(canvas.props('modelValue'))
+    const nodes = JSON.parse(latest).nodes
+    expect(nodes[0].text).toBe('more input')
+    expect(nodes[0].opennexusHandwriting).toEqual(JSON.parse(content).nodes[0].opennexusHandwriting)
+    expect(nodes[2].text).toBe('校对结果')
+    if (['persist', 'missing', 'copy', 'copy failed'].includes(scenario)) {
+      const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+      try { document.dispatchEvent(new Event('visibilitychange')); await flushPromises() }
+      finally { visibility.mockRestore() }
+      expect(wrapper!.text()).toContain(scenario === 'missing' ? 'DRAFT_NOT_FOUND' : 'DRAFT_SESSION_CHANGED')
+    }
+    const action = button(scenario === 'cancel' ? 'Cancel original intent' : 'Retry original content')
+    action.element.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushPromises()
+    expect(saveRequests()).toEqual(sent)
+    expect(action.attributes('disabled')).toBeDefined()
+    expect(wrapper!.text()).toContain('original-native-save')
+    expect(button('Check original result').attributes('disabled')).toBeUndefined()
+    if (scenario === 'verified') {
+      await button('Check original result').trigger('click')
+      await flushPromises()
+      expect(button('Retry original content').attributes('disabled')).toBeUndefined()
+      expect(button('Cancel original intent').attributes('disabled')).toBeUndefined()
+    }
+    if (scenario.startsWith('copy')) {
+      await wrapper!.get('.file-actions summary').trigger('click')
+      await button('Keep as a new note').trigger('click')
+      await wrapper!.get('.mobile-dialog input').setValue('Rescued')
+      await wrapper!.get('.mobile-dialog form').trigger('submit')
+      await flushPromises()
+      expect(host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind === 'create_draft'))
+        .toEqual([{ kind: 'create_draft', path: 'Rescued.canvas', content: latest }])
+      if (scenario === 'copy') {
+        expect(wrapper!.get('.titlebar .file-name').text()).toBe('Rescued.canvas')
+        expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(latest)
+        expect(wrapper!.text()).not.toContain('original-native-save')
+      } else {
+        expect(wrapper!.get('.mobile-dialog [role="alert"]').text()).not.toBe('')
+        expect(wrapper!.text()).toContain('original-native-save')
+        expect(canvas.props('modelValue')).toBe(latest)
+      }
+    }
+    for (const [request] of host.mobileRequest.mock.calls) {
+      if (request.kind === 'persist_draft') expect(request.edit_session).toBe(before.edit_session)
+    }
+    expect(saveRequests()).toEqual(sent)
+    expect(pending).toEqual(original)
+    expect(doc.content).toBe(board('saved'))
+  },
+)
+
 it.each(['disk full', 'lost receipt', 'foreign file', 'undo'])(
   'keeps a recovered handwriting draft through a failed switch and explicit retry (%s)', async scenario => {
     const other = { ...doc, file_id: 'file-b', path: 'other.canvas', content: board('second') }

@@ -837,7 +837,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
         </p>
         <button class="quiet" :disabled="saveBusy" @click="currentReview($event, saveRefresh) && runEditor(session.checkResult)">{{ copy.refreshSavedNote }}</button>
       </section>
-      <section v-if="saveNeedsReview && !session.state.saveRefreshError" :key="'save-review-' + documentKey() + '-' + (session.state.pendingSave?.operation_id ?? '')"
+      <section v-if="saveNeedsReview && !session.state.saveRefreshError" :key="'save-review-' + documentKey() + '-' + (session.state.pendingSave?.operation_id ?? '') + '-' + session.state.saveReviewNeedsCheck"
         ref="saveReview" class="feedback" :aria-busy="saveBusy">
         <p>{{ copy.resultPending }}</p>
         <p v-if="pendingSaveError && pendingSaveError !== session.state.error" role="alert">
@@ -846,8 +846,8 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
         <details v-if="session.state.pendingSave"><summary>{{ copy.details }}</summary><code>{{ session.state.pendingSave.operation_id }}</code><pre>{{ session.state.pendingSave.content }}</pre></details>
         <div class="button-row">
           <button class="quiet" :disabled="saveBusy" @click="reviewSave($event, 'checkResult')">{{ copy.check }}</button>
-          <button v-if="session.state.pendingSave" :disabled="saveBusy" @click="reviewSave($event, 'retryOriginal')">{{ copy.retryOriginal }}</button>
-          <button v-if="session.state.pendingSave" class="quiet" :disabled="saveBusy" @click="reviewSave($event, 'cancelOriginal')">{{ copy.cancelOriginal }}</button>
+          <button v-if="session.state.pendingSave" :disabled="saveBusy || session.state.saveReviewNeedsCheck" @click="reviewSave($event, 'retryOriginal')">{{ copy.retryOriginal }}</button>
+          <button v-if="session.state.pendingSave" class="quiet" :disabled="saveBusy || session.state.saveReviewNeedsCheck" @click="reviewSave($event, 'cancelOriginal')">{{ copy.cancelOriginal }}</button>
         </div>
       </section>
       <details v-if="session.state.error === 'REVISION_CONFLICT' && current && !session.state.saveRefreshError && !saveBusy" class="feedback"><summary>{{ copy.currentVersion }}</summary><pre>{{ current.content }}</pre><button class="quiet" @click="openPath('copy')">{{ copy.copy }}</button></details>
