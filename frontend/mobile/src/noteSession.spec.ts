@@ -314,6 +314,36 @@ describe('mobile editor persistence and request ownership', () => {
     expect(s.state.savedGeneration).toBe(0)
   })
 
+  it.each(['clean reload', 'newer draft', 'regressed save', 'other file'])(
+    'checks the active draft when returning to the same note (%s)', async scenario => {
+      const initial = fileView('file-a', 'stored')
+      initial.draft.saved_generation = 1
+      if (scenario !== 'clean reload') initial.draft.generation = 2
+      const next = fileView('file-a', 'newer')
+      next.draft.edit_session = 'next-session'
+      next.draft.saved_generation = 1
+      next.draft.generation = 3
+      if (scenario === 'clean reload') {
+        next.draft.generation = 1
+        next.draft.base_hash = 'b'.repeat(64)
+        next.draft.path = 'moved.md'
+      }
+      if (scenario === 'regressed save') next.draft.saved_generation = 0
+      if (scenario === 'other file') next.draft.file_id = 'file-b'
+      const { s } = session(async request => request.kind === 'open_note' ? initial : next)
+      await s.openNote('file-a')
+      if (scenario === 'regressed save' || scenario === 'other file') {
+        await expect(s.openDraft('file-a')).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+        expect(s.state.view?.draft).toEqual(initial.draft)
+        expect(s.state.content).toBe('stored')
+      } else {
+        await s.openDraft('file-a')
+        expect(s.state.view?.draft).toEqual(next.draft)
+        expect(s.state.content).toBe('newer')
+      }
+    },
+  )
+
   it('keeps the checked out draft and its original pending save independent of the response', async () => {
     const response = fileView('file-a', 'dirty')
     response.draft.path = 'previous.md'

@@ -274,6 +274,24 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       await persist(c, owner)
     })
   }
+  function requireReopenedDraft(previous: Capture | null, view: DraftView) {
+    const active = state.view?.draft, next = view.draft
+    if (!previous || !active || active.file_id === null
+      || (next.id !== previous.id && next.file_id !== active.file_id)) return
+    // A clean note can legitimately reload newer disk content at the same generation.
+    // A dirty checkout must retain the draft that flush just acknowledged.
+    if (previous.generation === state.savedGeneration && !state.pendingSave && !state.unknownSave) return
+    if (next.id !== previous.id || next.file_id !== active.file_id || next.path !== previous.path
+      || next.generation < previous.generation || next.saved_generation < state.savedGeneration
+      || (next.saved_generation !== state.savedGeneration && next.saved_generation !== state.pendingSave?.generation)
+      || (next.generation === previous.generation && next.content !== previous.content)
+      || (next.saved_generation === active.saved_generation && next.base_hash !== active.base_hash)) {
+      throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+    }
+    if ((state.pendingSave || state.unknownSave) && !matchesPending(next, view.pending_save)) {
+      throw Error('MOBILE_SAVE_NOT_CONFIRMED')
+    }
+  }
   async function open(target: Checkout, review?: DraftReview, rescueCopy = false) {
     const request = ++navigation, previous = capture(), owner = feedback
     const currentRequest = () => !disposed && request === navigation && (!review || review.active())
@@ -294,6 +312,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         requireUnchanged(previous)
         review?.validate?.(view)
         requireCheckout(target, view, previous)
+        if (target.kind !== 'create_draft') requireReopenedDraft(previous, view)
         applyView(view)
       }
     } catch (error) {

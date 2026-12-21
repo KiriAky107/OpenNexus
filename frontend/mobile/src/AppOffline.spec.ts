@@ -1347,12 +1347,15 @@ it('lets a recovered Canvas keep the source while rewriting an empty handwriting
   } finally { analyze.mockRestore() }
 })
 
-async function applyReviewedInk() {
+async function applyReviewedInk(withStrokes = false) {
   const analyze = vi.spyOn(handwritingAi, 'analyzeHandwriting').mockResolvedValue('suggestion')
   try {
-    const { before, canvas, select, ink } = await recoverInkBoard()
+    const existing = emptyHandwriting()
+    existing.strokes.push({ id: 'ink-a', color: '#123456', width: 3, points: [{ x: 20, y: 40, pressure: .5 }] })
+    const { before, canvas, select, ink } = await recoverInkBoard(withStrokes ? existing : undefined)
     await select('a')
     await ink()
+    if (withStrokes) await canvas.get('.ink-ai select[aria-label="Action"]').setValue('generate')
     await button('Generate preview').trigger('click')
     await flushPromises()
     await canvas.get('textarea[rows="7"]').setValue('校对结果')
@@ -1367,6 +1370,106 @@ async function applyReviewedInk() {
     return { before, canvas, content }
   } finally { analyze.mockRestore() }
 }
+
+it.each(['older draft', 'other content', 'other draft', 'other path', 'other base', 'unconfirmed save', 'matching', 'disk full'])(
+  'checks the reopened handwriting draft after preview undo and redo (%s)', async scenario => {
+    const { before, canvas, content } = await applyReviewedInk(true)
+    await button('Undo').trigger('click')
+    expect(canvas.props('modelValue')).toBe(before.content)
+    await button('Redo').trigger('click')
+    expect(canvas.props('modelValue')).toBe(content)
+    const writes: MobileRequest[] = []
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'persist_draft') {
+        writes.push(request)
+        if (scenario === 'disk full' && writes.length === 1) throw Error('DISK_FULL')
+      }
+      if (request.kind !== 'open_note') return api(request)
+      const view = snapshot()
+      if (scenario === 'older draft') view.draft = clone(before)
+      if (scenario === 'other content') view.draft.content = before.content
+      if (scenario === 'other draft') view.draft.id = 'different-draft'
+      if (scenario === 'other path') view.draft.path = 'different.canvas'
+      if (scenario === 'other base') view.draft.base_hash = 'c'.repeat(64)
+      if (scenario === 'unconfirmed save') view.draft.saved_generation = view.draft.generation
+      view.draft.edit_session = 'next-session'
+      return view
+    })
+    await openBoard()
+    if (scenario === 'disk full') {
+      expect(canvas.props('modelValue')).toBe(content)
+      expect(wrapper!.text()).toContain('DISK_FULL')
+      expect(host.mobileRequest.mock.calls.some(([r]) => r.kind === 'open_note')).toBe(false)
+      await button('Keep draft again').trigger('click')
+      await flushPromises()
+      await openBoard()
+    }
+    const reopened = wrapper!.getComponent({ name: 'MobileCanvas' })
+    expect(reopened.props('modelValue')).toBe(content)
+    expect(JSON.parse(content).nodes[0].opennexusHandwriting).toEqual(JSON.parse(before.content).nodes[0].opennexusHandwriting)
+    if (scenario === 'matching' || scenario === 'disk full') {
+      expect(reopened.element === canvas.element).toBe(false)
+      expect(reopened.find('.canvas-properties').exists()).toBe(false)
+    } else {
+      expect(reopened.element === canvas.element).toBe(true)
+      expect(wrapper!.text()).toContain('MOBILE_EDITOR_CONTENT_CHANGED')
+      await button('Undo').trigger('click')
+      expect(canvas.props('modelValue')).toBe(before.content)
+    }
+    const write = { kind: 'persist_draft', draft_id: before.id, edit_session: before.edit_session, generation: 5, content }
+    expect(writes).toEqual(scenario === 'disk full' ? [write, write] : [write])
+    expect(doc.content).toBe(board('saved'))
+    expect(pending).toBeNull()
+  },
+)
+
+it.each(['wrong operation', 'missing operation', 'prepared', 'committed', 'late commit'])(
+  'tracks the original save when reopening a handwriting draft after preview insertion (%s)', async scenario => {
+    const { before, canvas, content } = await applyReviewedInk(true)
+    let finish!: () => void
+    const gate = new Promise<void>(resolve => { finish = resolve })
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'apply_save') {
+        await gate
+        if (scenario === 'late commit') return api(request)
+        if (scenario === 'committed') await api(request)
+        throw Error('MOBILE_HOST_INTERRUPTED')
+      }
+      if (request.kind !== 'open_note') return api(request)
+      const view = snapshot()
+      view.draft.edit_session = 'reopened-lease'
+      if (scenario === 'wrong operation') view.pending_save!.operation_id = 'other-save'
+      if (scenario === 'missing operation') view.pending_save = null
+      return view
+    })
+    await button('Save').trigger('click')
+    await flushPromises()
+    expect(pending).toMatchObject({ generation: 3, content, operation_id: 'original-native-save' })
+    await button('Undo').trigger('click')
+    expect(canvas.props('modelValue')).toBe(before.content)
+    finish()
+    await flushPromises()
+    await openBoard()
+    const reopened = wrapper!.getComponent({ name: 'MobileCanvas' })
+    expect(reopened.props('modelValue')).toBe(before.content)
+    expect(draft).toMatchObject({ generation: 4, content: before.content, file_id: before.file_id })
+    if (scenario === 'wrong operation' || scenario === 'missing operation') {
+      expect(reopened.element === canvas.element).toBe(true)
+      expect(wrapper!.text()).toContain('MOBILE_SAVE_NOT_CONFIRMED')
+    } else expect(reopened.element === canvas.element).toBe(false)
+    if (scenario === 'committed' || scenario === 'late commit') {
+      expect(doc.content).toBe(content)
+      expect(wrapper!.get('.save-status').text()).toBe('Draft kept on this device')
+    } else {
+      expect(doc.content).toBe(board('saved'))
+      expect(wrapper!.text()).toContain('original-native-save')
+    }
+    expect(host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind.endsWith('_save'))).toEqual([
+      { kind: 'prepare_save', draft_id: before.id, edit_session: before.edit_session, generation: 3 },
+      { kind: 'apply_save', operation_id: 'original-native-save' },
+    ])
+  },
+)
 
 it.each(['disk full', 'lost receipt', 'foreign file', 'undo'])(
   'keeps a recovered handwriting draft through a failed switch and explicit retry (%s)', async scenario => {
