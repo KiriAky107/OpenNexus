@@ -1021,6 +1021,154 @@ it.each(['Back', 'Save handwriting node', 'Add text node', 'Text to handwriting'
   },
 )
 
+async function switchCanvasLanguage(language: 'en' | 'zh-CN') {
+  const settings = language === 'en' ? '设置' : 'Settings'
+  await wrapper!.get(`.titlebar button[aria-label="${settings}"]`).trigger('click')
+  await wrapper!.get('.mobile-dialog select').setValue(language)
+  await wrapper!.get('.preferences-title button').trigger('click')
+  await flushPromises()
+  expect(document.documentElement.lang).toBe(language)
+}
+
+it.each(['text', 'label'])('keeps recovered Canvas %s composition through a language change', async key => {
+  const { before, canvas, select } = await recoverInkBoard()
+  await select('a')
+  const selector = key === 'text' ? '.canvas-properties textarea' : '.canvas-properties input[aria-label="Label"]'
+  const field = canvas.get<HTMLInputElement | HTMLTextAreaElement>(selector)
+  await field.trigger('compositionstart')
+  field.element.value = '输入中'
+  await field.trigger('input')
+  await switchCanvasLanguage('zh-CN')
+  expect(field.element.isConnected).toBe(true)
+  expect(field.element.value).toBe('输入中')
+  expect(canvas.emitted('update:modelValue')).toBeUndefined()
+  expect(draft).toEqual(before)
+  field.element.value = '输入完成'
+  await field.trigger('compositionend')
+  await switchCanvasLanguage('en')
+  expect(canvas.emitted('update:modelValue')).toHaveLength(1)
+  const expected = JSON.parse(before.content)
+  expected.nodes[0][key] = '输入完成'
+  expect(JSON.parse(String(canvas.props('modelValue')))).toEqual(expected)
+  await button('Undo').trigger('click')
+  expect(canvas.props('modelValue')).toBe(before.content)
+})
+
+it('preserves a reviewed handwriting preview on language change until explicit application', async () => {
+  const analyze = vi.spyOn(handwritingAi, 'analyzeHandwriting').mockResolvedValue('suggestion')
+  try {
+    const { before, canvas, select, ink } = await recoverInkBoard()
+    await select('a')
+    await ink()
+    await button('Generate preview').trigger('click')
+    await flushPromises()
+    const field = canvas.get<HTMLTextAreaElement>('.ink-preview textarea')
+    await field.setValue('校对结果')
+    await switchCanvasLanguage('zh-CN')
+    expect(canvas.get('.ink-preview textarea').element).toBe(field.element)
+    expect(field.element.value).toBe('校对结果')
+    expect(canvas.emitted('update:modelValue')).toBeUndefined()
+    expect(draft).toEqual(before)
+    await canvas.get('.ink-preview').findAll('button').find(b => b.text() === '加入文字节点')!.trigger('click')
+    const nodes = JSON.parse(String(canvas.props('modelValue'))).nodes
+    expect(nodes[0].text).toBe('recovered')
+    expect(nodes[1]).toEqual(JSON.parse(before.content).nodes[1])
+    expect(nodes[2].text).toBe('校对结果')
+    expect(analyze).toHaveBeenCalledTimes(1)
+  } finally { analyze.mockRestore() }
+})
+
+it.each(['untouched', 'endpoint', 'composition', 'import', 'saved', 'save failed'])(
+  'keeps the right handwriting connection across a language change and late profile read (%s)', async scenario => {
+    let finish!: (state: handwritingAi.AiState) => void
+    const gate = new Promise<handwritingAi.AiState>(resolve => { finish = resolve })
+    const saved: handwritingAi.AiState = {
+      profile: { endpoint: 'https://saved.example/v1', model: 'saved', protocol: 'openai_chat', vision: true },
+      credential_configured: true, native: true, tasks: [],
+    }
+    const editing = { endpoint: 'https://editing.example/v1', model: 'editing', protocol: 'openai_chat', vision: true } as const
+    const read = vi.spyOn(handwritingAi, 'mobileAi').mockRejectedValue(Error('Unexpected AI request')).mockResolvedValueOnce(gate)
+    if (scenario === 'untouched') read.mockResolvedValueOnce({ ...saved, profile: null, credential_configured: false })
+    if (scenario === 'saved') read.mockResolvedValueOnce({ ...saved, profile: editing, credential_configured: false })
+    if (scenario === 'save failed') read.mockRejectedValueOnce(Error('AI_PROFILE_INVALID'))
+    try {
+      const { before, canvas, select, ink } = await recoverInkBoard()
+      await select('a')
+      await ink()
+      const form = canvas.get('.native-ai-fields')
+      const endpoint = form.get<HTMLInputElement>('input[type="url"]')
+      const model = form.get<HTMLInputElement>('input[maxlength="256"]')
+      if (scenario === 'composition') {
+        await model.trigger('compositionstart')
+        model.element.value = '输入中'
+        await model.trigger('input')
+      } else if (scenario === 'endpoint') await endpoint.setValue(editing.endpoint)
+      else if (scenario !== 'untouched') {
+        await form.get('textarea').setValue(JSON.stringify({ schema: 1, profile: editing }))
+        await button('Import profile').trigger('click')
+      }
+      await switchCanvasLanguage('zh-CN')
+      const submit = scenario === 'saved' || scenario === 'save failed'
+      if (submit) {
+        await button('保存到本设备').trigger('click')
+        await flushPromises()
+      }
+      finish(saved)
+      await flushPromises()
+      expect(endpoint.element.value).toBe(scenario === 'untouched' ? saved.profile!.endpoint
+        : scenario === 'composition' ? '' : editing.endpoint)
+      expect(model.element.value).toBe(scenario === 'untouched' ? 'saved'
+        : scenario === 'composition' ? '输入中' : scenario === 'endpoint' ? '' : 'editing')
+      if (scenario === 'composition') await model.trigger('compositionend')
+      expect(Boolean(form.get('input[type="password"]').attributes('placeholder'))).toBe(scenario === 'untouched')
+      if (scenario === 'save failed') expect(canvas.text()).toContain('连接配置无效')
+      expect(canvas.emitted('update:modelValue')).toBeUndefined()
+      expect(draft).toEqual(before)
+      const expected = [[{ action: 'current' }]]
+      if (scenario === 'untouched') {
+        await endpoint.setValue(editing.endpoint)
+        expect(form.get('input[type="password"]').attributes('placeholder')).toBe('')
+        await button('删除本设备连接').trigger('click')
+        await flushPromises()
+        expect(button('删除本设备连接').attributes('disabled')).toBeDefined()
+        expect(endpoint.element.value).toBe(editing.endpoint)
+        expected.push([{ action: 'remove' }])
+      }
+      expect(read.mock.calls).toEqual(submit
+        ? [[{ action: 'current' }], [{ action: 'configure', profile: editing, secret: null }]]
+        : expected)
+    } finally { read.mockRestore() }
+  },
+)
+
+it('keeps the pending save on a foreign status reply after a Canvas language change', async () => {
+  doc.path = draft.path = 'board.canvas'
+  doc.content = draft.content = board('saved')
+  prepareBoardSave('original-save')
+  const before = clone(draft)
+  await start(); await openBoard()
+  let finish!: (view: DraftView) => void
+  const gate = new Promise<DraftView>(resolve => { finish = resolve })
+  host.mobileRequest.mockImplementation(request => request.kind === 'draft_status' ? gate : api(request))
+  await button('Check original result').trigger('click')
+  await flushPromises()
+  const field = await selectBoardText()
+  await field.setValue('later edit')
+  await switchCanvasLanguage('zh-CN')
+  const foreign = snapshot()
+  foreign.draft.file_id = 'file-b'
+  foreign.draft.path = 'other.canvas'
+  foreign.pending_save = null
+  finish(foreign)
+  await flushPromises()
+  expect(field.element.value).toBe('later edit')
+  expect(wrapper!.get('.titlebar .file-name').text()).toBe('board.canvas')
+  expect(wrapper!.text()).toContain('original-save')
+  expect(host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind.endsWith('_save') || r.kind === 'draft_status'))
+    .toEqual([{ kind: 'draft_status', draft_id: before.id }])
+  expect(doc.content).toBe(board('saved'))
+})
+
 it('lets a recovered Canvas keep the source while rewriting an empty handwriting preview', async () => {
   const analyze = vi.spyOn(handwritingAi, 'analyzeHandwriting').mockResolvedValue('suggestion')
   try {
