@@ -5,7 +5,7 @@ import { cloneInk, emptyHandwriting, eraseStroke, fitHandwrittenText, HANDWRITIN
 export type HandwritingAction = 'recognize' | 'summarize' | 'organize' | 'generate'
 export interface HandwritingAnalysis { action: HandwritingAction; text: string; image: string; instruction: string }
 import type { HandwritingProposal } from './handwritingActions'
-const props=defineProps<{ ink?: Handwriting; text?: string; language?: string; readOnly?: boolean; analyze?: (request: HandwritingAnalysis, signal: AbortSignal) => Promise<string> }>()
+const props=defineProps<{ ink?: Handwriting; text?: string; language?: string; readOnly?: boolean; modelBusy?: boolean; analyze?: (request: HandwritingAnalysis, signal: AbortSignal) => Promise<string> }>()
 const emit=defineEmits<{close:[];apply:[proposal:HandwritingProposal]}>()
 const t=(zh:string,en:string)=>props.language==='en'?en:zh
 const initialInk=cloneInk(props.ink??emptyHandwriting())
@@ -23,10 +23,11 @@ const dialog=ref<HTMLElement>()
 const pendingFields = shallowReactive(new Set<HTMLTextAreaElement>())
 const composing = computed(() => pendingFields.size > 0)
 const actionsBlocked = computed(() => props.readOnly || busy.value || drawing.value || composing.value)
+const analysisBlocked = computed(() => actionsBlocked.value || props.modelBusy)
 const preview = ref<{ id: number; text: string; edited: boolean; reviewId: number | null }>()
 const previewBlocked = computed(() => {
   const current = preview.value
-  return actionsBlocked.value || !current || !current.text.trim() || current.reviewId !== null
+  return analysisBlocked.value || !current || !current.text.trim() || current.reviewId !== null
 })
 
 // Detached controls must not write through v-model or apply a later response.
@@ -48,7 +49,7 @@ function applyPreview(kind: 'text' | 'handwrite' | 'markdown') {
 }
 function reviewPreview(event: Event) {
   const current = preview.value
-  if (!current || current.reviewId === null || actionsBlocked.value || !current.text.trim()) return
+  if (!current || current.reviewId === null || analysisBlocked.value || !current.text.trim()) return
   if ((event.currentTarget as HTMLElement).dataset.review === String(current.reviewId)) current.reviewId = null
 }
 function startComposition(this: HTMLTextAreaElement) { pendingFields.add(this) }
@@ -193,7 +194,7 @@ async function image():Promise<string>{
   return canvas.toDataURL('image/png')
 }
 async function run(){
-  if(!props.analyze||actionsBlocked.value)return
+  if(!props.analyze||analysisBlocked.value)return
   if(action.value!=='generate'&&!text.value.trim()&&!ink.value.strokes.length)return
   cancelPointer()
   const current = ++generation
@@ -203,7 +204,7 @@ async function run(){
   error.value = ''
   try{
     const snapshot = action.value === 'generate' ? '' : await image()
-    if (disposed || current !== generation || props.readOnly) return
+    if (disposed || current !== generation || props.readOnly || props.modelBusy) return
     const value = await props.analyze({ action: action.value, text: text.value, image: snapshot, instruction: instruction.value }, request.signal)
     if(disposed||current!==generation||props.readOnly)return
     if(typeof value!=='string'||!value.trim()||value.length>64000)throw Error(t('模型没有返回完整有效的文字。','The model returned no complete text.'))
@@ -248,7 +249,7 @@ defineExpose({close,cancel:cancelPointer})
         <div class="ink-actions"><button :disabled="!text.trim()||actionsBlocked" @click="apply('text',text)">{{ t('加入文字节点','Add text node') }}</button><button :disabled="!text.trim()||actionsBlocked" @click="writeText(text)">{{ t('文字转手写','Text to handwriting') }}</button><button :disabled="!text.trim()||actionsBlocked" @click="apply('markdown',text)">{{ t('另存为 Markdown','Save as Markdown') }}</button></div>
         <p v-if="overflow" role="alert">{{ t('文字超出纸面，请减小字号或拆分内容。','Text exceeds the page. Reduce the size or split the content.') }}</p>
         <section v-if="analyze" class="ink-ai"><h3>{{ t('Agent 识别与整理','Agent recognition and organization') }}</h3><slot name="model" :busy="busy" :invalidate="invalidateAi"/><select v-model="action" :disabled="busy" :aria-label="t('处理方式','Action')"><option value="recognize">{{ t('手写转文字','Recognize handwriting') }}</option><option value="summarize">{{ t('总结要点','Summarize') }}</option><option value="organize">{{ t('规整为结构化笔记','Organize notes') }}</option><option value="generate">{{ t('Agent 编写手写内容','Agent handwriting') }}</option></select><label>{{ t('补充要求','Instructions') }}<textarea v-model="instruction" v-ink-field rows="2" maxlength="4000" :readonly="busy"/></label><p>{{ t('仅发送此页内容到所选模型。请核对识别结果，模糊处不应当作已确认事实。','Only this page is sent to the selected model. Review its result and uncertain passages.') }}</p>
-          <button :disabled="actionsBlocked" @click="run">{{ preview?.edited ? t('重新生成并替换已编辑的预览','Replace edited preview') : t('生成预览','Generate preview') }}</button>
+          <button :disabled="analysisBlocked" @click="run">{{ preview?.edited ? t('重新生成并替换已编辑的预览','Replace edited preview') : t('生成预览','Generate preview') }}</button>
           <button v-if="busy" @click="cancelAi">{{ t('取消请求','Cancel request') }}</button>
           <div v-if="preview" :key="preview.id" :data-preview="preview.id" class="ink-preview"
             @input.capture="guardPreview" @click.capture="guardPreview">
@@ -257,7 +258,7 @@ defineExpose({close,cancel:cancelPointer})
             </label>
             <template v-if="preview.reviewId !== null">
               <p role="status">{{ t('输入或设置已更改。请对照当前内容核对预览，再使用编辑结果。','The input or settings changed. Review the edited preview against the current content before using it.') }}</p>
-              <button :key="preview.reviewId" :data-review="preview.reviewId" :disabled="actionsBlocked || !preview.text.trim()" @click="reviewPreview">{{ t('我已核对更改','I reviewed the changes') }}</button>
+              <button :key="preview.reviewId" :data-review="preview.reviewId" :disabled="analysisBlocked || !preview.text.trim()" @click="reviewPreview">{{ t('我已核对更改','I reviewed the changes') }}</button>
             </template>
             <div class="ink-actions">
               <button :disabled="previewBlocked" @click="applyPreview('text')">{{ t('加入文字节点','Add text node') }}</button>

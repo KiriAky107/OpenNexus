@@ -1169,6 +1169,151 @@ it('keeps the pending save on a foreign status reply after a Canvas language cha
   expect(doc.content).toBe(board('saved'))
 })
 
+it.each(['import', 'configure', 'remove', 'invalid import', 'edit', 'configure failure'])(
+  'rechecks an edited handwriting preview on connection change (%s)', async action => {
+    const state: handwritingAi.AiState = {
+      profile: { endpoint: 'https://saved.example/v1', model: 'saved', protocol: 'openai_chat', vision: true },
+      credential_configured: false, native: true, tasks: [],
+    }
+    const native = vi.spyOn(handwritingAi, 'mobileAi').mockResolvedValueOnce(state)
+      .mockRejectedValue(Error('AI_PROFILE_INVALID'))
+    if (action === 'configure') native.mockResolvedValueOnce(state)
+    if (action === 'remove') native.mockResolvedValueOnce({ ...state, profile: null })
+    const analyze = vi.spyOn(handwritingAi, 'analyzeHandwriting').mockResolvedValue('suggestion')
+    try {
+      const { canvas, before, select, ink, back } = await recoverInkBoard()
+      await select('a')
+      await ink()
+      await flushPromises()
+      const form = canvas.get('.native-ai-fields')
+      // The user can paste a profile, generate a preview, then import the pasted text.
+      if (action.endsWith('import')) await form.get('textarea').setValue(action === 'import'
+        ? JSON.stringify({ schema: 1, profile: { ...state.profile, model: 'new' } }) : '{}')
+      await button('Generate preview').trigger('click')
+      await flushPromises()
+      const field = canvas.get<HTMLTextAreaElement>('.ink-preview textarea')
+      await field.setValue('校对内容')
+      if (action.endsWith('import')) await button('Import profile').trigger('click')
+      else if (action === 'edit') await form.get('input[type="url"]').setValue('https://changed.example/v1')
+      else await button(action === 'remove' ? 'Remove device connection' : 'Save on this device').trigger('click')
+      await flushPromises()
+      const add = () => canvas.get('.ink-preview').findAll('button').find(b => b.text() === 'Add text node')!
+      if (action !== 'invalid import') {
+        expect(add().attributes('disabled')).toBeDefined()
+        expect(back()).toBe(true)
+        await flushPromises()
+        await button('Keep editing').trigger('click')
+        await button('I reviewed the changes').trigger('click')
+      }
+      expect(field.element.value).toBe('校对内容')
+      expect(draft).toEqual(before)
+      expect(canvas.emitted('update:modelValue')).toBeUndefined()
+      await add().trigger('click')
+      const nodes = JSON.parse(String(canvas.props('modelValue'))).nodes
+      expect(nodes[0].text).toBe('recovered')
+      expect(nodes[2].text).toBe('校对内容')
+      expect(analyze).toHaveBeenCalledTimes(1)
+      expect(native.mock.calls.map(([r]) => r.action)).toEqual(action.startsWith('configure')
+        ? ['current', 'configure'] : action === 'remove' ? ['current', 'remove'] : ['current'])
+    } finally { native.mockRestore(); analyze.mockRestore() }
+  },
+)
+
+it.each(['configure', 'remove'])('prevents a stale handwriting preview during a pending connection change (%s)', async action => {
+  const state: handwritingAi.AiState = {
+    profile: { endpoint: 'https://saved.example/v1', model: 'saved', protocol: 'openai_chat', vision: true },
+    credential_configured: false, native: true, tasks: [],
+  }
+  let finish!: (result: handwritingAi.AiState) => void
+  const gate = new Promise<handwritingAi.AiState>(resolve => { finish = resolve })
+  const native = vi.spyOn(handwritingAi, 'mobileAi').mockResolvedValueOnce(state).mockResolvedValue(gate)
+  const analyze = vi.spyOn(handwritingAi, 'analyzeHandwriting').mockResolvedValue('original preview')
+  try {
+    const { canvas, before, select, ink } = await recoverInkBoard()
+    await select('a')
+    await ink()
+    await flushPromises()
+    await button('Generate preview').trigger('click')
+    await flushPromises()
+    expect(canvas.find('.ink-preview').exists()).toBe(true)
+    const write = button(action === 'remove' ? 'Remove device connection' : 'Save on this device')
+    const generate = button('Generate preview')
+    for (const control of [write, generate, write]) control.element.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushPromises()
+    expect(analyze).toHaveBeenCalledTimes(1)
+    expect(canvas.find('.ink-preview').exists()).toBe(false)
+    expect(generate.attributes('disabled')).toBeDefined()
+    finish(action === 'remove' ? { ...state, profile: null } : state)
+    await flushPromises()
+    expect(generate.attributes('disabled')).toBeUndefined()
+    expect(canvas.find('.ink-preview').exists()).toBe(false)
+    expect(native.mock.calls.map(([r]) => r.action)).toEqual(['current', action])
+    expect(draft).toEqual(before)
+  } finally { native.mockRestore(); analyze.mockRestore() }
+})
+
+it('keeps preview edits but rejects an old review during a pending connection change', async () => {
+  const state = { profile: null, credential_configured: false, native: true, tasks: [] }
+  let finish!: () => void
+  const gate = new Promise<void>(resolve => { finish = resolve })
+  const native = vi.spyOn(handwritingAi, 'mobileAi').mockResolvedValueOnce(state).mockResolvedValue(gate.then(() => state))
+  const analyze = vi.spyOn(handwritingAi, 'analyzeHandwriting').mockResolvedValue('original')
+  try {
+    const { canvas, before, select, ink } = await recoverInkBoard()
+    await select('a')
+    await ink()
+    await button('Generate preview').trigger('click')
+    await flushPromises()
+    const field = canvas.get<HTMLTextAreaElement>('.ink-preview textarea')
+    await field.setValue('first edit')
+    await canvas.get('.native-ai-fields input[type="url"]').setValue('https://changed.example/v1')
+    const old = button('I reviewed the changes')
+    await button('Save on this device').trigger('click')
+    expect(button('I reviewed the changes').attributes('disabled')).toBeDefined()
+    await field.setValue('second edit')
+    finish()
+    await flushPromises()
+    old.element.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushPromises()
+    expect(field.element.value).toBe('second edit')
+    expect(canvas.get('.ink-preview button[data-review]').attributes('disabled')).toBeUndefined()
+    expect(canvas.get('.ink-preview .ink-actions button').attributes('disabled')).toBeDefined()
+    expect(canvas.emitted('update:modelValue')).toBeUndefined()
+    expect(draft).toEqual(before)
+    expect(analyze).toHaveBeenCalledTimes(1)
+  } finally { native.mockRestore(); analyze.mockRestore() }
+})
+
+it('drops a late handwriting preview after reopening for a connection change', async () => {
+  let finish!: (text: string) => void
+  const gate = new Promise<string>(resolve => { finish = resolve })
+  const analyze = vi.spyOn(handwritingAi, 'analyzeHandwriting').mockResolvedValueOnce(gate).mockResolvedValue('new preview')
+  const native = vi.spyOn(handwritingAi, 'mobileAi').mockRejectedValue(Error('AI_PLATFORM_UNAVAILABLE'))
+  try {
+    const { canvas, before, select, ink, back } = await recoverInkBoard()
+    await select('a')
+    await ink()
+    await button('Generate preview').trigger('click')
+    await flushPromises()
+    expect(back()).toBe(true)
+    expect(analyze.mock.calls[0]![1].aborted).toBe(true)
+    expect(back()).toBe(true)
+    await flushPromises()
+    await ink()
+    await canvas.get('.native-ai-fields input[type="url"]').setValue('https://changed.example/v1')
+    await button('Generate preview').trigger('click')
+    await flushPromises()
+    const field = canvas.get<HTMLTextAreaElement>('.ink-preview textarea')
+    await field.setValue('edited new preview')
+    finish('late preview')
+    await flushPromises()
+    expect(field.element.value).toBe('edited new preview')
+    expect(canvas.emitted('update:modelValue')).toBeUndefined()
+    expect(analyze).toHaveBeenCalledTimes(2)
+    expect(draft).toEqual(before)
+  } finally { native.mockRestore(); analyze.mockRestore() }
+})
+
 it('lets a recovered Canvas keep the source while rewriting an empty handwriting preview', async () => {
   const analyze = vi.spyOn(handwritingAi, 'analyzeHandwriting').mockResolvedValue('suggestion')
   try {
