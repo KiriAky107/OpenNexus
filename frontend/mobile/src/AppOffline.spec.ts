@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { installTestDialogApi } from './dialogTestSupport'
 import App from './App.vue'
 import * as handwritingAi from './handwritingAi'
+import { emptyHandwriting, type Handwriting } from '../../src/features/editor/handwriting'
 import MobilePreview from './MobilePreview.vue'
 import type { Draft, DraftView, ImageIntent, MobileRequest, MutationIntent, NoteDocument, SaveIntent } from './types'
 
@@ -854,10 +855,11 @@ it.each(['pointerup', 'pointercancel', 'lostpointercapture', 'back', 'switch', '
   },
 )
 
-async function recoverInkBoard() {
+async function recoverInkBoard(existing?: Handwriting) {
   doc.path = draft.path = 'board.canvas'
   doc.content = board('saved')
   const recovered = JSON.parse(board('recovered'))
+  if (existing) recovered.nodes[0].opennexusHandwriting = existing
   recovered.nodes.push({ id: 'b', type: 'file', file: 'linked.md', x: 180, y: 0, width: 120, height: 100 })
   draft.content = JSON.stringify(recovered) + '\r\n'
   draft.generation = 2
@@ -1148,6 +1150,105 @@ it.each(['DISK_FULL', 'MOBILE_HOST_INTERRUPTED'])(
     expect(wrapper!.text()).toContain('Draft kept on this device')
   },
 )
+
+it.each(['save', 'cancel', 'same tick'])('retires old property inputs at handwriting checkout (%s)', async action => {
+  const { canvas, ink, back } = await recoverInkBoard()
+  const prior = await selectBoardText()
+  await ink()
+  if (action === 'cancel') {
+    expect(back()).toBe(true)
+    await flushPromises()
+  } else {
+    await canvas.get('.ink-dialog textarea').setValue('reviewed')
+    const saving = button('Save handwriting node').trigger('click')
+    if (action === 'same tick') await prior.setValue('stale before patch')
+    await saving
+  }
+  await prior.trigger('compositionstart')
+  await prior.setValue('stale after patch')
+  await prior.trigger('compositionend')
+  const expected = action === 'cancel' ? 'recovered' : 'reviewed'
+  expect(JSON.parse(String(canvas.props('modelValue'))).nodes[0].text).toBe(expected)
+  const live = canvas.get<HTMLTextAreaElement>('.canvas-properties textarea')
+  expect(live.element.value).toBe(expected)
+  await live.setValue('next edit')
+  expect(JSON.parse(String(canvas.props('modelValue'))).nodes[0].text).toBe('next edit')
+  await button('Undo').trigger('click')
+  expect(JSON.parse(String(canvas.props('modelValue'))).nodes[0].text).toBe(expected)
+})
+
+it.each(['save', 'close'])('ignores the previous panel during same-tick handwriting checkout (%s)', async action => {
+  const { canvas, select, ink, back } = await recoverInkBoard()
+  await select('a')
+  await ink()
+  const old = action === 'save' ? button('Save handwriting node') : canvas.get('.ink-dialog header button')
+  expect(back()).toBe(true)
+  const reopening = ink()
+  await old.trigger('click')
+  await reopening
+  expect(canvas.find('.ink-dialog').exists()).toBe(true)
+  expect(canvas.emitted('update:modelValue')).toBeUndefined()
+  await canvas.get('.ink-dialog textarea').setValue('fresh')
+  await button('Save handwriting node').trigger('click')
+  expect(JSON.parse(String(canvas.props('modelValue'))).nodes[0].text).toBe('fresh')
+})
+
+it.each(['same', 'other'])('preserves a handwriting checkout with reused node IDs after undo and redo (%s)', async target => {
+  const other = { ...doc, file_id: 'file-b', path: 'other.canvas', content: board('other') }
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    if (request.kind === 'list_notes') return { items: [clone(doc), other], total: 2, directories: [], unsearched_large_notes: 0 }
+    if (request.kind === 'open_note' && request.file_id === other.file_id) {
+      return { ...snapshot(), current: other, draft: { ...draft, id: 'other', file_id: other.file_id, path: other.path,
+        content: other.content, edit_session: 'other-lease', base_hash: other.hash, generation: 0, saved_generation: 0 } }
+    }
+    return api(request)
+  })
+  const existing = emptyHandwriting()
+  existing.strokes.push({ id: 'original', color: '#123456', width: 3, points: [{ x: 18, y: 50, pressure: .4 }] })
+  const { before, canvas, select, ink } = await recoverInkBoard(existing)
+  await select('a')
+  await ink()
+  const surface = canvas.get<HTMLElement>('.ink-surface').element
+  vi.spyOn(surface, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 480, 320))
+  for (const type of ['pointerdown', 'pointerup']) {
+    const event = new Event(type, { bubbles: true, cancelable: true })
+    Object.assign(event, { pointerId: 1, pointerType: 'pen', button: 0, clientX: 30, clientY: 50, pressure: .5 })
+    surface.dispatchEvent(event)
+  }
+  const text = canvas.get('.ink-dialog textarea')
+  const save = button('Save handwriting node')
+  await text.setValue('reviewed')
+  await save.trigger('click')
+  const edited = String(canvas.props('modelValue'))
+  expect(JSON.parse(edited).nodes[0]).toMatchObject({ id: 'a', text: 'reviewed',
+    opennexusHandwriting: { mode: 'ink', strokes: [
+      existing.strokes[0], { points: [{ x: 60, y: 100, pressure: .5 }] },
+    ] }, vendor: { label: 'recovered' } })
+  const prior = canvas.get('.canvas-properties textarea')
+  await button('Undo').trigger('click')
+  expect(canvas.props('modelValue')).toBe(before.content)
+  const undone = await selectBoardText()
+  await button('Redo').trigger('click')
+  await undone.setValue('obsolete')
+  expect(canvas.props('modelValue')).toBe(edited)
+  expect(canvas.get('[data-node="a"]').classes()).toContain('selected')
+  expect(canvas.get('.canvas-properties textarea').element).toHaveProperty('value', 'reviewed')
+  await wrapper!.get('.tree-node[aria-label="' + (target === 'same' ? doc.path : other.path) + '"]').trigger('click')
+  await flushPromises()
+  expect(draft).toEqual({ ...before, generation: before.generation + 3, content: edited })
+  const fresh = wrapper!.getComponent({ name: 'MobileCanvas' })
+  expect(fresh.get('[data-node="a"]').classes()).not.toContain('selected')
+  expect(fresh.find('.canvas-properties').exists()).toBe(false)
+  const current = await selectBoardText()
+  await prior.setValue('old control')
+  await text.setValue('old handwriting')
+  await save.trigger('click')
+  expect(current.element.value).toBe(target === 'same' ? 'reviewed' : 'other')
+  expect(fresh.props('modelValue')).toBe(target === 'same' ? edited : other.content)
+  expect(fresh.emitted('update:modelValue')).toBeUndefined()
+  expect(doc.content).toBe(board('saved'))
+  expect(host.mobileRequest.mock.calls.some(([r]) => r.kind.endsWith('_save'))).toBe(false)
+})
 
 it('keeps recovered Canvas handwriting separate from background edits and undo', async () => {
   const { before, canvas, select, ink, back } = await recoverInkBoard()

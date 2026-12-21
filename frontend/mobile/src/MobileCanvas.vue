@@ -21,8 +21,31 @@ import type { Language } from './locale'
 
 const props = defineProps<{ modelValue: string; language: Language; readOnly?: boolean; imageImportBlocked?: boolean }>()
 const emit = defineEmits<{ 'update:modelValue': [source: string]; error: [code: string]; compositionStart: []; compositionEnd: []; link: [href: string]; image: []; markdown: [text:string]; validation: [pending: boolean] }>()
-const handwriting = ref<{ id?: string; source: string; ink: Handwriting; text: string }>()
+interface HandwritingEdit { id?: string; source: string; ink: Handwriting; text: string }
+const handwriting = ref<HandwritingEdit & {
+  key: symbol
+  events: { close: () => void; apply: (proposal: HandwritingProposal) => void }
+}>()
 const handwritingPanel = ref<InstanceType<typeof MobileHandwritingAi>>()
+
+function closeHandwriting() {
+  // The selected ID can stay the same even when the text and ink change.
+  // Retire the old fields before the inspector accepts input again.
+  if (panel.value) retireProperties()
+  handwriting.value = undefined
+}
+
+function showHandwriting(edit: HandwritingEdit) {
+  // A close and reopen can share a render. Bind both events to this opening.
+  const key = Symbol()
+  handwriting.value = {
+    ...edit, key,
+    events: {
+      close() { if (!disposed && handwriting.value?.key === key) closeHandwriting() },
+      apply(proposal: HandwritingProposal) { if (!disposed && handwriting.value?.key === key) applyHandwriting(proposal) },
+    },
+  }
+}
 
 let handwritingRead: symbol | undefined
 async function openHandwriting(node?: CanvasNode) {
@@ -45,7 +68,7 @@ async function openHandwriting(node?: CanvasNode) {
       requireLinkTarget(doc, path)
       if (doc.content.length > 32000) throw Error('HANDWRITING_NOTE_TOO_LARGE')
       localError.value = ''
-      handwriting.value = { source, ink: emptyHandwriting('text'), text: doc.content }
+      showHandwriting({ source, ink: emptyHandwriting('text'), text: doc.content })
     } catch {
       if (current()) localError.value = copy.value.invalidValue
     } finally {
@@ -54,7 +77,7 @@ async function openHandwriting(node?: CanvasNode) {
     return
   }
   const text = node?.type === 'text' ? node.text ?? '' : ''
-  handwriting.value = { id: node?.type === 'text' ? node.id : undefined, source, ink: handwritingOf(node) ?? emptyHandwriting(text ? 'text' : 'ink'), text }
+  showHandwriting({ id: node?.type === 'text' ? node.id : undefined, source, ink: handwritingOf(node) ?? emptyHandwriting(text ? 'text' : 'ink'), text })
 }
 function applyHandwriting(proposal: HandwritingProposal) {
   const state = handwriting.value
@@ -65,7 +88,7 @@ function applyHandwriting(proposal: HandwritingProposal) {
     result = applyHandwritingProposal(model!, state.source, state.id, point, proposal)
   }, 'handwriting')
   if (!result) return
-  handwriting.value = undefined
+  closeHandwriting()
   edgeId.value = ''
   selected.value = result.id ? [result.id] : []
   if (result.markdown) emit('markdown', result.markdown)
@@ -595,7 +618,8 @@ defineExpose({ undo, redo, cancel, canInsertImage, source: () => model?.source ?
       <p v-if="feedback" role="alert">{{ feedback }} <button v-if="invalidFields.size" :key="discardRevision" :data-review="discardRevision" class="quiet" :disabled="readOnly || composing" @click="discardFields">{{ copy.discardFields }}</button></p>
       <CanvasScene ref="scene" :inert="!!handwriting" :nodes="visibleNodes" :node-lookup="sceneNodeLookup" :node-count="nodes.length" :edges="edges" :order="sceneOrder" :pan="{x:view.x,y:view.y}" :zoom="view.zoom" :selected="selected" :selected-edge="edgeId" :previews="scenePreviews" :read-only="Boolean(readOnly)" :label="copy.canvas" :empty-label="copy.empty" touch
         @edit-handwriting="openHandwriting" @pointerdown="down" @pointermove="move" @pointerup="up" @pointercancel="cancel" @lostpointercapture="lost" @node-pointer="down" @resize-pointer="down" @edge-pointer="down" @locate="keyboardSelect" @open="requestOpen" @select-edge="selectEdge" @image-error="imageError" />
-      <MobileHandwritingAi v-if="handwriting" ref="handwritingPanel" :ink="handwriting.ink" :text="handwriting.text" :language="language" :read-only="readOnly || composing" @close="handwriting=undefined" @apply="applyHandwriting"/>
+      <MobileHandwritingAi v-if="handwriting" :key="handwriting.key" ref="handwritingPanel" :ink="handwriting.ink" :text="handwriting.text"
+        :language="language" :read-only="readOnly || composing" v-on="handwriting.events" />
       <CanvasInspector v-if="panel" :inert="!!handwriting" class="canvas-properties" :nodes="nodes" :edges="model?.document.edges ?? []" :selected="selected" :blocked="propertyEditPending || !!addType" :language="language" touch @close="closeProperties" @locate="locateNode" @select-edge="selectEdge">
         <template #hint>{{ copy.hint }}</template>
         <CanvasProperties ref="propertyForm" :key="propertyRevision" :data-property-revision="propertyRevision"
