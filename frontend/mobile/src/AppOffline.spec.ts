@@ -1287,7 +1287,9 @@ it('keeps preview edits but rejects an old review during a pending connection ch
 it('drops a late handwriting preview after reopening for a connection change', async () => {
   let finish!: (text: string) => void
   const gate = new Promise<string>(resolve => { finish = resolve })
-  const analyze = vi.spyOn(handwritingAi, 'analyzeHandwriting').mockResolvedValueOnce(gate).mockResolvedValue('new preview')
+  const analyze = vi.spyOn(handwritingAi, 'analyzeHandwriting')
+    .mockImplementationOnce(() => gate)
+    .mockResolvedValue('new preview')
   const native = vi.spyOn(handwritingAi, 'mobileAi').mockRejectedValue(Error('AI_PLATFORM_UNAVAILABLE'))
   try {
     const { canvas, before, select, ink, back } = await recoverInkBoard()
