@@ -1471,6 +1471,109 @@ it.each(['wrong operation', 'missing operation', 'prepared', 'committed', 'late 
   },
 )
 
+it.each(['unknown', 'no response', 'already exists', 'ok'])(
+  'keeps a handwriting rescue copy separate from a missing original (%s)', async scenario => {
+    present = false
+    const { canvas, content } = await applyReviewedInk(true)
+    const stored = clone(draft)
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind !== 'create_draft') return api(request)
+      if (scenario === 'unknown') throw Error('DATABASE_ERROR')
+      if (scenario === 'no response') return undefined
+      if (scenario === 'already exists') throw Error('DRAFT_PATH_IN_USE')
+      return { ...snapshot(), current_error: null, draft: { id: 'new', edit_session: 'fresh',
+        file_id: null, path: request.path, content: request.content, base_hash: '', generation: 1, saved_generation: 0 } }
+    })
+    await wrapper!.get('.save-target-feedback button').trigger('click')
+    await wrapper!.get('.mobile-dialog input').setValue('New')
+    const form = wrapper!.get('.mobile-dialog form')
+    await form.trigger('submit'); await flushPromises()
+    if (scenario === 'ok') {
+      expect(wrapper!.get('.titlebar .file-name').text()).toBe('New.canvas')
+      expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(content)
+    } else {
+      if (scenario === 'already exists') expect(button('Create and edit').attributes('disabled')).toBeUndefined()
+      else {
+        await form.trigger('submit'); await flushPromises()
+        expect(wrapper!.get('.mobile-dialog [role="alert"]').text()).toContain('New.canvas')
+      }
+      await wrapper!.get('.mobile-dialog .button-row button[type="button"]').trigger('click')
+      expect(canvas.props('modelValue')).toBe(content)
+      expect(wrapper!.get('.save-target-feedback').text()).toContain('no longer available')
+    }
+    expect(draft).toMatchObject({ id: stored.id, content, path: stored.path })
+    const requests = host.mobileRequest.mock.calls.map(([r]) => r)
+    expect(requests.filter(r => r.kind === 'create_draft')).toEqual([{ kind: 'create_draft', path: 'New.canvas', content }])
+    expect(requests.some(r => r.kind.endsWith('_save'))).toBe(false)
+    expect(doc.content).toBe(board('saved'))
+  },
+)
+
+it.each(['lost receipt', 'wrong path', 'late field', 'late path', 'during flush', 'late input', 'double submit', 'disk full'])(
+  'guards the handwriting rescue copy (%s)', async scenario => {
+    const { before, canvas, content } = await applyReviewedInk(true)
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let copying = false
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'apply_save') throw Error('MOBILE_HOST_INTERRUPTED')
+      if (request.kind === 'persist_draft' && copying) {
+        if (scenario === 'during flush') await gate
+        throw Error('DRAFT_SESSION_CHANGED')
+      }
+      if (request.kind !== 'create_draft') return api(request)
+      await gate
+      if (scenario === 'lost receipt') throw Error('MOBILE_HOST_INTERRUPTED')
+      if (scenario === 'disk full') throw Error('DISK_FULL')
+      return { ...snapshot(), current: null, pending_save: null,
+        draft: { id: 'rescued', edit_session: 'fresh', file_id: null, base_hash: '',
+          path: scenario === 'wrong path' ? 'other.canvas' : request.path,
+          content: request.content, generation: 1, saved_generation: 0 } }
+    })
+    await button('Save').trigger('click'); await flushPromises()
+    const original = clone(pending)
+    expect(original?.operation_id).toBe('original-native-save')
+    copying = true
+    await (await selectBoardText()).setValue('edited after save')
+    const latest = String(canvas.props('modelValue'))
+    expect(JSON.parse(latest).nodes[0].opennexusHandwriting).toEqual(JSON.parse(content).nodes[0].opennexusHandwriting)
+    await wrapper!.get('.file-actions summary').trigger('click')
+    await button('Keep as a new note').trigger('click')
+    const input = wrapper!.get('.mobile-dialog input'), form = wrapper!.get('.mobile-dialog form')
+    await input.setValue('Folder//./Recovered')
+    await form.trigger('submit'); await flushPromises()
+    await form.trigger('submit')
+    if (scenario === 'late field' || scenario === 'during flush') canvas.vm.$emit('validation', true)
+    if (scenario === 'late path') (input.element as HTMLInputElement).value = 'different'
+    const retained = scenario === 'late input' ? latest.replace('edited after save', 'latest text') : latest
+    if (scenario === 'late input') canvas.vm.$emit('update:modelValue', retained)
+    release(); await flushPromises()
+    if (scenario === 'double submit') {
+      expect(wrapper!.get('.titlebar .file-name').text()).toContain('Recovered.canvas')
+      expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(latest)
+    } else {
+      expect(wrapper!.get('.titlebar .file-name').text()).toContain(before.path.split('/').at(-1))
+      expect(wrapper!.text()).toContain('original-native-save')
+      expect(canvas.props('modelValue')).toBe(retained)
+      const alert = wrapper!.get('.mobile-dialog [role="alert"]')
+      expect(alert.text()).not.toBe('')
+      if (scenario === 'lost receipt' || scenario === 'wrong path') {
+        await form.trigger('submit'); await flushPromises()
+        expect(alert.text()).toContain('Recover drafts')
+        expect(alert.text()).toContain('Folder/Recovered.canvas')
+        expect(button('Create and edit').attributes('disabled')).toBeDefined()
+      }
+      if (scenario === 'disk full') expect(button('Create and edit').attributes('disabled')).toBeUndefined()
+    }
+    const requests = host.mobileRequest.mock.calls.map(([r]) => r)
+    expect(requests.filter(r => r.kind === 'create_draft')).toEqual(scenario === 'during flush' ? [] :
+      [{ kind: 'create_draft', path: 'Folder/Recovered.canvas', content: latest }])
+    expect(requests.filter(r => r.kind.endsWith('_save')).map(r => r.kind)).toEqual(['prepare_save', 'apply_save'])
+    expect(pending).toEqual(original)
+    expect(doc.content).toBe(board('saved'))
+  },
+)
+
 it.each(['retry', 'cancel', 'status', 'persist', 'missing', 'verified', 'copy', 'copy failed'])(
   'protects a handwriting save after a disputed checkout (%s)', async scenario => {
     const { before, canvas, content } = await applyReviewedInk(true)

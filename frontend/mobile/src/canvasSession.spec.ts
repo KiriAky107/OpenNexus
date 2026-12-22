@@ -522,6 +522,34 @@ it('guards Canvas receipt refresh across repeated status failures and a newer dr
   } finally { session.dispose() }
 })
 
+it.each(['same', 'different'])('ignores a reentrant rescue copy while waiting for a receipt (%s path)', async target => {
+  const calls: MobileRequest[] = []
+  let release!: () => void, started!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const sent = new Promise<void>(resolve => { started = resolve })
+  const session = createNoteSession((async (request: MobileRequest) => {
+    calls.push(request)
+    if (request.kind === 'open_draft') return pendingView
+    if (request.kind === 'create_draft') {
+      started()
+      await gate
+      throw Error('MOBILE_HOST_INTERRUPTED')
+    }
+    throw Error('Unexpected ' + request.kind)
+  }) as NativeRequest)
+  try {
+    await session.openDraft('board')
+    const firstCopy = session.copy('copy.canvas')
+    await sent
+    const second = session.copy(target === 'same' ? 'copy.canvas' : 'other.canvas')
+    release()
+    const results = await Promise.allSettled([firstCopy, second])
+    expect(results[0].status).toBe('rejected')
+    expect(calls.map(r => r.kind)).toEqual(['open_draft', 'create_draft'])
+    expect(session.state).toMatchObject({ content: first, pendingSave: original, loading: false, error: 'MOBILE_HOST_INTERRUPTED' })
+  } finally { release(); session.dispose() }
+})
+
 it.each(['content', 'id', 'edit_session', 'path', 'file_id', 'pending_save', 'ok'])(
   'keeps the Canvas save boundary until an exact new copy receipt (%s)', async field => {
     const calls: MobileRequest[] = []

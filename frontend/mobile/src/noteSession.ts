@@ -299,7 +299,8 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       throw Error('MOBILE_SAVE_NOT_CONFIRMED')
     }
   }
-  async function open(target: Checkout, review?: DraftReview, rescueCopy = false) {
+  async function open(target: Checkout, review?: DraftReview, rescueCopy?: { unconfirmed?: () => void }) {
+    let copySent = false
     const request = ++navigation, previous = capture(), owner = feedback
     const currentRequest = () => !disposed && request === navigation && (!review || review.active())
     state.loading = true
@@ -318,6 +319,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
           || (target.kind === 'open_draft' && target.draft_id === previous?.id))) {
           state.saveReviewNeedsCheck = true
         }
+        copySent = Boolean(rescueCopy)
         return rpc<DraftView>({ ...target })
       })
       if (currentRequest()) {
@@ -327,8 +329,11 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         requireCheckout(target, view, previous)
         if (target.kind !== 'create_draft') requireReopenedDraft(previous, view)
         applyView(view)
-      }
+      } else if (copySent) rescueCopy?.unconfirmed?.()
     } catch (error) {
+      // A native draft may exist even if its receipt was lost or failed validation.
+      if (copySent && !['FILE_ALREADY_EXISTS', 'DRAFT_PATH_IN_USE', 'MOBILE_NOTE_PATH_INVALID',
+        'MOBILE_DRAFT_INVALID', 'UNSAFE_PATH', 'DISK_FULL'].includes(errorCode(error))) rescueCopy?.unconfirmed?.()
       if (currentRequest() && (feedback === owner || !state.error)) reportError(errorCode(error))
       throw error
     } finally { if (!disposed && request === navigation) state.loading = false }
@@ -582,13 +587,14 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       })
     }
   }
-  async function copy(path: string, active?: () => boolean) {
+  async function copy(path: string, active?: () => boolean, unconfirmed?: () => void) {
+    if (disposed || state.loading) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
     const c = capture(); if (!c) return
     if (state.composing) throw new Error('INPUT_COMPOSITION_ACTIVE')
     const content = /\.canvas$/i.test(c.path)
       ? c.content
       : rebaseImportedImages(c.content, c.path, path) ?? c.content
-    await open({ kind: 'create_draft', path, content }, active && { active }, true)
+    await open({ kind: 'create_draft', path, content }, active && { active }, { unconfirmed })
   }
   function dispose() { disposed = true; navigation++; epoch.value++; stopTimer() }
   return {

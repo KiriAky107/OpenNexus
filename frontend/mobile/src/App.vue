@@ -153,7 +153,7 @@ const pendingSaveError = computed(() => session.state.pendingSave?.error)
 const displayError = (code: string) => errorText(code, language.value)
 const number = (value: number) => new Intl.NumberFormat(language.value).format(value)
 
-interface PathDialog { content?: string; kind: 'path'; owner: number; generation: number; action: 'create' | 'copy' | 'rename'; path: string; format: 'markdown' | 'canvas'; doc: NoteDocument | null; busy: boolean; error: string }
+interface PathDialog { unconfirmedCopy?: string; content?: string; kind: 'path'; owner: number; generation: number; action: 'create' | 'copy' | 'rename'; path: string; format: 'markdown' | 'canvas'; doc: NoteDocument | null; busy: boolean; error: string }
 interface MutationDialog { kind: 'mutation'; snapshotOnly?: boolean; owner: number; generation: number; intent: MutationIntent; doc: NoteDocument | null; busy: boolean; error: string }
 interface DiscardDialog { kind: 'discard'; confirm: (active: () => boolean) => Promise<void>; busy: boolean; error: string }
 interface LinkDialog { kind: 'link'; owner: number; generation: number; href: string; path: string | null; busy: boolean; error: string }
@@ -532,7 +532,7 @@ async function reviewFile(action: 'rename' | 'delete') {
 }
 async function submitPath() {
   const active = dialog.value
-  if (disposed || !active || active.kind !== 'path' || !active.path.trim() || active.busy
+  if (disposed || !active || active.kind !== 'path' || !active.path.trim() || active.busy || active.unconfirmedCopy
     || navigationBusy.value || actionBusy.value || session.state.loading) return
   // During IME composition the displayed path can already differ from the last committed v-model value.
   if (pathComposing.value || pathInput.value?.value !== active.path) return
@@ -542,9 +542,19 @@ async function submitPath() {
     if (active.owner !== documentKey() || active.generation !== session.state.generation
       || canvasFieldsPending.value) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
     if (active.action !== 'rename') {
-      const current = () => !disposed && dialog.value === active
+      const input = pathInput.value, reviewed = active.path
+      const current = () => {
+        if (disposed || dialog.value !== active) return false
+        // A render may restore the input value before submitPath resumes.
+        if (canvasFieldsPending.value || pathComposing.value || active.path !== reviewed
+          || pathInput.value !== input || input?.value !== reviewed) active.error = 'MOBILE_EDITOR_CONTENT_CHANGED'
+        return !active.error
+      }
       if (active.action === 'create') await session.create(path, active.content, current)
-      else await session.copy(path, current)
+      else await session.copy(path, current, () => {
+        if (!disposed && dialog.value === active) active.unconfirmedCopy = path
+      })
+      if (active.error || active.unconfirmedCopy) return
     } else {
       const doc = active.doc
       if (!doc) throw new Error('FILE_NOT_FOUND')
@@ -911,13 +921,17 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
         <label class="language dialog-language"><span class="sr-only">{{ copy.language }}</span><select v-model="language" :aria-label="copy.language"><option value="zh-CN">中文</option><option value="en">English</option></select></label><details class="theme-choice"><summary>{{ copy.theme }}</summary><ThemeChoices v-model="themeChoice" :resolved="resolvedTheme" :label="copy.theme" /></details>
         <form v-if="dialog.kind === 'path'" @submit.prevent="submitPath">
           <h2 id="dialog-title">{{ dialog.action === 'create' ? (dialog.format === 'canvas' ? canvasCopy.newCanvas : copy.createTitle) : dialog.action === 'copy' ? copy.copyTitle : copy.renameTitle }}</h2>
-          <label>{{ copy.path }}<input ref="pathInput" v-model="dialog.path" :disabled="dialog.busy"
+          <label>{{ copy.path }}<input ref="pathInput" v-model="dialog.path" :disabled="dialog.busy || Boolean(dialog.unconfirmedCopy)"
             @compositionstart="setPathComposition($event, true)" @compositionend="setPathComposition($event, false)"
             @change="setPathComposition($event, false)" :aria-label="copy.path" autocomplete="off" autocapitalize="off" /></label>
           <p>{{ dialog.format === 'canvas' ? (language === 'zh-CN' ? '使用相对路径，例如 画布/想法.canvas。未填写 .canvas 时会自动添加。' : 'Use a relative path such as Canvas/ideas.canvas. The .canvas extension is added when omitted.') : copy.pathHelp }}</p><p v-if="dialog.action !== 'rename'">{{ copy.draftHelp }}</p>
           <details v-if="dialog.doc"><summary>{{ copy.currentVersion }}</summary><pre>{{ dialog.doc.content }}</pre></details>
-          <p v-if="dialog.error" role="alert">{{ displayError(dialog.error) }}</p>
-          <div class="button-row"><button type="button" class="quiet" :disabled="dialog.busy" @click="cancelDialog">{{ copy.cancel }}</button><button :disabled="dialog.busy || pathComposing || !dialog.path.trim() || (dialog.action === 'rename' && needsFileCheck)">{{ dialog.action === 'rename' ? copy.review : copy.create }}</button></div>
+          <p v-if="dialog.unconfirmedCopy" role="alert">
+            {{ t('无法确认副本是否已创建。当前输入已保留，请在“恢复草稿”中核对路径。', 'Could not confirm the copy. Current input was kept. Check this path in Recover drafts.') }}
+            <code>{{ dialog.unconfirmedCopy }}</code>
+          </p>
+          <p v-else-if="dialog.error" role="alert">{{ displayError(dialog.error) }}</p>
+          <div class="button-row"><button type="button" class="quiet" :disabled="dialog.busy" @click="cancelDialog">{{ copy.cancel }}</button><button :disabled="dialog.busy || Boolean(dialog.unconfirmedCopy) || pathComposing || !dialog.path.trim() || (dialog.action === 'rename' && needsFileCheck)">{{ dialog.action === 'rename' ? copy.review : copy.create }}</button></div>
         </form>
         <template v-else-if="dialog.kind === 'mutation'">
           <h2 id="dialog-title">{{ dialog.intent.kind === 'delete' ? copy.deleteTitle : copy.renameTitle }}</h2>
