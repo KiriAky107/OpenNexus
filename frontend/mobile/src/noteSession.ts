@@ -587,14 +587,14 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       })
     }
   }
-  async function copy(path: string, active?: () => boolean, unconfirmed?: () => void) {
+  async function copy(path: string, active?: () => boolean, unconfirmed?: (content: string) => void) {
     if (disposed || state.loading) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
     const c = capture(); if (!c) return
     if (state.composing) throw new Error('INPUT_COMPOSITION_ACTIVE')
     const content = /\.canvas$/i.test(c.path)
       ? c.content
       : rebaseImportedImages(c.content, c.path, path) ?? c.content
-    await open({ kind: 'create_draft', path, content }, active && { active }, { unconfirmed })
+    await open({ kind: 'create_draft', path, content }, active && { active }, { unconfirmed: () => unconfirmed?.(content) })
   }
   function dispose() { disposed = true; navigation++; epoch.value++; stopTimer() }
   return {

@@ -268,6 +268,43 @@ impl DraftStore {
         Ok(DraftPage { items, total })
     }
 
+    /// Check a possible lost create without checkout or observation of pending operations.
+    /// A match describes the current draft only, not which request created it.
+    pub fn matching_copy_hash(
+        &self,
+        ws: &Workspace,
+        source_draft_id: &str,
+        path: &str,
+        expected: &str,
+    ) -> Result<Option<String>> {
+        Self::validate_path(ws, path)?;
+        if source_draft_id.trim().is_empty()
+            || source_draft_id.len() > 128
+            || expected.len() != 64
+            || !expected.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(HostError::new("INVALID_OPERATION"));
+        }
+        let limit =
+            document_limit(path).ok_or_else(|| HostError::new("MOBILE_NOTE_PATH_INVALID"))?;
+        let content: Option<String> = self
+            .db
+            .query_row(
+                "SELECT content FROM drafts
+                 WHERE path=?1 AND id<>?2 AND file_id IS NULL AND base_hash=''
+                   AND generation=1 AND saved_generation=0
+                   AND length(CAST(content AS BLOB))<=?3
+                   AND NOT EXISTS (SELECT 1 FROM save_intents WHERE draft_id=drafts.id AND state='prepared')
+                   AND NOT EXISTS (SELECT 1 FROM image_intents WHERE draft_id=drafts.id AND state='prepared')",
+                params![path, source_draft_id, limit as i64],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(content
+            .map(|text| hash(text.as_bytes()))
+            .filter(|actual| actual == expected))
+    }
+
     pub fn create(&self, ws: &Workspace, path: &str) -> Result<Draft> {
         self.create_with_content(
             ws,

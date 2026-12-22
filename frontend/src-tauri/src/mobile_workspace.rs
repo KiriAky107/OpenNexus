@@ -45,6 +45,11 @@ pub enum MobileRequest {
     DraftStatus {
         draft_id: String,
     },
+    CheckDraftCopy {
+        source_draft_id: String,
+        path: String,
+        expected: String,
+    },
     ReadNote {
         file_id: String,
     },
@@ -347,6 +352,23 @@ impl MobileWorkspace {
             }
             OpenDraft { draft_id } => value(self.draft_view(&draft_id, true)?),
             DraftStatus { draft_id } => value(self.draft_view(&draft_id, false)?),
+            CheckDraftCopy {
+                source_draft_id,
+                path,
+                expected,
+            } => {
+                let matching_hash = self.drafts.matching_copy_hash(
+                    &self.workspace,
+                    &source_draft_id,
+                    &path,
+                    &expected,
+                )?;
+                Ok(json!({
+                    "source_draft_id": source_draft_id,
+                    "path": path,
+                    "matching_hash": matching_hash
+                }))
+            }
             CreateDraft { path, content } => {
                 let draft = self.drafts.create_with_content(
                     &self.workspace,
@@ -915,6 +937,62 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn check_copy_reads_exact_unsaved_content_without_checkout_or_replay() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut engine = MobileWorkspace::open(temp.path()).unwrap();
+        let path = "ideas/副本.canvas";
+        let body = "{\"nodes\":[],\"edges\":[]}\r\n";
+        let digest = crate::workspace::hash(body.as_bytes());
+        let request = |source: &str, target: &str, expected: &str| {
+            serde_json::from_value::<MobileRequest>(json!({
+                "kind": "check_draft_copy", "source_draft_id": source,
+                "path": target, "expected": expected
+            }))
+            .unwrap()
+        };
+        let check = || request("source", path, &digest);
+        assert!(engine.dispatch(check()).unwrap()["matching_hash"].is_null());
+        let copy = engine
+            .drafts
+            .create_with_content(&engine.workspace, path, body)
+            .unwrap();
+        let original = json!({"source_draft_id":"source","path":path,"matching_hash":digest});
+        assert_eq!(engine.dispatch(check()).unwrap(), original);
+        let different = crate::workspace::hash(body.trim_end().as_bytes());
+        for query in [
+            request(&copy.id, path, &digest),
+            request("source", "other.canvas", &digest),
+            request("source", path, &different),
+        ] {
+            assert!(engine.dispatch(query).unwrap()["matching_hash"].is_null());
+        }
+        assert!(engine
+            .dispatch(request("source", "../bad.md", &digest))
+            .is_err());
+        assert!(engine.dispatch(request("", path, &digest)).is_err());
+        assert!(engine.dispatch(request("source", path, "bad")).is_err());
+        assert_eq!(engine.drafts.get(&copy.id).unwrap(), copy);
+        let intent = engine
+            .drafts
+            .prepare_save(&engine.workspace, &copy.id, &copy.edit_session, 1)
+            .unwrap();
+        assert!(engine.dispatch(check()).unwrap()["matching_hash"].is_null());
+        assert_eq!(engine.drafts.pending(&copy.id).unwrap(), Some(intent));
+        assert_eq!(engine.drafts.get(&copy.id).unwrap(), copy);
+        assert!(!engine.workspace.resolve(path).unwrap().exists());
+
+        let edited = engine.drafts.create(&engine.workspace, "copy.md").unwrap();
+        engine
+            .drafts
+            .persist(&edited.id, &edited.edit_session, 2, body)
+            .unwrap();
+        let reply = engine
+            .dispatch(request("source", "copy.md", &digest))
+            .unwrap();
+        assert!(reply["matching_hash"].is_null());
     }
 
     #[test]

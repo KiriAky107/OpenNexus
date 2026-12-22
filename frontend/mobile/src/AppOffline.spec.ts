@@ -4,6 +4,7 @@ import { EditorView } from '@codemirror/view'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { installTestDialogApi } from './dialogTestSupport'
 import App from './App.vue'
+import { contentHash } from './mutationReceipt'
 import * as handwritingAi from './handwritingAi'
 import { emptyHandwriting, type Handwriting } from '../../src/features/editor/handwriting'
 import MobilePreview from './MobilePreview.vue'
@@ -1468,6 +1469,107 @@ it.each(['wrong operation', 'missing operation', 'prepared', 'committed', 'late 
       { kind: 'prepare_save', draft_id: before.id, edit_session: before.edit_session, generation: 3 },
       { kind: 'apply_save', operation_id: 'original-native-save' },
     ])
+  },
+)
+
+it('checks a local copy using the rebased Markdown bytes even when the original cannot be flushed', async () => {
+  const original = '![image](' + imagePath + ')'
+  draft = { ...draft, content: original, generation: 1 }
+  present = false
+  await start()
+  await wrapper!.get('button[title="Recover drafts"]').trigger('click'); await flushPromises()
+  await wrapper!.get('.notes-page .note-row').trigger('click'); await flushPromises()
+  const editor = EditorView.findFromDOM(wrapper!.get('.cm-editor').element as HTMLElement)!
+  editor.dispatch({ changes: { from: editor.state.doc.length, insert: ' 新输入' } })
+  const copied = '![image](../' + imagePath + ') 新输入'
+  const expected = await contentHash(copied)
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    if (request.kind === 'persist_draft') throw Error('DRAFT_NOT_FOUND')
+    if (request.kind === 'create_draft') throw Error('MOBILE_HOST_INTERRUPTED')
+    if (request.kind === 'check_draft_copy') return { source_draft_id: draft.id, path: 'New/Copy.md', matching_hash: expected }
+    throw Error('Unexpected ' + request.kind)
+  })
+  await wrapper!.get('.save-target-feedback button').trigger('click')
+  await wrapper!.get('.mobile-dialog input').setValue('New/Copy')
+  await button('Create and edit').trigger('click'); await flushPromises()
+  const startCheck = host.mobileRequest.mock.calls.length
+  await button('Check local copy').trigger('click')
+  await vi.waitFor(() => expect(wrapper!.text()).toContain('matching local draft'))
+  expect(host.mobileRequest.mock.calls.slice(startCheck).map(([r]) => r)).toEqual([
+    { kind: 'check_draft_copy', source_draft_id: draft.id, path: 'New/Copy.md', expected },
+  ])
+  expect(editor.state.doc.toString()).toBe(original + ' 新输入')
+  expect(draft.content).toBe(original)
+})
+
+it.each(['match', 'no match', 'wrong digest', 'wrong path', 'wrong source', 'missing reply', 'interrupted', 'late edit', 'late field', 'closed', 'retry'])(
+  'checks a local copy in place after losing the handwriting session (%s)', async scenario => {
+    const { before, canvas } = await applyReviewedInk(true)
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let reads = 0
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'apply_save' || request.kind === 'create_draft') throw Error('MOBILE_HOST_INTERRUPTED')
+      if (request.kind === 'persist_draft' && request.generation > 3) throw Error('DRAFT_SESSION_CHANGED')
+      if (request.kind !== 'check_draft_copy') return api(request)
+      reads++
+      await gate
+      if (scenario === 'interrupted' || (scenario === 'retry' && reads === 1)) throw Error('MOBILE_HOST_INTERRUPTED')
+      if (scenario === 'missing reply') return null
+      return {
+        path: scenario === 'wrong path' ? 'unrelated.canvas' : request.path,
+        source_draft_id: scenario === 'wrong source' ? 'other' : request.source_draft_id,
+        matching_hash: scenario === 'wrong digest' ? 'a'.repeat(64) : scenario === 'no match' ? null : request.expected,
+      }
+    })
+    await button('Save').trigger('click'); await flushPromises()
+    const original = clone(pending)
+    await (await selectBoardText()).setValue('unsaved input')
+    const content = String(canvas.props('modelValue'))
+    await wrapper!.get('.file-actions summary').trigger('click')
+    await button('Keep as a new note').trigger('click')
+    await wrapper!.get('.mobile-dialog input').setValue('New//./手写')
+    const form = wrapper!.get('.mobile-dialog form')
+    await form.trigger('submit'); await flushPromises()
+    const start = host.mobileRequest.mock.calls.length
+    const check = button('Check local copy')
+    await check.trigger('click'); await check.trigger('click')
+    await vi.waitFor(() => expect(reads).toBe(1))
+    if (scenario === 'closed') {
+      await form.get('.button-row button[type="button"]').trigger('click')
+      await button('Keep as a new note').trigger('click')
+      await wrapper!.get('.mobile-dialog input').setValue('Different')
+    }
+    if (scenario === 'late edit') canvas.vm.$emit('update:modelValue', content.replace('unsaved input', 'latest input'))
+    if (scenario === 'late field') {
+      canvas.vm.$emit('validation', true)
+      canvas.vm.$emit('validation', false)
+    }
+    release(); await flushPromises()
+    if (scenario === 'retry') {
+      expect(wrapper!.text()).toContain('Could not check')
+      await check.trigger('click')
+      await vi.waitFor(() => expect(reads).toBe(2))
+      await flushPromises()
+    }
+    const matched = scenario === 'match' || scenario === 'retry'
+    expect(wrapper!.text().includes('matching local draft')).toBe(matched)
+    if (scenario === 'no match') expect(wrapper!.text()).toContain('No identical')
+    if (scenario === 'closed') expect(wrapper!.get<HTMLInputElement>('.mobile-dialog input').element.value).toBe('Different')
+    else {
+      await form.trigger('submit'); await flushPromises()
+      expect(button('Create and edit').attributes('disabled')).toBeDefined()
+    }
+    const expected = await contentHash(content)
+    const requests = host.mobileRequest.mock.calls.slice(start).map(([r]) => r)
+    expect(requests).toEqual(Array.from({ length: scenario === 'retry' ? 2 : 1 }, () => ({
+      kind: 'check_draft_copy', source_draft_id: before.id, path: 'New/手写.canvas', expected,
+    })))
+    expect(canvas.props('modelValue')).toBe(scenario === 'late edit' ? content.replace('unsaved input', 'latest input') : content)
+    expect(wrapper!.text()).toContain('original-native-save')
+    expect(pending).toEqual(original)
+    expect(draft.content).not.toBe(content)
+    expect(doc.content).toBe(board('saved'))
   },
 )
 

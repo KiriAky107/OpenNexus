@@ -21,7 +21,7 @@ import MobilePreview from './MobilePreview.vue'
 import ExportPanel from './ExportPanel.vue'
 import { mobileBackground, mobileCapabilities, mobileOnBack, mobileOpenExternal, mobileRequest, mobileVault, type MobileBackListener } from './native'
 import { mobileVaultPath } from './mobileMarkdown'
-import { matchMutation, matchesPreview, recoverMutation, replacementHash } from './mutationReceipt'
+import { contentHash, matchMutation, matchesPreview, recoverMutation, replacementHash } from './mutationReceipt'
 import { createNoteSession, errorCode, reviewListedSave, requireLinkTarget } from './noteSession'
 import { createImageSession, reviewListedImage, type ImageSelection } from './imageSession'
 import { errorText, languageKey, savedLanguage, text, type Language } from './locale'
@@ -153,7 +153,12 @@ const pendingSaveError = computed(() => session.state.pendingSave?.error)
 const displayError = (code: string) => errorText(code, language.value)
 const number = (value: number) => new Intl.NumberFormat(language.value).format(value)
 
-interface PathDialog { unconfirmedCopy?: string; content?: string; kind: 'path'; owner: number; generation: number; action: 'create' | 'copy' | 'rename'; path: string; format: 'markdown' | 'canvas'; doc: NoteDocument | null; busy: boolean; error: string }
+interface CopyReview {
+  path: string
+  content: string
+  state: 'idle' | 'checking' | 'match' | 'different' | 'error' | 'stale'
+}
+interface PathDialog { unconfirmedCopy?: CopyReview; content?: string; kind: 'path'; owner: number; generation: number; action: 'create' | 'copy' | 'rename'; path: string; format: 'markdown' | 'canvas'; doc: NoteDocument | null; busy: boolean; error: string }
 interface MutationDialog { kind: 'mutation'; snapshotOnly?: boolean; owner: number; generation: number; intent: MutationIntent; doc: NoteDocument | null; busy: boolean; error: string }
 interface DiscardDialog { kind: 'discard'; confirm: (active: () => boolean) => Promise<void>; busy: boolean; error: string }
 interface LinkDialog { kind: 'link'; owner: number; generation: number; href: string; path: string | null; busy: boolean; error: string }
@@ -530,6 +535,40 @@ async function reviewFile(action: 'rename' | 'delete') {
   } catch (error) { if (!disposed && key === documentKey() && !interruptedPrepare.value) session.reportError(errorCode(error)) }
   finally { if (!disposed) actionBusy.value = false }
 }
+// The editor may not be able to flush or leave. Check the frozen copy directly:
+// opening a draft rotates its lease, and draft_status can reconcile pending operations.
+watch([() => session.state.generation, () => session.state.composing, canvasFieldsPending], () => {
+  const active = dialog.value
+  if (active?.kind === 'path' && active.unconfirmedCopy) active.unconfirmedCopy.state = 'stale'
+}, { flush: 'sync' })
+
+async function checkLocalCopy() {
+  const active = dialog.value, draft = session.state.view?.draft
+  if (!draft || active?.kind !== 'path' || active.action !== 'copy' || active.busy) return
+  const review = active.unconfirmedCopy
+  if (!review || review.state === 'checking' || review.state === 'stale') return
+  const source = draft.id, path = review.path
+  const valid = () => !disposed && dialog.value === active && active.unconfirmedCopy === review
+    && active.owner === documentKey() && draft === session.state.view?.draft
+    && active.generation === session.state.generation && !canvasFieldsPending.value && !session.state.composing
+    && review.state === 'checking'
+  review.state = 'checking'
+  try {
+    const expected = await contentHash(review.content)
+    if (!valid()) return
+    const reply = await mobileRequest<{ source_draft_id: string; path: string; matching_hash: string | null }>({
+      kind: 'check_draft_copy', source_draft_id: source, path, expected,
+    })
+    if (!valid()) return
+    if (reply?.source_draft_id !== source || reply.path !== path
+      || (reply.matching_hash !== null && reply.matching_hash !== expected)) {
+      review.state = 'error'
+    } else review.state = reply.matching_hash === expected ? 'match' : 'different'
+  } catch {
+    if (valid()) review.state = 'error'
+  }
+}
+
 async function submitPath() {
   const active = dialog.value
   if (disposed || !active || active.kind !== 'path' || !active.path.trim() || active.busy || active.unconfirmedCopy
@@ -551,8 +590,11 @@ async function submitPath() {
         return !active.error
       }
       if (active.action === 'create') await session.create(path, active.content, current)
-      else await session.copy(path, current, () => {
-        if (!disposed && dialog.value === active) active.unconfirmedCopy = path
+      else await session.copy(path, current, content => {
+        if (!disposed && dialog.value === active) {
+          const stale = active.generation !== session.state.generation || canvasFieldsPending.value || session.state.composing
+          active.unconfirmedCopy = { path, content, state: stale ? 'stale' : 'idle' }
+        }
       })
       if (active.error || active.unconfirmedCopy) return
     } else {
@@ -926,12 +968,23 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
             @change="setPathComposition($event, false)" :aria-label="copy.path" autocomplete="off" autocapitalize="off" /></label>
           <p>{{ dialog.format === 'canvas' ? (language === 'zh-CN' ? '使用相对路径，例如 画布/想法.canvas。未填写 .canvas 时会自动添加。' : 'Use a relative path such as Canvas/ideas.canvas. The .canvas extension is added when omitted.') : copy.pathHelp }}</p><p v-if="dialog.action !== 'rename'">{{ copy.draftHelp }}</p>
           <details v-if="dialog.doc"><summary>{{ copy.currentVersion }}</summary><pre>{{ dialog.doc.content }}</pre></details>
-          <p v-if="dialog.unconfirmedCopy" role="alert">
-            {{ t('无法确认副本是否已创建。当前输入已保留，请在“恢复草稿”中核对路径。', 'Could not confirm the copy. Current input was kept. Check this path in Recover drafts.') }}
-            <code>{{ dialog.unconfirmedCopy }}</code>
-          </p>
+          <div v-if="dialog.unconfirmedCopy" role="alert">
+            <code>{{ dialog.unconfirmedCopy.path }}</code>
+            <p v-if="dialog.unconfirmedCopy.state === 'match'">{{ t('核对时找到内容相同的本地草稿。原文仍在编辑，原保存操作未变。', 'Found a matching local draft at the time of the check. The original is still open and its save is unchanged.') }}</p>
+            <p v-else-if="dialog.unconfirmedCopy.state === 'different'">{{ t('未找到完全相同的新草稿。请保留当前输入，在“恢复草稿”中核对。', 'No identical new draft was found. Keep your input and review Recover drafts.') }}</p>
+            <p v-else-if="dialog.unconfirmedCopy.state === 'error'">{{ t('暂时无法核对本地草稿。当前输入已保留。', 'Could not check the local draft. Current input was kept.') }}</p>
+            <p v-else-if="dialog.unconfirmedCopy.state === 'stale'">{{ t('输入已变化，当前输入已保留。请重新审阅。', 'The input changed. Current input was kept. Review the edits again.') }}</p>
+            <p v-else>{{ t('无法确认副本是否已创建。当前输入已保留，可在此核对或查看“恢复草稿”。', 'Could not confirm the copy. Current input was kept. Check here or review Recover drafts.') }}</p>
+          </div>
           <p v-else-if="dialog.error" role="alert">{{ displayError(dialog.error) }}</p>
-          <div class="button-row"><button type="button" class="quiet" :disabled="dialog.busy" @click="cancelDialog">{{ copy.cancel }}</button><button :disabled="dialog.busy || Boolean(dialog.unconfirmedCopy) || pathComposing || !dialog.path.trim() || (dialog.action === 'rename' && needsFileCheck)">{{ dialog.action === 'rename' ? copy.review : copy.create }}</button></div>
+          <div class="button-row">
+            <button type="button" class="quiet" :disabled="dialog.busy" @click="cancelDialog">{{ copy.cancel }}</button>
+            <button v-if="dialog.unconfirmedCopy && dialog.unconfirmedCopy.state !== 'stale'" type="button" class="quiet"
+              :disabled="dialog.busy || dialog.unconfirmedCopy.state === 'checking'" @click="checkLocalCopy">
+              {{ dialog.unconfirmedCopy.state === 'checking' ? copy.loading : t('核对本地副本', 'Check local copy') }}
+            </button>
+            <button :disabled="dialog.busy || Boolean(dialog.unconfirmedCopy) || pathComposing || !dialog.path.trim() || (dialog.action === 'rename' && needsFileCheck)">{{ dialog.action === 'rename' ? copy.review : copy.create }}</button>
+          </div>
         </form>
         <template v-else-if="dialog.kind === 'mutation'">
           <h2 id="dialog-title">{{ dialog.intent.kind === 'delete' ? copy.deleteTitle : copy.renameTitle }}</h2>
