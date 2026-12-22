@@ -1662,8 +1662,9 @@ it.each(['background', 'late comparison', 'original status', 'committed status',
     expect(wrapper!.find('.mobile-dialog form').exists()).toBe(false)
     await wrapper!.get('.titlebar button[aria-label="Back"]').trigger('click'); await flushPromises()
     expect(host.mobileBackground).not.toHaveBeenCalled()
-    expect(canvas.exists()).toBe(true)
-    expect(canvas.props('modelValue')).toBe(content)
+    const activeCanvas = wrapper!.getComponent({ name: 'MobileCanvas' })
+    expect(activeCanvas.element).toBe(canvas.element)
+    expect(activeCanvas.props('modelValue')).toBe(content)
     expect(wrapper!.text()).toContain('DRAFT_SESSION_CHANGED')
     const committed = scenario === 'committed status'
     expect(wrapper!.text().includes('original-native-save')).toBe(!committed)
