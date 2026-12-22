@@ -522,6 +522,28 @@ it('guards Canvas receipt refresh across repeated status failures and a newer dr
   } finally { session.dispose() }
 })
 
+it.each(['MOBILE_HOST_INTERRUPTED', 'DRAFT_PATH_IN_USE'])(
+  'reopens a copy review only in its original checkout after %s', async code => {
+    const calls: MobileRequest[] = []
+    const session = createNoteSession((async (request: MobileRequest) => {
+      calls.push(request)
+      if (request.kind === 'open_draft') return pendingView
+      if (request.kind === 'create_draft') throw Error(code)
+      throw Error('Unexpected ' + request.kind)
+    }) as NativeRequest)
+    try {
+      await session.openDraft('board')
+      await expect(session.copy('review.canvas')).rejects.toThrow(code)
+      await expect(session.copy('review.canvas')).rejects.toThrow()
+      expect(calls.map(r => r.kind)).toEqual(['open_draft', 'create_draft'])
+      await session.openDraft('board')
+      await expect(session.copy('review.canvas')).rejects.toThrow(code)
+      expect(calls.map(r => r.kind)).toEqual(['open_draft', 'create_draft', 'open_draft', 'create_draft'])
+      expect(session.state.pendingSave).toEqual(original)
+    } finally { session.dispose() }
+  },
+)
+
 it.each(['same', 'different'])('ignores a reentrant rescue copy while waiting for a receipt (%s path)', async target => {
   const calls: MobileRequest[] = []
   let release!: () => void, started!: () => void

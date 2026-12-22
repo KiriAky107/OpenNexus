@@ -547,6 +547,42 @@ describe('mobile editor persistence and request ownership', () => {
     },
   )
 
+  it('reopens a copy review with the latest Markdown and rebases the imported path once', async () => {
+    const asset = 'attachments/ab/ab' + 'c'.repeat(62) + '.png'
+    const a = view('a', '![image](' + asset + ')')
+    const { s, rpc } = session(async request => {
+      if (request.kind === 'open_draft') return a
+      if (request.kind === 'create_draft') throw Error('MOBILE_HOST_INTERRUPTED')
+      throw Error('Unexpected request')
+    })
+    const path = 'New/Copy.md'
+    await s.openDraft('a')
+    await expect(s.copy(path)).rejects.toThrow('MOBILE_HOST_INTERRUPTED')
+    s.edit(a.draft.content + ' 中文')
+    expect(s.reviewCopy(path)).toEqual({ path, reason: 'unknown', content: '![image](../' + asset + ') 中文' })
+    await expect(s.create(path)).rejects.toThrow()
+    expect(rpc.mock.calls.map(([r]) => r.kind)).toEqual(['open_draft', 'create_draft'])
+    expect(s.state.content).toBe(a.draft.content + ' 中文')
+  })
+
+  it('reopens a copy review after blocking overlapping fresh draft creation', async () => {
+    const reply = deferred<DraftView>()
+    const { s, rpc } = session(async request => {
+      if (request.kind === 'open_draft') return view()
+      if (request.kind === 'create_draft') return reply.promise
+      throw Error('Unexpected request')
+    })
+    await s.openDraft('a')
+    const first = s.copy('other.md')
+    await tick()
+    const second = s.create('other.md')
+    reply.reject(Error('MOBILE_HOST_INTERRUPTED'))
+    const results = await Promise.allSettled([first, second])
+    expect(results.map(r => r.status)).toEqual(['rejected', 'rejected'])
+    expect(rpc.mock.calls.map(([r]) => r.kind)).toEqual(['open_draft', 'create_draft'])
+    expect(s.lastCopyPath).toBe('other.md')
+  })
+
   it('preserves current RAM in a new draft when its previous editor lease is no longer valid', async () => {
     const a = view()
     const { s, rpc } = session(async request => {

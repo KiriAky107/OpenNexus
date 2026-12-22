@@ -127,6 +127,13 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   })
   // A new checkout owns a fresh editor even if the host reuses its draft keys.
   const epoch = ref(0)
+  // Only path metadata survives closing a copy dialog. A new checkout starts a new review.
+  const copyPaths = new Map<string, 'occupied' | 'unknown'>()
+  let lastCopyPath = ''
+  function resetCopyPaths() {
+    copyPaths.clear()
+    lastCopyPath = ''
+  }
   let navigation = 0, disposed = false
   let feedback = 0
   // A queued write can start after an earlier write reported its failure.
@@ -211,6 +218,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   function stopTimer() { if (timer) { clearTimeout(timer); timer = undefined } }
   function applyView(response: DraftView) {
     const view = { ...response, draft: { ...response.draft }, pending_save: response.pending_save && { ...response.pending_save } }
+    resetCopyPaths()
     epoch.value++
     resetFirstSave()
     unconfirmedPrepare = null
@@ -299,9 +307,19 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       throw Error('MOBILE_SAVE_NOT_CONFIRMED')
     }
   }
-  async function open(target: Checkout, review?: DraftReview, rescueCopy?: { unconfirmed?: () => void }) {
+  async function open(target: Checkout, review?: DraftReview, rescueCopy = false) {
+    if (target.kind === 'create_draft') {
+      if (disposed || state.loading) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+      const reason = copyPaths.get(target.path)
+      if (reason) throw Error(reason === 'occupied' ? 'DRAFT_PATH_IN_USE' : 'MOBILE_HOST_INTERRUPTED')
+    }
     let copySent = false
     const request = ++navigation, previous = capture(), owner = feedback
+    function rememberCopy(reason: 'occupied' | 'unknown') {
+      if (!copySent || target.kind !== 'create_draft' || !previous || !current(previous)) return
+      copyPaths.set(target.path, reason)
+      lastCopyPath = target.path
+    }
     const currentRequest = () => !disposed && request === navigation && (!review || review.active())
     state.loading = true
     try {
@@ -319,7 +337,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
           || (target.kind === 'open_draft' && target.draft_id === previous?.id))) {
           state.saveReviewNeedsCheck = true
         }
-        copySent = Boolean(rescueCopy)
+        copySent = rescueCopy
         return rpc<DraftView>({ ...target })
       })
       if (currentRequest()) {
@@ -329,11 +347,13 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         requireCheckout(target, view, previous)
         if (target.kind !== 'create_draft') requireReopenedDraft(previous, view)
         applyView(view)
-      } else if (copySent) rescueCopy?.unconfirmed?.()
+      } else rememberCopy('unknown')
     } catch (error) {
       // A native draft may exist even if its receipt was lost or failed validation.
-      if (copySent && !['FILE_ALREADY_EXISTS', 'DRAFT_PATH_IN_USE', 'MOBILE_NOTE_PATH_INVALID',
-        'MOBILE_DRAFT_INVALID', 'UNSAFE_PATH', 'DISK_FULL'].includes(errorCode(error))) rescueCopy?.unconfirmed?.()
+      const code = errorCode(error)
+      if (code === 'DRAFT_PATH_IN_USE') rememberCopy('occupied')
+      else if (!['FILE_ALREADY_EXISTS', 'MOBILE_NOTE_PATH_INVALID', 'MOBILE_DRAFT_INVALID',
+        'UNSAFE_PATH', 'DISK_FULL'].includes(code)) rememberCopy('unknown')
       if (currentRequest() && (feedback === owner || !state.error)) reportError(errorCode(error))
       throw error
     } finally { if (!disposed && request === navigation) state.loading = false }
@@ -541,6 +561,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   }
   function clearView() {
     stopTimer()
+    resetCopyPaths()
     resetFirstSave()
     unconfirmedPrepare = null
     navigation++; epoch.value++; state.loading = false; state.view = null; state.content = ''; persistedContent = ''; clearError()
@@ -587,18 +608,25 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       })
     }
   }
-  async function copy(path: string, active?: () => boolean, unconfirmed?: (content: string) => void) {
+  function copyContent(c: Capture, path: string) {
+    return /\.canvas$/i.test(c.path) ? c.content : rebaseImportedImages(c.content, c.path, path) ?? c.content
+  }
+  function reviewCopy(path: string) {
+    const reason = copyPaths.get(path), c = capture()
+    if (!reason || !c || disposed) return
+    return { path, reason, content: copyContent(c, path) }
+  }
+  async function copy(path: string, active?: () => boolean) {
     if (disposed || state.loading) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
     const c = capture(); if (!c) return
     if (state.composing) throw new Error('INPUT_COMPOSITION_ACTIVE')
-    const content = /\.canvas$/i.test(c.path)
-      ? c.content
-      : rebaseImportedImages(c.content, c.path, path) ?? c.content
-    await open({ kind: 'create_draft', path, content }, active && { active }, { unconfirmed: () => unconfirmed?.(content) })
+    await open({ kind: 'create_draft', path, content: copyContent(c, path) }, active && { active }, true)
   }
-  function dispose() { disposed = true; navigation++; epoch.value++; stopTimer() }
+  function dispose() { disposed = true; navigation++; epoch.value++; stopTimer(); resetCopyPaths() }
   return {
     get viewEpoch() { return epoch.value },
+    get lastCopyPath() { return lastCopyPath },
+    reviewCopy,
     state, edit, flush, save, saveBusy, saveUnsettled, checkResult, acceptImage, close, reviewDiscard, copy, dispose, clearError, reportError,
     openNote: (file_id: string, review?: DraftReview) => open({ kind: 'open_note', file_id }, review),
     openDraft: (draft_id: string, review?: DraftReview) => open({ kind: 'open_draft', draft_id }, review),

@@ -154,6 +154,7 @@ const displayError = (code: string) => errorText(code, language.value)
 const number = (value: number) => new Intl.NumberFormat(language.value).format(value)
 
 interface CopyReview {
+  reason: 'occupied' | 'unknown'
   path: string
   content: string
   state: 'idle' | 'checking' | 'match' | 'different' | 'error' | 'stale'
@@ -445,7 +446,7 @@ function openPath(action: 'create' | 'copy', format: 'markdown' | 'canvas' = isC
     || session.state.composing || canvasFieldsPending.value || (action === 'copy' && !session.state.view)) return
   inspectionRevision++
   dialog.value = { kind: 'path', owner: documentKey(), generation: session.state.generation,
-    action, path: '', format, content, doc: null, busy: false, error: '' }
+    action, path: action === 'copy' ? session.lastCopyPath : '', format, content, doc: null, busy: false, error: '' }
   void nextTick(() => pathInput.value?.focus())
 }
 function notePath(value: string, format: 'markdown' | 'canvas') {
@@ -535,6 +536,23 @@ async function reviewFile(action: 'rename' | 'delete') {
   } catch (error) { if (!disposed && key === documentKey() && !interruptedPrepare.value) session.reportError(errorCode(error)) }
   finally { if (!disposed) actionBusy.value = false }
 }
+function bindCopyReview(active: PathDialog, path: string) {
+  const review = session.reviewCopy(path)
+  const stale = active.generation !== session.state.generation || canvasFieldsPending.value || session.state.composing
+  active.unconfirmedCopy = review && { ...review, state: stale ? 'stale' : 'idle' }
+}
+// Rebuild the comparison from this editor's current input. Never reuse an earlier
+// comparison, even if the user types a different path and then changes it back.
+watch(() => {
+  const active = dialog.value
+  return active?.kind === 'path' && active.action === 'copy' ? active.path : undefined
+}, path => {
+  const active = dialog.value
+  if (path === undefined || active?.kind !== 'path' || active.busy) return
+  active.error = ''
+  bindCopyReview(active, path.trim() ? notePath(path, active.format) : '')
+}, { flush: 'sync' })
+
 // The editor may not be able to flush or leave. Check the frozen copy directly:
 // opening a draft rotates its lease, and draft_status can reconcile pending operations.
 watch([() => session.state.generation, () => session.state.composing, canvasFieldsPending], () => {
@@ -544,11 +562,13 @@ watch([() => session.state.generation, () => session.state.composing, canvasFiel
 
 async function checkLocalCopy() {
   const active = dialog.value, draft = session.state.view?.draft
-  if (!draft || active?.kind !== 'path' || active.action !== 'copy' || active.busy) return
+  if (!draft || active?.kind !== 'path' || active.action !== 'copy' || active.busy
+    || disposed || pathComposing.value || pathInput.value?.value !== active.path) return
   const review = active.unconfirmedCopy
   if (!review || review.state === 'checking' || review.state === 'stale') return
   const source = draft.id, path = review.path
   const valid = () => !disposed && dialog.value === active && active.unconfirmedCopy === review
+    && !pathComposing.value && pathInput.value?.value === active.path
     && active.owner === documentKey() && draft === session.state.view?.draft
     && active.generation === session.state.generation && !canvasFieldsPending.value && !session.state.composing
     && review.state === 'checking'
@@ -566,6 +586,8 @@ async function checkLocalCopy() {
     } else review.state = reply.matching_hash === expected ? 'match' : 'different'
   } catch {
     if (valid()) review.state = 'error'
+  } finally {
+    if (review.state === 'checking') review.state = 'stale'
   }
 }
 
@@ -590,12 +612,10 @@ async function submitPath() {
         return !active.error
       }
       if (active.action === 'create') await session.create(path, active.content, current)
-      else await session.copy(path, current, content => {
-        if (!disposed && dialog.value === active) {
-          const stale = active.generation !== session.state.generation || canvasFieldsPending.value || session.state.composing
-          active.unconfirmedCopy = { path, content, state: stale ? 'stale' : 'idle' }
-        }
-      })
+      else {
+        try { await session.copy(path, current) }
+        finally { if (!disposed && dialog.value === active) bindCopyReview(active, path) }
+      }
       if (active.error || active.unconfirmedCopy) return
     } else {
       const doc = active.doc
@@ -963,7 +983,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
         <label class="language dialog-language"><span class="sr-only">{{ copy.language }}</span><select v-model="language" :aria-label="copy.language"><option value="zh-CN">中文</option><option value="en">English</option></select></label><details class="theme-choice"><summary>{{ copy.theme }}</summary><ThemeChoices v-model="themeChoice" :resolved="resolvedTheme" :label="copy.theme" /></details>
         <form v-if="dialog.kind === 'path'" @submit.prevent="submitPath">
           <h2 id="dialog-title">{{ dialog.action === 'create' ? (dialog.format === 'canvas' ? canvasCopy.newCanvas : copy.createTitle) : dialog.action === 'copy' ? copy.copyTitle : copy.renameTitle }}</h2>
-          <label>{{ copy.path }}<input ref="pathInput" v-model="dialog.path" :disabled="dialog.busy || Boolean(dialog.unconfirmedCopy)"
+          <label>{{ copy.path }}<input ref="pathInput" v-model="dialog.path" :disabled="dialog.busy"
             @compositionstart="setPathComposition($event, true)" @compositionend="setPathComposition($event, false)"
             @change="setPathComposition($event, false)" :aria-label="copy.path" autocomplete="off" autocapitalize="off" /></label>
           <p>{{ dialog.format === 'canvas' ? (language === 'zh-CN' ? '使用相对路径，例如 画布/想法.canvas。未填写 .canvas 时会自动添加。' : 'Use a relative path such as Canvas/ideas.canvas. The .canvas extension is added when omitted.') : copy.pathHelp }}</p><p v-if="dialog.action !== 'rename'">{{ copy.draftHelp }}</p>
@@ -974,13 +994,15 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
             <p v-else-if="dialog.unconfirmedCopy.state === 'different'">{{ t('未找到完全相同的新草稿。请保留当前输入，在“恢复草稿”中核对。', 'No identical new draft was found. Keep your input and review Recover drafts.') }}</p>
             <p v-else-if="dialog.unconfirmedCopy.state === 'error'">{{ t('暂时无法核对本地草稿。当前输入已保留。', 'Could not check the local draft. Current input was kept.') }}</p>
             <p v-else-if="dialog.unconfirmedCopy.state === 'stale'">{{ t('输入已变化，当前输入已保留。请重新审阅。', 'The input changed. Current input was kept. Review the edits again.') }}</p>
+            <p v-else-if="dialog.unconfirmedCopy.reason === 'occupied'">{{ t('此路径已有本地草稿，当前输入已保留。', 'A local draft already uses this path. Current input was kept.') }}</p>
             <p v-else>{{ t('无法确认副本是否已创建。当前输入已保留，可在此核对或查看“恢复草稿”。', 'Could not confirm the copy. Current input was kept. Check here or review Recover drafts.') }}</p>
+            <p>{{ t('核对会比较当前输入与该路径的本地草稿。要另存，请换一个路径。', 'Check whether the draft at this path matches your current input. To make another copy, choose a different path.') }}</p>
           </div>
           <p v-else-if="dialog.error" role="alert">{{ displayError(dialog.error) }}</p>
           <div class="button-row">
             <button type="button" class="quiet" :disabled="dialog.busy" @click="cancelDialog">{{ copy.cancel }}</button>
             <button v-if="dialog.unconfirmedCopy && dialog.unconfirmedCopy.state !== 'stale'" type="button" class="quiet"
-              :disabled="dialog.busy || dialog.unconfirmedCopy.state === 'checking'" @click="checkLocalCopy">
+              :disabled="dialog.busy || pathComposing || dialog.unconfirmedCopy.state === 'checking'" @click="checkLocalCopy">
               {{ dialog.unconfirmedCopy.state === 'checking' ? copy.loading : t('核对本地副本', 'Check local copy') }}
             </button>
             <button :disabled="dialog.busy || Boolean(dialog.unconfirmedCopy) || pathComposing || !dialog.path.trim() || (dialog.action === 'rename' && needsFileCheck)">{{ dialog.action === 'rename' ? copy.review : copy.create }}</button>
