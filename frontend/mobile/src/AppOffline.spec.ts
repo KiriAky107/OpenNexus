@@ -1745,6 +1745,96 @@ it.each(['matched', 'reply during composition', 'reply after cancel', 'change fa
   },
 )
 
+it.each(['old language', 'old composition', 'late match', 'late error'])(
+  'isolates a reopened bilingual copy dialog from stale events and replies (%s)', async scenario => {
+    const { before, canvas } = await applyReviewedInk(true)
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let reads = 0
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'apply_save' || request.kind === 'create_draft') throw Error('MOBILE_HOST_INTERRUPTED')
+      if (request.kind === 'persist_draft' && request.generation > 3) throw Error('DRAFT_SESSION_CHANGED')
+      if (request.kind !== 'check_draft_copy') return api(request)
+      const first = ++reads === 1
+      if (first) {
+        await gate
+        if (scenario === 'late error') throw Error('MOBILE_HOST_INTERRUPTED')
+      }
+      return { source_draft_id: before.id, path: request.path, matching_hash: first ? request.expected : null }
+    })
+    await button('Save').trigger('click'); await flushPromises()
+    const original = clone(pending)
+    const path = 'New/手写.canvas'
+    await (await selectBoardText()).setValue('first input')
+    const first = String(canvas.props('modelValue'))
+    await button('Keep as a new note').trigger('click')
+    const old = wrapper!.get('.mobile-dialog')
+    const oldInput = old.get<HTMLInputElement>('input')
+    const oldLanguage = old.get('.dialog-language select')
+    await oldInput.setValue(path)
+    await old.get('form').trigger('submit'); await flushPromises()
+    await button('Check local copy').trigger('click')
+    await vi.waitFor(() => expect(reads).toBe(1))
+    await oldLanguage.setValue('zh-CN')
+    await old.get('.button-row button[type="button"]').trigger('click')
+    await flushPromises()
+    await (await selectBoardText()).setValue('latest input')
+    const latest = String(canvas.props('modelValue'))
+    expect(latest).not.toBe(first)
+    await button('保留为新笔记').trigger('click')
+    const current = wrapper!.get('.mobile-dialog')
+    const field = current.get<HTMLInputElement>('input')
+    const language = current.get<HTMLSelectElement>('.dialog-language select')
+    expect(field.element.value).toBe(path)
+    if (scenario === 'old language') {
+      await oldLanguage.setValue('en')
+      expect(language.element.value).toBe('zh-CN')
+      expect(document.documentElement.lang).toBe('zh-CN')
+      expect(localStorage.getItem('opennexus.mobile.language')).toBe('zh-CN')
+    }
+    if (scenario === 'old composition') {
+      await field.trigger('compositionstart')
+      field.element.value = '候选'
+      await field.trigger('input')
+      await language.setValue('en')
+      await oldInput.trigger('compositionstart')
+      oldInput.element.value = 'wrong'
+      await oldInput.trigger('compositionend')
+      await oldInput.trigger('change')
+      expect(field.element.value).toBe('候选')
+      expect(button('Create and edit').attributes('disabled')).toBeDefined()
+      await field.trigger('compositionend')
+      expect(button('Create and edit').attributes('disabled')).toBeUndefined()
+      await field.setValue(path)
+      await language.setValue('zh-CN')
+    }
+    if (scenario === 'late match') {
+      release(); await flushPromises()
+      expect(current.text()).not.toContain('核对时找到内容相同的本地草稿')
+    }
+    await button('核对本地副本').trigger('click')
+    await vi.waitFor(() => expect(reads).toBe(2))
+    await flushPromises()
+    expect(current.text()).toContain('未找到完全相同的新草稿')
+    release(); await flushPromises()
+    await language.setValue('en')
+    expect(current.text()).toContain('No identical new draft')
+    expect(field.element.value).toBe(path)
+    expect(button('Create and edit').attributes('disabled')).toBeDefined()
+    expect(canvas.props('modelValue')).toBe(latest)
+    expect(pending).toEqual(original)
+    expect(doc.content).toBe(board('saved'))
+    const requests = host.mobileRequest.mock.calls.map(([r]) => r)
+    const check = { kind: 'check_draft_copy', source_draft_id: before.id, path }
+    expect(requests.filter(r => r.kind === 'check_draft_copy')).toEqual([
+      { ...check, expected: await contentHash(first) },
+      { ...check, expected: await contentHash(latest) },
+    ])
+    expect(requests.filter(r => r.kind === 'create_draft' || r.kind.endsWith('_save')).map(r => r.kind))
+      .toEqual(['prepare_save', 'apply_save', 'create_draft'])
+  },
+)
+
 it.each(['lost', 'occupied', 'new input', 'wrong content', 'late response', 'new path', 'other attempt'])(
   'reopens a copy review without replaying a handwriting rescue (%s)', async scenario => {
     const { before, canvas } = await applyReviewedInk(true)

@@ -999,7 +999,8 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
 
     <AppDialog v-if="dialog" :key="dialogRevision" :label="copy.review" :dismissible="!dialog.busy" @close="cancelDialog">
       <section class="mobile-dialog modal-card" aria-labelledby="dialog-title" :data-review="dialogRevision"
-        @click.capture="guardDialogEvent" @input.capture="guardDialogEvent" @submit.capture="guardDialogEvent">
+        @click.capture="guardDialogEvent" @input.capture="guardDialogEvent" @change.capture="guardDialogEvent"
+        @submit.capture="guardDialogEvent">
         <label class="language dialog-language"><span class="sr-only">{{ copy.language }}</span><select v-model="language" :aria-label="copy.language"><option value="zh-CN">中文</option><option value="en">English</option></select></label><details class="theme-choice"><summary>{{ copy.theme }}</summary><ThemeChoices v-model="themeChoice" :resolved="resolvedTheme" :label="copy.theme" /></details>
         <form v-if="dialog.kind === 'path'" @submit.prevent="submitPath">
           <h2 id="dialog-title">{{ dialog.action === 'create' ? (dialog.format === 'canvas' ? canvasCopy.newCanvas : copy.createTitle) : dialog.action === 'copy' ? copy.copyTitle : copy.renameTitle }}</h2>
