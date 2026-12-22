@@ -12,7 +12,7 @@ import type { Draft, DraftView, ImageIntent, MobileRequest, MutationIntent, Note
 
 installTestDialogApi()
 
-const host = vi.hoisted(() => ({ mobileCapabilities: vi.fn(), mobileVault: vi.fn(), mobileRequest: vi.fn(), mobileOpenExternal: vi.fn() }))
+const host = vi.hoisted(() => ({ mobileCapabilities: vi.fn(), mobileVault: vi.fn(), mobileRequest: vi.fn(), mobileOpenExternal: vi.fn(), mobileOnBack: vi.fn(), mobileBackground: vi.fn() }))
 vi.mock('./native', () => host)
 let wrapper: VueWrapper | undefined
 let doc: NoteDocument, draft: Draft, pending: SaveIntent | null, mutation: MutationIntent | null, present: boolean
@@ -1570,6 +1570,112 @@ it.each(['match', 'no match', 'wrong digest', 'wrong path', 'wrong source', 'mis
     expect(pending).toEqual(original)
     expect(draft.content).not.toBe(content)
     expect(doc.content).toBe(board('saved'))
+  },
+)
+
+it.each(['background', 'late comparison', 'original status', 'committed status', 'failed status', 'back and edit'])(
+  'keeps handwriting input across the copy review lifecycle (%s)', async scenario => {
+    let back!: () => void
+    host.mobileCapabilities.mockResolvedValueOnce({
+      protocol: 1, platform: 'android', workspace: true, notes: true, navigation: true, version: '0.1.0-dev1',
+    })
+    host.mobileOnBack.mockImplementationOnce(async (handler: () => void) => {
+      back = handler
+      return { unregister: vi.fn() }
+    })
+    const { before, canvas } = await applyReviewedInk(true)
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let reads = 0
+    const start = host.mobileRequest.mock.calls.length
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'apply_save' || request.kind === 'create_draft') throw Error('MOBILE_HOST_INTERRUPTED')
+      if (request.kind === 'persist_draft' && request.generation > 3) throw Error('DRAFT_SESSION_CHANGED')
+      if (request.kind === 'draft_status' && scenario.endsWith('status')) {
+        await gate
+        if (scenario === 'failed status') throw Error('DRAFT_SESSION_CHANGED')
+        if (scenario === 'committed status') {
+          // Only the frozen generation reached the file while the reply was lost.
+          doc = { ...doc, content: pending!.content, hash: 'b'.repeat(64), revision: 2 }
+          draft = { ...draft, base_hash: doc.hash, saved_generation: pending!.generation }
+          pending = null
+        }
+      }
+      if (request.kind === 'check_draft_copy') {
+        const read = ++reads
+        if (read === 1 && scenario === 'late comparison') await gate
+        return { source_draft_id: before.id, path: request.path, matching_hash: read === 1 ? request.expected : null }
+      }
+      return api(request)
+    })
+    await button('Save').trigger('click'); await flushPromises()
+    const original = clone(pending)
+    await (await selectBoardText()).setValue('unsaved input')
+    let content = String(canvas.props('modelValue'))
+    const show = async () => {
+      await button('Keep as a new note').trigger('click')
+      return wrapper!.get('.mobile-dialog form')
+    }
+    const form = await show()
+    await form.get('input').setValue('New/手写')
+    await form.trigger('submit'); await flushPromises()
+    if (scenario.endsWith('status')) {
+      back(); await flushPromises()
+      await button('Check original result').trigger('click'); await flushPromises()
+      await show()
+      expect(button('Check local copy').attributes('disabled')).toBeDefined()
+      await button('Check local copy').trigger('click')
+      expect(reads).toBe(0)
+      release(); await flushPromises()
+    }
+    await button('Check local copy').trigger('click')
+    await vi.waitFor(() => expect(reads).toBe(1))
+    await flushPromises()
+    if (scenario !== 'late comparison') expect(wrapper!.text()).toContain('matching local draft')
+    if (scenario === 'back and edit') {
+      back(); await flushPromises()
+      expect(wrapper!.find('.mobile-dialog form').exists()).toBe(false)
+      await (await selectBoardText()).setValue('edited after checking')
+      content = String(canvas.props('modelValue'))
+      expect(content).toContain('edited after checking')
+      await show()
+    } else if (!scenario.endsWith('status')) {
+      const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+      try {
+        document.dispatchEvent(new Event('visibilitychange')); await flushPromises()
+        await button('Check local copy').trigger('click'); await flushPromises()
+        expect(reads).toBe(1)
+        visibility.mockReturnValue('visible')
+        document.dispatchEvent(new Event('visibilitychange')); await flushPromises()
+      } finally { visibility.mockRestore() }
+      expect(wrapper!.text()).toContain('Check the local copy again')
+    }
+    if (!scenario.endsWith('status')) {
+      expect(wrapper!.text()).not.toContain('matching local draft')
+      await button('Check local copy').trigger('click')
+      await vi.waitFor(() => expect(reads).toBe(2))
+      release(); await flushPromises()
+      expect(wrapper!.text()).toContain('No identical new draft')
+    }
+    expect(button('Create and edit').attributes('disabled')).toBeDefined()
+    back(); await flushPromises()
+    expect(wrapper!.find('.mobile-dialog form').exists()).toBe(false)
+    await wrapper!.get('.titlebar button[aria-label="Back"]').trigger('click'); await flushPromises()
+    expect(host.mobileBackground).not.toHaveBeenCalled()
+    expect(canvas.exists()).toBe(true)
+    expect(canvas.props('modelValue')).toBe(content)
+    expect(wrapper!.text()).toContain('DRAFT_SESSION_CHANGED')
+    const committed = scenario === 'committed status'
+    expect(wrapper!.text().includes('original-native-save')).toBe(!committed)
+    expect(pending).toEqual(committed ? null : original)
+    expect(doc.content).toBe(committed ? original!.content : board('saved'))
+    expect(doc.content).not.toBe(content)
+    const requests = host.mobileRequest.mock.calls.slice(start).map(([r]) => r)
+    expect(requests.filter(r => r.kind.endsWith('_save') || r.kind === 'create_draft' || r.kind === 'open_draft')
+      .map(r => r.kind)).toEqual(['prepare_save', 'apply_save', 'create_draft'])
+    expect(requests.filter(r => r.kind === 'check_draft_copy').at(-1)).toEqual({
+      kind: 'check_draft_copy', source_draft_id: before.id, path: 'New/手写.canvas', expected: await contentHash(content),
+    })
   },
 )
 

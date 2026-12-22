@@ -157,7 +157,7 @@ interface CopyReview {
   reason: 'occupied' | 'unknown'
   path: string
   content: string
-  state: 'idle' | 'checking' | 'match' | 'different' | 'error' | 'stale'
+  state: 'idle' | 'checking' | 'match' | 'different' | 'error' | 'stale' | 'recheck'
 }
 interface PathDialog { unconfirmedCopy?: CopyReview; content?: string; kind: 'path'; owner: number; generation: number; action: 'create' | 'copy' | 'rename'; path: string; format: 'markdown' | 'canvas'; doc: NoteDocument | null; busy: boolean; error: string }
 interface MutationDialog { kind: 'mutation'; snapshotOnly?: boolean; owner: number; generation: number; intent: MutationIntent; doc: NoteDocument | null; busy: boolean; error: string }
@@ -560,14 +560,27 @@ watch([() => session.state.generation, () => session.state.composing, canvasFiel
   if (active?.kind === 'path' && active.unconfirmedCopy) active.unconfirmedCopy.state = 'stale'
 }, { flush: 'sync' })
 
+// A comparison is a snapshot. Detach in-flight replies even if the same path
+// is checked again immediately after resuming or refreshing the original.
+function invalidateCopyCheck() {
+  const active = dialog.value
+  if (active?.kind !== 'path' || !active.unconfirmedCopy) return
+  const review = active.unconfirmedCopy
+  if (review.state === 'idle' || review.state === 'stale' || review.state === 'recheck') return
+  active.unconfirmedCopy = { ...review, state: 'recheck' }
+}
+watch([saveBusy, () => session.state.view], invalidateCopyCheck, { flush: 'sync' })
+
 async function checkLocalCopy() {
   const active = dialog.value, draft = session.state.view?.draft
   if (!draft || active?.kind !== 'path' || active.action !== 'copy' || active.busy
+    || document.visibilityState === 'hidden' || saveBusy.value
     || disposed || pathComposing.value || pathInput.value?.value !== active.path) return
   const review = active.unconfirmedCopy
   if (!review || review.state === 'checking' || review.state === 'stale') return
   const source = draft.id, path = review.path
   const valid = () => !disposed && dialog.value === active && active.unconfirmedCopy === review
+    && document.visibilityState !== 'hidden' && !saveBusy.value
     && !pathComposing.value && pathInput.value?.value === active.path
     && active.owner === documentKey() && draft === session.state.view?.draft
     && active.generation === session.state.generation && !canvasFieldsPending.value && !session.state.composing
@@ -809,7 +822,11 @@ async function discard() {
   } catch (error) { if (dialog.value === active) active.error = errorCode(error) }
   finally { if (dialog.value === active) active.busy = false }
 }
-function pause() { if (document.visibilityState === 'hidden') void session.flush().catch(() => undefined) }
+function pause() {
+  if (document.visibilityState !== 'hidden') return
+  invalidateCopyCheck()
+  void session.flush().catch(() => undefined)
+}
 onMounted(() => { void boot(); window.addEventListener('resize', resizeWorkspace); document.addEventListener('visibilitychange', pause) })
 onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspectionRevision++; void Promise.resolve(backListener?.unregister()).catch(() => undefined); backListener = undefined; window.removeEventListener('resize', resizeWorkspace); document.removeEventListener('visibilitychange', pause); images.dispose(); session.dispose() })
 </script>
@@ -990,7 +1007,8 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
           <details v-if="dialog.doc"><summary>{{ copy.currentVersion }}</summary><pre>{{ dialog.doc.content }}</pre></details>
           <div v-if="dialog.unconfirmedCopy" role="alert">
             <code>{{ dialog.unconfirmedCopy.path }}</code>
-            <p v-if="dialog.unconfirmedCopy.state === 'match'">{{ t('核对时找到内容相同的本地草稿。原文仍在编辑，原保存操作未变。', 'Found a matching local draft at the time of the check. The original is still open and its save is unchanged.') }}</p>
+            <p v-if="dialog.unconfirmedCopy.state === 'match'">{{ t('核对时找到内容相同的本地草稿。原文仍在编辑，请单独核对原文的保存结果。', 'Found a matching local draft at the time of the check. The original is still open. Check its save result separately.') }}</p>
+            <p v-else-if="dialog.unconfirmedCopy.state === 'recheck'">{{ t('请重新核对本地副本。当前输入仍在编辑器中。', 'Check the local copy again. Your input is still in the editor.') }}</p>
             <p v-else-if="dialog.unconfirmedCopy.state === 'different'">{{ t('未找到完全相同的新草稿。请保留当前输入，在“恢复草稿”中核对。', 'No identical new draft was found. Keep your input and review Recover drafts.') }}</p>
             <p v-else-if="dialog.unconfirmedCopy.state === 'error'">{{ t('暂时无法核对本地草稿。当前输入已保留。', 'Could not check the local draft. Current input was kept.') }}</p>
             <p v-else-if="dialog.unconfirmedCopy.state === 'stale'">{{ t('输入已变化，当前输入已保留。请重新审阅。', 'The input changed. Current input was kept. Review the edits again.') }}</p>
@@ -1002,7 +1020,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
           <div class="button-row">
             <button type="button" class="quiet" :disabled="dialog.busy" @click="cancelDialog">{{ copy.cancel }}</button>
             <button v-if="dialog.unconfirmedCopy && dialog.unconfirmedCopy.state !== 'stale'" type="button" class="quiet"
-              :disabled="dialog.busy || pathComposing || dialog.unconfirmedCopy.state === 'checking'" @click="checkLocalCopy">
+              :disabled="dialog.busy || saveBusy || pathComposing || dialog.unconfirmedCopy.state === 'checking'" @click="checkLocalCopy">
               {{ dialog.unconfirmedCopy.state === 'checking' ? copy.loading : t('核对本地副本', 'Check local copy') }}
             </button>
             <button :disabled="dialog.busy || Boolean(dialog.unconfirmedCopy) || pathComposing || !dialog.path.trim() || (dialog.action === 'rename' && needsFileCheck)">{{ dialog.action === 'rename' ? copy.review : copy.create }}</button>
