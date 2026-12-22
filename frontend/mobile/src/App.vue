@@ -167,7 +167,10 @@ const dialog = ref<PathDialog | MutationDialog | DiscardDialog | LinkDialog | nu
 const dialogRevision = ref(0)
 const pathComposing = ref(false)
 function setPathComposition(event: Event, composing: boolean) {
-  if (event.currentTarget === pathInput.value) pathComposing.value = composing
+  if (event.currentTarget !== pathInput.value) return
+  pathComposing.value = composing
+  // A cancelled composition can leave v-model unchanged and skip the path watcher.
+  if (composing) invalidateCopyCheck()
 }
 const pausedMutation = shallowRef<MutationDialog>()
 // Pending-list reviews can outlive their row. Retain receipts, never their document previews.
@@ -1003,9 +1006,12 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
           <label>{{ copy.path }}<input ref="pathInput" v-model="dialog.path" :disabled="dialog.busy"
             @compositionstart="setPathComposition($event, true)" @compositionend="setPathComposition($event, false)"
             @change="setPathComposition($event, false)" :aria-label="copy.path" autocomplete="off" autocapitalize="off" /></label>
-          <p>{{ dialog.format === 'canvas' ? (language === 'zh-CN' ? '使用相对路径，例如 画布/想法.canvas。未填写 .canvas 时会自动添加。' : 'Use a relative path such as Canvas/ideas.canvas. The .canvas extension is added when omitted.') : copy.pathHelp }}</p><p v-if="dialog.action !== 'rename'">{{ copy.draftHelp }}</p>
+          <p>{{ dialog.format === 'canvas' ? (language === 'zh-CN' ? '使用相对路径，例如 画布/想法.canvas。未填写 .canvas 时会自动添加。' : 'Use a relative path such as Canvas/ideas.canvas. The .canvas extension is added when omitted.') : copy.pathHelp }}</p>
+          <p v-if="dialog.action !== 'rename'">{{ dialog.format === 'canvas'
+            ? t('创建草稿后，请在编辑页点“保存”，将画布写入 .canvas 文件。', 'After creating the draft, select Save in the editor to write the .canvas file.')
+            : copy.draftHelp }}</p>
           <details v-if="dialog.doc"><summary>{{ copy.currentVersion }}</summary><pre>{{ dialog.doc.content }}</pre></details>
-          <div v-if="dialog.unconfirmedCopy" role="alert">
+          <div v-if="dialog.unconfirmedCopy && !pathComposing" role="alert">
             <code>{{ dialog.unconfirmedCopy.path }}</code>
             <p v-if="dialog.unconfirmedCopy.state === 'match'">{{ t('核对时找到内容相同的本地草稿。原文仍在编辑，请单独核对原文的保存结果。', 'Found a matching local draft at the time of the check. The original is still open. Check its save result separately.') }}</p>
             <p v-else-if="dialog.unconfirmedCopy.state === 'recheck'">{{ t('请重新核对本地副本。当前输入仍在编辑器中。', 'Check the local copy again. Your input is still in the editor.') }}</p>

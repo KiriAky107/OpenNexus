@@ -1680,6 +1680,71 @@ it.each(['background', 'late comparison', 'original status', 'committed status',
   },
 )
 
+it.each(['matched', 'reply during composition', 'reply after cancel', 'change fallback', 'new path'])(
+  'invalidates the copy comparison during path composition (%s)', async scenario => {
+    const { before, canvas } = await applyReviewedInk(true)
+    const path = 'New/手写.canvas'
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let reads = 0
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'apply_save' || request.kind === 'create_draft') throw Error('MOBILE_HOST_INTERRUPTED')
+      if (request.kind === 'persist_draft' && request.generation > 3) throw Error('DRAFT_SESSION_CHANGED')
+      if (request.kind !== 'check_draft_copy') return api(request)
+      const first = ++reads === 1
+      if (first) await gate
+      return { source_draft_id: before.id, path, matching_hash: first ? request.expected : null }
+    })
+    await button('Save').trigger('click'); await flushPromises()
+    const original = clone(pending)
+    await (await selectBoardText()).setValue('unsaved input')
+    const content = String(canvas.props('modelValue'))
+    await button('Keep as a new note').trigger('click')
+    const form = wrapper!.get('.mobile-dialog form')
+    const input = form.get<HTMLInputElement>('input')
+    expect(form.text()).toContain('write the .canvas file')
+    await input.setValue(path)
+    await form.trigger('submit'); await flushPromises()
+    const start = host.mobileRequest.mock.calls.length
+    await button('Check local copy').trigger('click')
+    await vi.waitFor(() => expect(reads).toBe(1))
+    if (scenario === 'matched') {
+      release(); await flushPromises()
+      expect(form.text()).toContain('matching local draft')
+    }
+    await input.trigger('compositionstart')
+    input.element.value = 'New/候选'
+    await input.trigger('input')
+    if (scenario === 'reply during composition') { release(); await flushPromises() }
+    expect(form.text()).not.toContain('matching local draft')
+    expect(form.text()).not.toContain(path)
+    expect(button('Check local copy').attributes('disabled')).toBeDefined()
+    await form.trigger('submit')
+    expect(button('Create and edit').attributes('disabled')).toBeDefined()
+    if (scenario !== 'new path') input.element.value = path
+    await input.trigger(scenario === 'change fallback' ? 'change' : 'compositionend')
+    if (scenario === 'new path') {
+      expect(input.element.value).toBe('New/候选')
+      expect(button('Create and edit').attributes('disabled')).toBeUndefined()
+      await input.setValue(path)
+    }
+    expect(reads).toBe(1)
+    if (scenario === 'reply after cancel') { release(); await flushPromises() }
+    expect(form.text()).not.toContain('matching local draft')
+    expect(form.text()).not.toContain('The input changed')
+    expect(button('Create and edit').attributes('disabled')).toBeDefined()
+    await button('Check local copy').trigger('click')
+    await vi.waitFor(() => expect(reads).toBe(2))
+    release(); await flushPromises()
+    expect(form.text()).toContain('No identical new draft')
+    const check = { kind: 'check_draft_copy', source_draft_id: before.id, path, expected: await contentHash(content) }
+    expect(host.mobileRequest.mock.calls.slice(start).map(([request]) => request)).toEqual([check, check])
+    expect(canvas.props('modelValue')).toBe(content)
+    expect(pending).toEqual(original)
+    expect(doc.content).toBe(board('saved'))
+  },
+)
+
 it.each(['lost', 'occupied', 'new input', 'wrong content', 'late response', 'new path', 'other attempt'])(
   'reopens a copy review without replaying a handwriting rescue (%s)', async scenario => {
     const { before, canvas } = await applyReviewedInk(true)
