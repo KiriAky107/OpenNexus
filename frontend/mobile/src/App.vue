@@ -773,8 +773,9 @@ async function inspectDraft(row: PendingOperation, current: () => boolean) {
   if (!current() || session.state.loading || session.state.view) return
   if (!result || result.operation_id !== operation_id || result.draft_id !== draft_id || result.path !== path
     || (save ? 'asset_path' in result : !('asset_path' in result) || 'content' in result)) throw Error(invalid)
-  const validate = 'asset_path' in result ? reviewListedImage(result, destination) : reviewListedSave(result)
   const { generation, state } = result
+  const validate = 'asset_path' in result ? reviewListedImage(result, destination) : await reviewListedSave(result)
+  if (!current() || session.state.loading || session.state.view) return
   await session.openDraft(draft_id, {
     active: current,
     validate(view) {
@@ -791,7 +792,9 @@ async function inspectDraft(row: PendingOperation, current: () => boolean) {
   await load()
 }
 
+const checkingSaveRow = shallowRef<PendingOperation>()
 async function inspect(event: Event, operation: PendingOperation | MutationIntent) {
+  if (operation === checkingSaveRow.value || (!('file_id' in operation) && !showNoteResults.value)) return
   const available = () => !disposed && tab.value === 'pending' && !session.state.view && !session.state.loading
     && !navigationBusy.value && !loading.value && !actionBusy.value && !dialog.value
   if (!available() || !(event.currentTarget instanceof HTMLElement) || !event.currentTarget.isConnected) return
@@ -806,6 +809,7 @@ async function inspect(event: Event, operation: PendingOperation | MutationInten
   try {
     if (operation.kind === 'save' || operation.kind === 'image') {
       notice.value = ''
+      if (operation.kind === 'save') checkingSaveRow.value = operation
       await inspectDraft({ ...operation }, current)
     } else {
       const row = 'file_id' in operation ? null : { ...operation }
@@ -825,7 +829,15 @@ async function inspect(event: Event, operation: PendingOperation | MutationInten
         showMutation(intent, doc)
       }
     }
-  } catch (error) { if (active()) listError.value = errorCode(error) }
+  } catch (error) {
+    if (active()) {
+      const code = errorCode(error)
+      listError.value = operation.kind === 'save' && code === 'MOBILE_SAVE_NOT_CONFIRMED'
+        ? 'MOBILE_PENDING_SAVE_CHANGED' : code
+    }
+  } finally {
+    if (checkingSaveRow.value === operation) checkingSaveRow.value = undefined
+  }
 }
 const discardBlocked = computed(() => saveUnsettled.value || session.state.composing || canvasFieldsPending.value
   || imageBlocked.value || actionBusy.value || navigationBusy.value)
@@ -1011,8 +1023,8 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
           <p v-if="!draftPage.items.length" class="empty-message">{{ copy.noDrafts }}</p>
         </template>
       </template>
-      <template v-else>
-        <button v-for="operation in pendingPage.items" :key="listRevision + '-' + operation.operation_id" class="note-row" @click="inspect($event, operation)"><strong>{{ operation.path }}</strong><span>{{ copy.check }} · {{ operation.kind }}</span><code>{{ operation.operation_id }}</code></button>
+      <template v-else-if="showNoteResults">
+        <button v-for="operation in pendingPage.items" :disabled="checkingSaveRow === operation" :key="listRevision + '-' + operation.operation_id" class="note-row" @click="inspect($event, operation)"><strong>{{ operation.path }}</strong><span>{{ copy.check }} · {{ operation.kind }}</span><code>{{ operation.operation_id }}</code></button>
         <p v-if="!loading && !pendingPage.items.length && !pausedFiles.size" class="empty-message">{{ copy.noPending }}</p>
       </template>
       <p v-if="loading" role="status">{{ copy.loading }}</p>

@@ -2919,6 +2919,95 @@ async function openPendingBoards() {
 }
 
 const pendingButtons = () => wrapper!.findAll('.notes-page .note-row')
+it.each(['committed', 'replaced', 'missing', 'changed base', 'commit during checkout', 'failed refresh',
+  'double click', 'late observation', 'unfiled current', 'foreign mutation', 'later save'])('pending first save recovery (%s)', async scenario => {
+  const path = 'New/手写.canvas', saved = board('first'), later = board('later input')
+  doc = { ...doc, file_id: 'first-file', path, content: saved, hash: await contentHash(saved) }
+  draft = { ...draft, file_id: null, path, base_hash: '', generation: 2, saved_generation: 0, content: later }
+  pending = { operation_id: 'first-save', draft_id: draft.id, file_id: null, path, expected: '',
+    generation: 1, content: saved, state: 'prepared', error: null }
+  const frozen = clone(pending)
+  const crossover = scenario === 'commit during checkout' || scenario === 'failed refresh'
+  const unfiled = scenario === 'unfiled current'
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  let checkouts = 0, failed = false
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    if (request.kind === 'list_pending' && pending) return { items: [{ operation_id: frozen.operation_id,
+      draft_id: draft.id, kind: 'save', path, destination: '', state: 'prepared', error: null }], total: 1 }
+    if (request.kind === 'list_pending' && scenario === 'failed refresh' && !failed) {
+      failed = true
+      throw Error('DATABASE_ERROR')
+    }
+    if (request.kind === 'observe_save') {
+      await gate
+      return { ...frozen, state: crossover || unfiled ? 'prepared' : 'committed' }
+    }
+    if (request.kind !== 'open_draft') return api(request)
+    checkouts++
+    if (!unfiled) {
+      draft = { ...draft, file_id: doc.file_id, base_hash: doc.hash, edit_session: 'checkout-' + checkouts, saved_generation: 1 }
+      pending = null
+    }
+    if (scenario === 'missing') present = false
+    const view = snapshot()
+    if (scenario === 'replaced' || unfiled) view.current = { ...doc, file_id: 'same-path-other-file' }
+    if (scenario === 'changed base') view.draft.base_hash = 'f'.repeat(64)
+    if (scenario === 'foreign mutation') view.pending_mutation = { operation_id: 'foreign', file_id: 'other',
+      kind: 'delete', path, destination: '', expected: doc.hash, state: 'prepared', error: null }
+    if (scenario === 'later save') {
+      view.draft.generation = 3
+      view.draft.saved_generation = 2
+      view.draft.base_hash = await contentHash(board('second'))
+    }
+    return view
+  })
+  const app = await start()
+  await app.get('button[title="Check operations"]').trigger('click'); await flushPromises()
+  host.mobileRequest.mockClear()
+  const old = pendingButtons()[0]
+  const refresh = async () => { await button('Refresh').trigger('click'); await flushPromises() }
+  await old.trigger('click')
+  if (scenario === 'double click') await old.trigger('click')
+  if (scenario === 'late observation') await refresh()
+  release(); await flushPromises()
+  if (scenario === 'late observation') {
+    expect(app.find('.editor-page').exists()).toBe(false)
+    expect(checkouts).toBe(0)
+  } else if (crossover || unfiled || scenario === 'changed base' || scenario === 'foreign mutation') {
+    await vi.waitFor(() => expect(app.get('.notes-page [role="alert"]').text()).toContain('Refresh'))
+    expect(app.find('.editor-page').exists()).toBe(false)
+    expect(pendingButtons()).toHaveLength(0)
+    await old.trigger('click'); await flushPromises()
+    expect(checkouts).toBe(1)
+    if (crossover) {
+      if (scenario === 'commit during checkout') {
+        await switchCanvasLanguage('zh-CN')
+        expect(app.get('.notes-page [role="alert"]').text()).toContain('恢复草稿')
+        await switchCanvasLanguage('en')
+      }
+      await refresh()
+      if (scenario === 'failed refresh') {
+        expect(failed).toBe(true)
+        expect(pendingButtons()).toHaveLength(0)
+        await refresh()
+      }
+      await app.get('button[title="Recover drafts"]').trigger('click'); await flushPromises()
+      await app.get('.notes-page .note-row').trigger('click'); await flushPromises()
+      expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(later)
+    }
+  } else {
+    await vi.waitFor(() => expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(later))
+    expect(button('Save').attributes('disabled') !== undefined).toBe(scenario === 'missing' || scenario === 'replaced')
+  }
+  const actions = host.mobileRequest.mock.calls.map(([r]) => r).filter(r => !r.kind.startsWith('list_'))
+  expect(actions).toEqual([{ kind: 'observe_save', operation_id: frozen.operation_id },
+    ...Array.from({ length: scenario === 'late observation' ? 0 : crossover ? 2 : 1 },
+      () => ({ kind: 'open_draft', draft_id: draft.id }))])
+  expect(doc.content).toBe(saved)
+  expect(draft.content).toBe(later)
+})
+
 async function openPendingDraft(kind: 'save' | 'image', scenario: string) {
   doc.path = draft.path = 'board.canvas'
   draft.content = doc.content = board('saved')

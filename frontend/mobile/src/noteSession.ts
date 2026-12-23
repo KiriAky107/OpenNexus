@@ -49,7 +49,7 @@ function requireSaveReceipt(result: SaveIntent, frozen: SavePayload, states: Sav
 
 // The pending list has no text, generation or file identity. Bind the checkout to
 // the observed receipt before installing its draft or enabling recovery controls.
-export function reviewListedSave(result: SaveIntent) {
+export async function reviewListedSave(result: SaveIntent) {
   const invalid = 'MOBILE_SAVE_NOT_CONFIRMED'
   if (!result || !Number.isSafeInteger(result.generation) || result.generation < 1
     || typeof result.content !== 'string' || typeof result.expected !== 'string'
@@ -59,8 +59,15 @@ export function reviewListedSave(result: SaveIntent) {
   }
   requireSaveState(result, ['prepared', 'committed', 'cancelled', 'rejected'])
   const original = { ...result }
+  // A first save has no prior file ID. Check its persisted base, not the current
+  // file or the draft text, both of which can change independently after saving.
+  const firstBase = original.file_id === null && original.state === 'committed' ? await contentHash(original.content) : null
   return (view: DraftView) => {
     const draft = view.draft
+    if (firstBase !== null && draft.saved_generation === original.generation && draft.base_hash !== firstBase) throw Error(invalid)
+    if (view.pending_mutation !== null && view.pending_mutation?.file_id !== draft.file_id) throw Error(invalid)
+    if (draft.file_id === null && (draft.saved_generation !== 0 || draft.base_hash !== ''
+      || view.current !== null || view.current_error !== null || view.pending_mutation !== null)) throw Error(invalid)
     if (view.pending_image != null || (original.file_id !== null && draft.file_id !== original.file_id)
       || (draft.generation === original.generation && draft.content !== original.content)) throw Error(invalid)
     if (original.state !== 'prepared') {
