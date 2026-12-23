@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { createImageSession } from './imageSession'
 import { createNoteSession } from './noteSession'
 import type { Draft, DraftView, ImageIntent, MobileRequest, NativeRequest } from './types'
@@ -246,6 +246,38 @@ it.each(['composition', 'invalid field', 'empty file'])('rejects a late picker w
   expect(h.image.state.pending).toBeNull()
   expect(h.image.state.unknown).toBe(false)
 })
+
+it.each(['flush', 'digest', 'reopen during read', 'reopen during prepare'])(
+  'stops the initial Canvas import after interruption during %s', async stage => {
+    const h = harness('normal', true)
+    await h.notes.openDraft('a'); h.image.bind()
+    const reopen = async () => { await h.notes.openDraft('a'); h.image.bind() }
+    const file = { size: h.file.size, arrayBuffer: async () => {
+      if (stage === 'reopen during read') await reopen()
+      return h.file.arrayBuffer()
+    } } as File
+    h.replies.image = async (kind, reply) => {
+      if (stage === 'reopen during prepare' && kind === 'prepare_canvas_image') await reopen()
+      return reply
+    }
+    const digest = crypto.subtle.digest.bind(crypto.subtle)
+    const hashing = vi.spyOn(crypto.subtle, 'digest').mockImplementation(async (algorithm, data) => {
+      if (stage === 'digest') h.image.pauseReview()
+      return digest(algorithm, data)
+    })
+    try {
+      const task = h.image.importFile(file, { x: 5, y: 7 }, h.key, 1)
+      if (stage === 'flush') h.image.pauseReview()
+      await task
+      expect(hashing).toHaveBeenCalledTimes(stage === 'digest' || stage === 'reopen during prepare' ? 1 : 0)
+    } finally { hashing.mockRestore() }
+    expect(h.calls.filter(r => r.kind === 'prepare_canvas_image')).toHaveLength(stage === 'reopen during prepare' ? 1 : 0)
+    expect(writes(h.calls)).toEqual([])
+    expect(h.image.state.busy).toBe(false)
+    expect(h.image.state.pending?.operation_id).toBe(stage === 'reopen during prepare' ? 'original-image-id' : undefined)
+    expect(h.inserted()).toBe(0)
+  },
+)
 
 it.each(['selection', 'file read', 'prepare reply'])('guards pending Canvas fields during %s', async phase => {
   const h = harness('normal', true)

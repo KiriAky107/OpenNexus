@@ -209,8 +209,13 @@ export function createImageSession(notes: ReturnType<typeof createNoteSession>, 
       requireReadyEditor()
     } catch (error) { state.error = errorCode(error); return }
     return perform(async active => {
+      const revision = reviewRevision
       const stillSelected = () => {
         if (!active() || generation !== notes.state.generation) return false
+        if (revision !== reviewRevision) {
+          state.error = 'MOBILE_IMAGE_SELECTION_PAUSED'
+          return false
+        }
         requireReadyEditor()
         return true
       }
@@ -247,6 +252,11 @@ export function createImageSession(notes: ReturnType<typeof createNoteSession>, 
       pendingLookup = null
       const original = { ...intent }
       state.pending = original
+      // A prepared import must keep its original ID even if the app was hidden.
+      if (revision !== reviewRevision) {
+        state.error = 'MOBILE_IMAGE_PREPARED_PAUSED'
+        return
+      }
       await apply(original, active)
     })
   }

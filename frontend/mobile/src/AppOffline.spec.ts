@@ -873,6 +873,106 @@ it('applies one reviewed Canvas image after reopening with no unfinished fields'
     .toEqual([{ kind: 'apply_image', operation_id: 'ready' }])
 })
 
+it.each(['before return', 'after return', 'cancel picker', 'replace draft', 'reading', 'prepared', 'lost prepare', 'sent'])(
+  'keeps the initial Canvas import tied to the foreground draft (%s)', async stage => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = board('saved')
+    const edited = JSON.parse(board('edited'))
+    const ink = emptyHandwriting()
+    ink.strokes.push({ id: 'original', color: '#123456', width: 3, points: [{ x: 9, y: 8, pressure: .7 }] })
+    edited.nodes[0].opennexusHandwriting = ink
+    draft.content = JSON.stringify(edited)
+    draft.generation = 1
+    const before = clone(draft)
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'prepare_canvas_image') {
+        image = pendingBoardImage('picked')
+        const after = JSON.parse(image.content_after)
+        Object.assign(after.nodes.at(-1), { x: request.x, y: request.y })
+        image.content_after = JSON.stringify(after)
+        const reply = clone(image)
+        if (stage === 'prepared' || stage === 'lost prepare') await gate
+        if (stage === 'lost prepare') throw Error('MOBILE_HOST_INTERRUPTED')
+        return reply
+      }
+      if (request.kind === 'read_image') return { content_base64: 'iVBORw0KGgpw' }
+      const result = await api(request)
+      if (request.kind === 'apply_image' && stage === 'sent') await gate
+      return result
+    })
+    const app = await start()
+    await openBoard()
+    const canvas = app.getComponent({ name: 'MobileCanvas' })
+    canvas.vm.$emit('image'); await flushPromises()
+    const picker = app.get('input[type="file"]')
+    const bytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 112])
+    const file = new File([bytes], 'selected.png', { type: 'image/png' })
+    const read = vi.spyOn(file, 'arrayBuffer').mockImplementation(async () => {
+      if (stage === 'reading') await gate
+      return bytes.buffer
+    })
+    Object.defineProperty(picker.element, 'files', { value: [file], configurable: true })
+    host.mobileRequest.mockClear()
+    const calls = () => host.mobileRequest.mock.calls.map(([r]) => r)
+    const writes = () => calls().filter(r => /^(prepare|apply|cancel|persist)_/.test(r.kind))
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+    const show = async (value: 'visible' | 'hidden') => {
+      visibility.mockReturnValue(value)
+      document.dispatchEvent(new Event('visibilitychange'))
+      await flushPromises()
+    }
+    try {
+      await show('hidden')
+      if (['before return', 'replace draft', 'cancel picker'].includes(stage)) {
+        await picker.trigger(stage === 'cancel picker' ? 'cancel' : 'change'); await flushPromises()
+        expect(read).not.toHaveBeenCalled()
+        if (stage === 'replace draft') await openBoard()
+        await show('visible')
+        await show('visible')
+      } else {
+        await show('visible')
+        await picker.trigger('change'); await flushPromises()
+        if (stage !== 'after return') {
+          if (stage === 'reading') expect(read).toHaveBeenCalledOnce()
+          else await vi.waitFor(() => expect(writes().at(-1)?.kind).toBe(stage === 'sent' ? 'apply_image' : 'prepare_canvas_image'))
+          await show('hidden')
+          await show('visible')
+        }
+      }
+    } finally { release(); visibility.mockRestore() }
+    await flushPromises()
+    if (stage === 'replace draft' || stage === 'cancel picker' || stage === 'reading') {
+      expect(read).toHaveBeenCalledTimes(stage === 'reading' ? 1 : 0)
+      expect(writes()).toEqual([])
+      expect(draft).toEqual(before)
+      expect(app.getComponent({ name: 'MobileCanvas' }).props('readOnly')).toBe(false)
+      if (stage === 'reading') expect(app.text()).toContain('Select the image again')
+      return
+    }
+    if (stage === 'prepared' || stage === 'lost prepare') {
+      expect(writes().map(r => r.kind)).toEqual(['prepare_canvas_image'])
+      expect(draft).toEqual(before)
+      expect(canvas.props('readOnly')).toBe(true)
+      if (stage === 'prepared') expect(app.text()).toContain('The image is ready to insert')
+      if (stage === 'lost prepare') {
+        await button('Check original result').trigger('click'); await flushPromises()
+        expect(writes()).toHaveLength(1)
+      }
+      expect(app.text()).toContain('picked')
+      await button('Retry original content').trigger('click'); await flushPromises()
+    }
+    await vi.waitFor(() => expect(canvas.props('readOnly')).toBe(false))
+    expect(read).toHaveBeenCalledOnce()
+    expect(writes().map(r => r.kind)).toEqual(['prepare_canvas_image', 'apply_image'])
+    expect(writes()[1]).toEqual({ kind: 'apply_image', operation_id: 'picked' })
+    expect(JSON.parse(draft.content).nodes).toEqual([...edited.nodes, expect.objectContaining({ id: 'image-picked', file: imagePath })])
+    expect(canvas.props('modelValue')).toBe(draft.content)
+    expect(doc.content).toBe(board('saved'))
+  },
+)
+
 it.each(['width', 'composition'])('keeps unfinished %s input if a Canvas picker returns late', async kind => {
   doc.path = draft.path = 'board.canvas'
   doc.content = draft.content = JSON.stringify({

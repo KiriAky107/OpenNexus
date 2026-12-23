@@ -60,6 +60,7 @@ interface ImagePicker {
   generation: number
   selection: ImageSelection
   input?: HTMLInputElement
+  file?: File
 }
 const imagePicker = shallowRef<ImagePicker>()
 const ready = ref(false), booting = ref(false), bootError = ref(''), version = ref('')
@@ -322,7 +323,8 @@ async function save() {
 function undo() { if (isCanvas.value) canvas.value?.undo(); else editor.value?.undo() }
 function redo() { if (isCanvas.value) canvas.value?.redo(); else editor.value?.redo() }
 async function selectImage() {
-  if (disposed || saveUnsettled.value || navigationBusy.value || imageBlocked.value || session.state.composing) return
+  if (disposed || document.visibilityState === 'hidden' || saveUnsettled.value || navigationBusy.value
+    || imageBlocked.value || session.state.composing) return
   const selection = isCanvas.value ? canvas.value?.imagePosition() : editor.value?.selection()
   if (!selection) return
   // Each request gets a separate file input. A late change must not consume a newer selection.
@@ -410,14 +412,23 @@ function reviewImage(event: Event, action: 'check' | 'retry' | 'cancel') {
   if (document.visibilityState === 'hidden' || imageReviewBusy.value || !currentReview(event, imageReview.value)) return
   return images[action]()
 }
-async function imageSelected(event: Event) {
-  const selected = imagePicker.value
-  if (disposed || !selected?.input || selected.input !== event.currentTarget) return
+function imageSelected(event: Event) {
+  const picker = imagePicker.value
+  if (disposed || !picker?.input || picker.input !== event.currentTarget) return
+  const file = event.type === 'cancel' ? undefined : picker.input.files?.[0]
+  picker.input.value = ''
+  picker.input = undefined
+  if (!file || saveUnsettled.value) { imagePicker.value = undefined; return }
+  // Android may deliver the file before the picker returns to the foreground.
+  picker.file = file
+  return importSelectedImage()
+}
+function importSelectedImage() {
+  const picker = imagePicker.value
+  if (disposed || !picker?.file || document.visibilityState !== 'visible') return
   imagePicker.value = undefined
-  if (event.type === 'cancel' || saveUnsettled.value) return
-  const file = selected.input.files?.[0]
-  selected.input.value = ''
-  if (file) await images.importFile(file, selected.selection, selected.key, selected.generation)
+  if (saveUnsettled.value || navigationBusy.value || imageBlocked.value) return
+  return images.importFile(picker.file, picker.selection, picker.key, picker.generation)
 }
 function beginSelection() {
   const revision = ++inspectionRevision, page = listRevision
@@ -866,14 +877,14 @@ async function discard() {
   } catch (error) { if (dialog.value === active) active.error = errorCode(error) }
   finally { if (dialog.value === active) active.busy = false }
 }
-function pause() {
-  if (document.visibilityState !== 'hidden') return
+function visibilityChanged() {
+  if (document.visibilityState === 'visible') { void importSelectedImage(); return }
   invalidateCopyCheck()
   images.pauseReview()
   void session.flush().catch(() => undefined)
 }
-onMounted(() => { void boot(); window.addEventListener('resize', resizeWorkspace); document.addEventListener('visibilitychange', pause) })
-onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspectionRevision++; void Promise.resolve(backListener?.unregister()).catch(() => undefined); backListener = undefined; window.removeEventListener('resize', resizeWorkspace); document.removeEventListener('visibilitychange', pause); images.dispose(); session.dispose() })
+onMounted(() => { void boot(); window.addEventListener('resize', resizeWorkspace); document.addEventListener('visibilitychange', visibilityChanged) })
+onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspectionRevision++; void Promise.resolve(backListener?.unregister()).catch(() => undefined); backListener = undefined; window.removeEventListener('resize', resizeWorkspace); document.removeEventListener('visibilitychange', visibilityChanged); imagePicker.value = undefined; images.dispose(); session.dispose() })
 </script>
 
 <template>
