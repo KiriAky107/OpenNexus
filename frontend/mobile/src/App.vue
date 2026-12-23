@@ -176,7 +176,7 @@ const pausedMutation = shallowRef<MutationDialog>()
 // Pending-list reviews can outlive their row. Retain receipts, never their document previews.
 const pausedFiles = shallowReactive(new Map<string, MutationIntent>())
 const unlistedReceipts = computed(() => Array.from(pausedFiles.values()).filter(intent =>
-  !pendingPage.value.items.some(row => row.operation_id === intent.operation_id && row.kind === intent.kind
+  listError.value || !pendingPage.value.items.some(row => row.operation_id === intent.operation_id && row.kind === intent.kind
     && row.path === intent.path && row.destination === intent.destination && row.state === 'prepared' && row.draft_id === null)))
 type FileRequest = Omit<MutationIntent, 'operation_id' | 'state' | 'error'>
 const interruptedPrepare = shallowRef<{ request: FileRequest; generation: number; error: string }>()
@@ -245,7 +245,7 @@ async function load() {
       return
     }
     notePage.value = notes; draftPage.value = drafts; pendingPage.value = pending
-  } catch (error) { if (!disposed && revision === listRevision) listError.value = errorCode(error) }
+  } catch (error) { if (!disposed && revision === listRevision) listError.value = errorCode(error) || 'MOBILE_OPERATION_FAILED' }
   finally { if (!disposed && revision === listRevision) loading.value = false }
 }
 async function boot() {
@@ -792,24 +792,26 @@ async function inspectDraft(row: PendingOperation, current: () => boolean) {
   await load()
 }
 
-const checkingSaveRow = shallowRef<PendingOperation>()
+// A refresh replaces row objects while the original checks can still be running.
+const checkingOperations = shallowReactive(new Set<string>())
 async function inspect(event: Event, operation: PendingOperation | MutationIntent) {
-  if (operation === checkingSaveRow.value || (!('file_id' in operation) && !showNoteResults.value)) return
+  const id = operation.operation_id
+  if (checkingOperations.has(id) || (!('file_id' in operation) && !showNoteResults.value)) return
   const available = () => !disposed && tab.value === 'pending' && !session.state.view && !session.state.loading
     && !navigationBusy.value && !loading.value && !actionBusy.value && !dialog.value
   if (!available() || !(event.currentTarget instanceof HTMLElement) || !event.currentTarget.isConnected) return
+  const paused = pausedFiles.get(id)
+  if ('file_id' in operation ? paused !== operation : !pendingPage.value.items.includes(operation)) return
   const revision = ++inspectionRevision, page = listRevision
   const current = () => !disposed && revision === inspectionRevision && page === listRevision
     && tab.value === 'pending' && !navigationBusy.value && !dialog.value
   const active = () => available() && current()
-  const paused = pausedFiles.get(operation.operation_id)
-  if ('file_id' in operation ? paused !== operation : !pendingPage.value.items.includes(operation)) return
   if (paused && paused.kind !== operation.kind) { listError.value = 'MOBILE_MUTATION_NOT_CONFIRMED'; return }
-  listError.value = ''
+  // Checking an independently retained receipt cannot restore a failed list.
+  checkingOperations.add(id)
   try {
     if (operation.kind === 'save' || operation.kind === 'image') {
       notice.value = ''
-      if (operation.kind === 'save') checkingSaveRow.value = operation
       await inspectDraft({ ...operation }, current)
     } else {
       const row = 'file_id' in operation ? null : { ...operation }
@@ -831,12 +833,12 @@ async function inspect(event: Event, operation: PendingOperation | MutationInten
     }
   } catch (error) {
     if (active()) {
-      const code = errorCode(error)
+      const code = errorCode(error) || 'MOBILE_OPERATION_FAILED'
       listError.value = operation.kind === 'save' && code === 'MOBILE_SAVE_NOT_CONFIRMED'
         ? 'MOBILE_PENDING_SAVE_CHANGED' : code
     }
   } finally {
-    if (checkingSaveRow.value === operation) checkingSaveRow.value = undefined
+    checkingOperations.delete(id)
   }
 }
 const discardBlocked = computed(() => saveUnsettled.value || session.state.composing || canvasFieldsPending.value
@@ -995,7 +997,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
       <template v-if="tab === 'pending'">
         <section v-for="receipt in unlistedReceipts" :key="receipt.operation_id" class="feedback" role="alert">
           <p>{{ displayError('MOBILE_MUTATION_NOT_CONFIRMED') }} {{ receipt.path }} <code>{{ receipt.operation_id }}</code></p>
-          <button class="quiet" :disabled="loading || actionBusy || navigationBusy" @click="inspect($event, receipt)">{{ copy.check }}</button>
+          <button class="quiet" :disabled="loading || actionBusy || navigationBusy || checkingOperations.has(receipt.operation_id)" @click="inspect($event, receipt)">{{ copy.check }}</button>
         </section>
       </template>
       <p class="vault-status">{{ copy.ready }}</p>
@@ -1024,7 +1026,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
         </template>
       </template>
       <template v-else-if="showNoteResults">
-        <button v-for="operation in pendingPage.items" :disabled="checkingSaveRow === operation" :key="listRevision + '-' + operation.operation_id" class="note-row" @click="inspect($event, operation)"><strong>{{ operation.path }}</strong><span>{{ copy.check }} · {{ operation.kind }}</span><code>{{ operation.operation_id }}</code></button>
+        <button v-for="operation in pendingPage.items" :disabled="checkingOperations.has(operation.operation_id)" :key="listRevision + '-' + operation.operation_id" class="note-row" @click="inspect($event, operation)"><strong>{{ operation.path }}</strong><span>{{ copy.check }} · {{ operation.kind }}</span><code>{{ operation.operation_id }}</code></button>
         <p v-if="!loading && !pendingPage.items.length && !pausedFiles.size" class="empty-message">{{ copy.noPending }}</p>
       </template>
       <p v-if="loading" role="status">{{ copy.loading }}</p>

@@ -3131,6 +3131,95 @@ async function pausePendingBoard(index: number) {
   await wrapper!.get('.mobile-dialog .button-row button').trigger('click'); await flushPromises()
 }
 
+it.each(['return to first', 'refresh', 'late failure'])(
+  'keeps interleaved pending save checks bound to the latest selection (%s)', async mode => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = board('saved')
+    prepareBoardSave('selected')
+    const later = JSON.parse(board('later text'))
+    const ink = emptyHandwriting()
+    ink.strokes.push({ id: 'ink-a', color: '#123456', width: 3, points: [{ x: 20, y: 40, pressure: .5 }] })
+    later.nodes[0].opennexusHandwriting = ink
+    draft.generation++
+    draft.content = JSON.stringify(later)
+    const before = clone(draft)
+    const rows = ['other', 'selected'].map(id => ({ operation_id: id, kind: 'save',
+      draft_id: id === 'selected' ? draft.id : 'other-draft', path: id === 'selected' ? draft.path : 'other.canvas',
+      destination: '', state: 'prepared', error: null }))
+    let releaseOther!: () => void, releaseSelected!: () => void
+    const other = new Promise<void>(resolve => { releaseOther = resolve })
+    const selected = new Promise<void>(resolve => { releaseSelected = resolve })
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'list_pending') return { items: clone(rows), total: 2 }
+      if (request.kind === 'observe_save') {
+        if (request.operation_id === 'other') {
+          await other
+          if (mode === 'late failure') throw Error('DATABASE_ERROR')
+          return { ...pending, operation_id: 'other', draft_id: 'other-draft', path: 'other.canvas' }
+        }
+        await selected
+        return clone(pending)
+      }
+      return api(request)
+    })
+    const app = await start()
+    await app.get('button[title="Check operations"]').trigger('click'); await flushPromises()
+    host.mobileRequest.mockClear()
+    await pendingButtons()[0].trigger('click')
+    if (mode === 'refresh') {
+      await button('Refresh').trigger('click'); await flushPromises()
+      await pendingButtons()[0].trigger('click')
+    }
+    await pendingButtons()[1].trigger('click')
+    if (mode === 'return to first') await pendingButtons()[0].trigger('click')
+    releaseSelected(); await flushPromises()
+    releaseOther(); await flushPromises()
+    const actions = host.mobileRequest.mock.calls.map(([r]) => r).filter(r => !r.kind.startsWith('list_'))
+    expect(actions).toEqual([{ kind: 'observe_save', operation_id: 'other' },
+      { kind: 'observe_save', operation_id: 'selected' }, { kind: 'open_draft', draft_id: draft.id }])
+    expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(before.content)
+    expect(app.text()).not.toContain('DATABASE_ERROR')
+    expect(draft).toEqual(before)
+  },
+)
+
+it.each(['listed', 'unlisted', 'empty error', 'double click'])(
+  'keeps interleaved pending file checks available without reviving stale rows (%s)', async mode => {
+    const { rows, observe } = await openPendingBoards()
+    const original = { ...rows[0], file_id: 'first', expected: doc.hash, state: 'committed' }
+    await pausePendingBoard(0)
+    const refresh = async () => { await button('Refresh').trigger('click'); await flushPromises() }
+    if (mode !== 'listed') { rows.shift(); await refresh() }
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let fail = true
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'list_pending' && fail) throw Error(mode === 'empty error' ? '' : 'DATABASE_ERROR')
+      if (request.kind === 'observe_mutation') { await gate; return clone(original) }
+      return observe(request)
+    })
+    host.mobileRequest.mockClear()
+    await refresh()
+    expect(pendingButtons()).toHaveLength(0)
+    const check = button('Check original result')
+    await check.trigger('click')
+    if (mode === 'double click') await check.trigger('click')
+    expect(pendingButtons()).toHaveLength(0)
+    release(); await flushPromises()
+    expect(mutationCalls()).toEqual([{ kind: 'observe_mutation', operation_id: 'first' }])
+    expect(wrapper!.get('.mobile-dialog').text()).toContain('Completed')
+    await wrapper!.get('.mobile-dialog .button-row button').trigger('click'); await flushPromises()
+    expect(pendingButtons()).toHaveLength(0)
+    expect(wrapper!.find('.notes-page [role="alert"]').exists()).toBe(true)
+    if (mode === 'listed') rows.shift()
+    fail = false
+    await refresh()
+    expect(pendingButtons().map(row => row.get('code').text())).toEqual(['second'])
+    expect(wrapper!.find('.notes-page [role="alert"]').exists()).toBe(false)
+    expect(mutationCalls()).toHaveLength(1)
+  },
+)
+
 it('keeps two interrupted pending file reviews independent even after their rows disappear', async () => {
   const { rows, observe } = await openPendingBoards()
   await pausePendingBoard(0)
