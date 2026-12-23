@@ -65,9 +65,6 @@ export async function reviewListedSave(result: SaveIntent) {
   return (view: DraftView) => {
     const draft = view.draft
     if (firstBase !== null && draft.saved_generation === original.generation && draft.base_hash !== firstBase) throw Error(invalid)
-    if (view.pending_mutation !== null && view.pending_mutation?.file_id !== draft.file_id) throw Error(invalid)
-    if (draft.file_id === null && (draft.saved_generation !== 0 || draft.base_hash !== ''
-      || view.current !== null || view.current_error !== null || view.pending_mutation !== null)) throw Error(invalid)
     if (view.pending_image != null || (original.file_id !== null && draft.file_id !== original.file_id)
       || (draft.generation === original.generation && draft.content !== original.content)) throw Error(invalid)
     if (original.state !== 'prepared') {

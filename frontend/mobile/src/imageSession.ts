@@ -40,10 +40,13 @@ function matchesCanvasInsertion(intent: ImageIntent, point?: { x: number; y: num
     const after = JSON.parse(intent.content_after)
     if (!Object.hasOwn(expected, 'nodes')) expected.nodes = []
     if (!Array.isArray(expected.nodes) || !Array.isArray(after.nodes)) return false
+    // Multiple nodes can reference the same attachment. Each needs a unique ID.
+    const id = `image-${intent.operation_id}`
+    if (expected.nodes.some((node: { id?: unknown }) => node.id === id)) return false
     const { x, y } = point ?? after.nodes.at(-1)
     if (![x, y].every(n => Number.isSafeInteger(n) && Math.abs(n) <= 1_000_000)) return false
     expected.nodes.push({
-      id: `image-${intent.operation_id}`, type: 'file', file: intent.asset_path,
+      id, type: 'file', file: intent.asset_path,
       x, y, width: 320, height: 240,
     })
     return sameJson(expected, after)
@@ -109,6 +112,10 @@ export function reviewListedImage(result: ImageIntent, destination: string) {
       return
     }
     if (view.pending_image !== null) throw Error(invalidReceipt)
+    // Cancelling clears the intent without editing the draft. Later edits can
+    // legitimately remove the image or change the surrounding handwriting.
+    if (original.state === 'cancelled' && view.draft.generation === original.generation
+      && view.draft.content !== original.content_before) throw Error(invalidReceipt)
     if (original.state === 'committed') {
       requireInsertion(original)
       if (view.draft.generation <= original.generation || (view.draft.generation === original.generation + 1

@@ -495,6 +495,7 @@ async function reopenedCanvas(variant: string) {
   const nodes = ['a', 'b'].map((id, i) => ({ id, type: 'text', x: i * 140, y: 0, width: 120, height: 80, text: id }))
   const edges = [{ id: 'e', fromNode: 'a', toNode: 'b' }]
   const extra = { original: ['keep', 'all'] }
+  if (variant === 'existing image ID') nodes.push({ ...nodes[0]!, id: 'image-old' })
   draft.content = JSON.stringify({ nodes, edges, extra })
   const image = { file: imagePath, id: 'image-old', type: 'file', x: -100, y: 200, width: 320, height: 240 }
   if (variant === 'node') nodes[0]!.text = 'changed'
@@ -515,7 +516,7 @@ async function reopenedCanvas(variant: string) {
   return h
 }
 
-it.each(['node', 'edge', 'metadata', 'duplicate', 'id', 'width', 'fraction', 'bounds', 'file'])(
+it.each(['node', 'edge', 'metadata', 'duplicate', 'existing image ID', 'id', 'width', 'fraction', 'bounds', 'file'])(
   'blocks a changed reopened Canvas image (%s) but allows cancelling the original', async variant => {
     const h = await reopenedCanvas(variant)
     const before = h.notes.state.content

@@ -784,6 +784,11 @@ async function inspectDraft(row: PendingOperation, current: () => boolean) {
         || !draft.edit_session.trim() || typeof draft.content !== 'string' || !Number.isSafeInteger(draft.generation)
         || draft.generation < generation || !Number.isSafeInteger(draft.saved_generation)
         || draft.saved_generation < 0 || draft.saved_generation > draft.generation) throw Error(invalid)
+      // Both save and image recovery must belong to this checkout. A replaced
+      // file may still be rescued through its draft, even when current differs.
+      if (view.pending_mutation !== null && view.pending_mutation?.file_id !== draft.file_id) throw Error(invalid)
+      if (draft.file_id === null && (draft.saved_generation !== 0 || draft.base_hash !== ''
+        || view.current !== null || view.current_error !== null || view.pending_mutation !== null)) throw Error(invalid)
       validate(view)
     },
   })
@@ -834,8 +839,9 @@ async function inspect(event: Event, operation: PendingOperation | MutationInten
   } catch (error) {
     if (active()) {
       const code = errorCode(error) || 'MOBILE_OPERATION_FAILED'
-      listError.value = operation.kind === 'save' && code === 'MOBILE_SAVE_NOT_CONFIRMED'
-        ? 'MOBILE_PENDING_SAVE_CHANGED' : code
+      if (operation.kind === 'save' && code === 'MOBILE_SAVE_NOT_CONFIRMED') listError.value = 'MOBILE_PENDING_SAVE_CHANGED'
+      else if (operation.kind === 'image' && code === 'MOBILE_IMAGE_NOT_CONFIRMED') listError.value = 'MOBILE_PENDING_IMAGE_CHANGED'
+      else listError.value = code
     }
   } finally {
     checkingOperations.delete(id)

@@ -98,6 +98,7 @@ const errors: Record<string, [string, string]> = {
   DRAFT_REQUIRES_SAVE: ['请先保存或处理当前草稿。', 'Save or resolve the current draft first.'],
   MOBILE_IMAGE_NOT_CONFIRMED: ['未能确认这次图片导入。请先核对原操作的结果，当前输入已保留。', 'Could not confirm this image import. Check the original result. Your current input was kept.'],
   MOBILE_MUTATION_NOT_CONFIRMED: ['无法确认此次文件操作。请核对原操作结果。', 'Could not confirm this file action. Check the original result.'],
+  MOBILE_PENDING_IMAGE_CHANGED: ['未能确认这次图片导入。请刷新操作列表，或到“恢复草稿”中核对图片和后续编辑。', 'Could not confirm this image import. Refresh the list or check Recover drafts for the image and later edits.'],
   MOBILE_PENDING_SAVE_CHANGED: ['未能确认这次保存。请刷新后重新选择，或到“恢复草稿”中查看后续编辑。', 'Could not confirm this save. Refresh and select it again, or check Recover drafts for later edits.'],
   MOBILE_SAVE_NOT_CONFIRMED: ['未能确认这次保存。请先核对原操作的结果，当前输入已保留。', 'Could not confirm this save. Check the original result. Your current input was kept.'],
   PENDING_SAVE_REQUIRES_REVIEW: ['先核对原保存操作，再决定是否按原内容重试。', 'Check the original save before deciding whether to retry its content.'],

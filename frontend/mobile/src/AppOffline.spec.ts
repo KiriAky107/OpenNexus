@@ -3008,6 +3008,86 @@ it.each(['committed', 'replaced', 'missing', 'changed base', 'commit during chec
   expect(draft.content).toBe(later)
 })
 
+it.each(['commit during checkout', 'failed refresh', 'later ink', 'later removal', 'same asset', 'existing image ID',
+  'cancelled mismatch', 'cancelled unchanged', 'cancelled later', 'foreign mutation', 'unfiled current'])(
+  'checks a listed Canvas import against the recovered draft (%s)', async scenario => {
+    doc.path = draft.path = 'folder/board.canvas'
+    const original = JSON.parse(board('saved'))
+    if (scenario === 'existing image ID' || scenario === 'same asset') {
+      original.nodes.push({ id: scenario === 'same asset' ? 'older' : 'image-selected',
+        type: 'file', file: imagePath, x: 10, y: 20, width: 320, height: 240 })
+    }
+    doc.content = draft.content = JSON.stringify(original)
+    if (scenario === 'unfiled current') draft = { ...draft, file_id: null, generation: 1, base_hash: '' }
+    image = pendingBoardImage('selected')
+    const receipt = clone(image)
+    const row = { operation_id: receipt.operation_id, kind: 'image', draft_id: draft.id, path: draft.path,
+      destination: imagePath, state: 'prepared', error: null }
+    const crossover = scenario === 'commit during checkout' || scenario === 'failed refresh'
+    const cancelled = scenario.startsWith('cancelled')
+    const after = JSON.parse(cancelled ? receipt.content_before : receipt.content_after)
+    if (scenario === 'later removal') after.nodes.pop()
+    const later = crossover || scenario.startsWith('later') || scenario === 'cancelled later'
+    if (later || scenario === 'cancelled mismatch') {
+      const ink = emptyHandwriting()
+      ink.strokes.push({ id: 'new', color: '#123456', width: 3, points: [{ x: 7, y: 9, pressure: .5 }] })
+      after.nodes[0].opennexusHandwriting = ink
+    }
+    const recovered = JSON.stringify(after)
+    let failed = false
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'list_pending') {
+        if (!image && scenario === 'failed refresh' && !failed) { failed = true; throw Error('DATABASE_ERROR') }
+        return { items: image ? [clone(row)] : [], total: image ? 1 : 0 }
+      }
+      if (request.kind === 'read_image') return { content_base64: 'iVBORw0KGgoA' }
+      if (request.kind === 'observe_image') return { ...receipt, state: crossover ? 'prepared' : cancelled ? 'cancelled' : 'committed' }
+      if (request.kind !== 'open_draft') return api(request)
+      if (image) {
+        draft = { ...draft, generation: receipt.generation + (cancelled ? 0 : 1) + (later ? 1 : 0), content: recovered }
+        image = null
+      }
+      const view = snapshot()
+      if (scenario === 'foreign mutation') view.pending_mutation = { operation_id: 'wrong', kind: 'delete',
+        file_id: 'other', expected: doc.hash, path: draft.path, destination: '', state: 'prepared', error: null }
+      if (scenario === 'unfiled current') view.current = clone(doc)
+      return view
+    })
+    const app = await start()
+    await app.get('button[title="Check operations"]').trigger('click'); await flushPromises()
+    host.mobileRequest.mockClear()
+    const stale = pendingButtons()[0]
+    await stale.trigger('click'); await flushPromises()
+    const invalid = ['existing image ID', 'cancelled mismatch', 'foreign mutation', 'unfiled current'].includes(scenario)
+    if (invalid || crossover) {
+      expect(app.find('.editor-page').exists()).toBe(false)
+      expect(pendingButtons()).toHaveLength(0)
+      expect(app.get('.notes-page [role="alert"]').text()).toContain('Refresh')
+      await stale.trigger('click'); await flushPromises()
+    }
+    if (crossover) {
+      await switchCanvasLanguage('zh-CN')
+      expect(app.get('.notes-page [role="alert"]').text()).toContain('恢复草稿')
+      await switchCanvasLanguage('en')
+      await button('Refresh').trigger('click'); await flushPromises()
+      expect(failed).toBe(scenario === 'failed refresh')
+      expect(pendingButtons()).toHaveLength(0)
+      await app.get('button[title="Recover drafts"]').trigger('click'); await flushPromises()
+      await app.get('.notes-page .note-row').trigger('click'); await flushPromises()
+    }
+    if (!invalid) {
+      expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(recovered)
+      expect(app.text()).not.toContain('Retry original content')
+    }
+    const actions = host.mobileRequest.mock.calls.map(([r]) => r).filter(r => !r.kind.startsWith('list_'))
+    expect(actions).toEqual([{ kind: 'observe_image', operation_id: receipt.operation_id },
+      ...Array.from({ length: crossover ? 2 : 1 }, () => ({ kind: 'open_draft', draft_id: draft.id })),
+      ...(!invalid && !cancelled && scenario !== 'later removal' ? [{ kind: 'read_image', path: imagePath }] : [])])
+    expect(doc.content).toBe(receipt.content_before)
+    expect(draft.content).toBe(recovered)
+  },
+)
+
 async function openPendingDraft(kind: 'save' | 'image', scenario: string) {
   doc.path = draft.path = 'board.canvas'
   draft.content = doc.content = board('saved')
