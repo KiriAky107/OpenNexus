@@ -432,15 +432,30 @@ function openNote(entry: Entry) {
 function openDraft(row: DraftSummary) {
   if (disposed || tab.value !== 'drafts' || session.state.view || session.state.loading
     || !showNoteResults.value || !draftPage.value.items.includes(row)) return
-  const { id, file_id, path, generation, saved_generation } = row
+  const { id, file_id, path, generation, saved_generation, bytes } = row
+  // Checkout rotates the edit session, so reject malformed list rows before requesting it.
+  if (typeof id !== 'string' || !id.trim() || typeof path !== 'string' || !path.trim()
+    || (file_id !== null && (typeof file_id !== 'string' || !file_id.trim()))
+    || !Number.isSafeInteger(generation) || !Number.isSafeInteger(saved_generation)
+    || saved_generation < 0 || saved_generation > generation || !Number.isSafeInteger(bytes) || bytes < 0
+    || (file_id === null && (generation < 1 || saved_generation !== 0))) {
+    session.reportError('MOBILE_EDITOR_CONTENT_CHANGED')
+    return
+  }
   const active = beginSelection()
   void runEditor(() => session.openDraft(id, {
     active,
-    validate({ draft }) {
+    validate({ draft, current, current_error, pending_mutation }) {
       if (!draft || draft.file_id !== file_id || draft.path !== path
-        || !Number.isSafeInteger(generation) || !Number.isSafeInteger(saved_generation)
-        || saved_generation < 0 || saved_generation > generation
         || draft.generation < generation || draft.saved_generation < saved_generation) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+      // The native list counts UTF-8 bytes. A later edit may legitimately change the size.
+      if (draft.generation === generation && (typeof draft.content !== 'string'
+        || new TextEncoder().encode(draft.content).length !== bytes)) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+      // An unfiled draft cannot own a file revision or its pending mutation.
+      if (file_id === null && (draft.saved_generation !== 0 || draft.base_hash !== ''
+        || current !== null || current_error !== null || pending_mutation !== null)) {
+        throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+      }
     },
   }))
 }

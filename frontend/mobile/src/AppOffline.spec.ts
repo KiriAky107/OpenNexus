@@ -24,7 +24,7 @@ const snapshot = (): DraftView => clone({ draft, current: draft.file_id && prese
 async function api(request: MobileRequest): Promise<unknown> {
   switch (request.kind) {
     case 'list_notes': return { items: present ? [clone(doc)] : [], total: present ? 1 : 0, directories: [], unsearched_large_notes: 0 }
-    case 'list_drafts': return { items: draft.generation !== draft.saved_generation || !draft.file_id ? [{ ...clone(draft), bytes: draft.content.length }] : [], total: draft.generation !== draft.saved_generation || !draft.file_id ? 1 : 0 }
+    case 'list_drafts': return { items: draft.generation !== draft.saved_generation || !draft.file_id ? [{ ...clone(draft), bytes: new TextEncoder().encode(draft.content).length }] : [], total: draft.generation !== draft.saved_generation || !draft.file_id ? 1 : 0 }
     case 'list_pending': return { items: [], total: 0 }
     case 'open_note': case 'open_draft': case 'draft_status': return snapshot()
     case 'read_note': return clone(doc)
@@ -1915,6 +1915,87 @@ it.each(['lost', 'occupied', 'new input', 'wrong content', 'late response', 'new
     expect(requests.filter(r => r.kind.endsWith('_save')).map(r => r.kind)).toEqual(['prepare_save', 'apply_save'])
     expect(pending).toEqual(original)
     expect(doc.content).toBe(board('saved'))
+  },
+)
+
+it.each(['original', 'RAM only', 'copy', 'occupied', 'newer', 'swapped ID', 'wrong bytes', 'foreign file',
+  'foreign base', 'false save', 'foreign error', 'foreign mutation', 'invalid size', 'zero generation'])(
+  'recovers only the selected stored canvas after a lost copy reply (%s)', async scenario => {
+    const { canvas } = await applyReviewedInk(true)
+    const path = '手写/Copy.canvas'
+    let copy: Draft | undefined
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'apply_save') throw Error('MOBILE_HOST_INTERRUPTED')
+      if (request.kind === 'persist_draft' && request.generation > 3) throw Error('DRAFT_SESSION_CHANGED')
+      if (request.kind !== 'create_draft') return api(request)
+      if (scenario !== 'RAM only') {
+        copy = { id: 'copy-id', file_id: null, base_hash: '', path: request.path, generation: 1, saved_generation: 0,
+          edit_session: 'copy-session', content: scenario === 'occupied' ? board('different') : request.content! }
+      }
+      throw Error('MOBILE_HOST_INTERRUPTED')
+    })
+    await button('Save').trigger('click'); await flushPromises()
+    const original = snapshot()
+    expect(original.pending_save?.operation_id).toBe('original-native-save')
+    await (await selectBoardText()).setValue('仅在编辑器中 \u{1f58b}')
+    const latest = String(canvas.props('modelValue'))
+    expect(latest).not.toBe(original.draft.content)
+    await button('Keep as a new note').trigger('click')
+    await wrapper!.get('.mobile-dialog input').setValue(path)
+    await wrapper!.get('.mobile-dialog form').trigger('submit'); await flushPromises()
+    expect(button('Check local copy').attributes('disabled')).toBeUndefined()
+    expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'create_draft').map(([r]) => r))
+      .toEqual([{ kind: 'create_draft', path, content: latest }])
+    wrapper!.unmount(); wrapper = undefined
+
+    // A fresh renderer gets only native list rows and the selected checkout.
+    const stored = copy ? [copy, original.draft] : [original.draft]
+    const items = stored.map(({ id, file_id, path, generation, saved_generation, content }) =>
+      ({ id, file_id, path, generation, saved_generation, bytes: new TextEncoder().encode(content).length }))
+    if (scenario === 'invalid size') items[0].bytes = -1
+    if (scenario === 'zero generation') items[0].generation = 0
+    const startAt = host.mobileRequest.mock.calls.length
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'list_drafts') return { items, total: items.length }
+      if (request.kind !== 'open_draft') return api(request)
+      if (request.draft_id === original.draft.id) {
+        return { ...original, draft: { ...original.draft, edit_session: 'reopened' } }
+      }
+      const view: DraftView = { draft: { ...copy!, edit_session: 'fresh' }, current: null, current_error: null,
+        pending_save: null, pending_mutation: null, pending_image: null }
+      if (scenario === 'swapped ID') view.draft.id = 'replacement'
+      if (scenario === 'wrong bytes') view.draft.content = board('shorter')
+      if (scenario === 'foreign file') view.current = clone(doc)
+      if (scenario === 'foreign error') view.current_error = 'FILE_NOT_FOUND'
+      if (scenario === 'foreign mutation') view.pending_mutation = {
+        operation_id: 'unrelated', file_id: doc.file_id, kind: 'delete', path: doc.path,
+        destination: '', expected: doc.hash, state: 'prepared', error: null,
+      }
+      if (scenario === 'foreign base') view.draft.base_hash = doc.hash
+      if (scenario === 'false save') view.draft.saved_generation = 1
+      if (scenario === 'newer') { view.draft.generation++; view.draft.content = board('later edit') }
+      return view
+    })
+    const app = await start()
+    await app.get('button[title="Recover drafts"]').trigger('click'); await flushPromises()
+    const rows = app.findAll('.notes-page .note-row')
+    expect(rows.map(row => row.get('strong').text())).toEqual(items.map(item => item.path))
+    const source = scenario === 'original' || scenario === 'RAM only'
+    const selected = source ? original.draft : copy!
+    await rows.find(row => row.get('strong').text() === selected.path)!.trigger('click'); await flushPromises()
+    if (!source && !['copy', 'occupied', 'newer'].includes(scenario)) {
+      expect(app.find('.editor-page').exists()).toBe(false)
+      expect(app.find('.notes-page').exists()).toBe(true)
+    } else {
+      const content = app.getComponent({ name: 'MobileCanvas' }).props('modelValue')
+      expect(content).toBe(scenario === 'newer' ? board('later edit') : selected.content)
+      expect(content === latest).toBe(scenario === 'copy')
+      expect(app.text().includes('original-native-save')).toBe(source)
+    }
+    const actions = host.mobileRequest.mock.calls.slice(startAt).map(([r]) => r).filter(r => !r.kind.startsWith('list_'))
+    const invalidRow = scenario === 'invalid size' || scenario === 'zero generation'
+    expect(actions).toEqual(invalidRow ? [] : [{ kind: 'open_draft', draft_id: selected.id }])
+    expect(snapshot()).toEqual(original)
   },
 )
 
