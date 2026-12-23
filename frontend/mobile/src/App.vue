@@ -958,12 +958,16 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
         <p v-if="images.state.busy" role="status">{{ copy.importingImage }}</p>
         <p v-if="images.state.error" role="alert">{{ displayError(images.state.error) }} <small>{{ images.state.error }}</small></p>
         <template v-if="images.state.pending || images.state.unknown">
-          <p>{{ copy.imagePending }}</p>
+          <p v-if="images.state.pending?.state === 'committed'">{{ copy.imageCommitted }}</p>
+          <p v-else-if="images.state.pending?.state === 'cancelled'">{{ copy.imageCancelled }}</p>
+          <p v-else>{{ copy.imagePending }}</p>
           <details v-if="images.state.pending"><summary>{{ copy.details }}</summary><code>{{ images.state.pending.operation_id }}</code><p>{{ images.state.pending.reference }}</p><code>{{ images.state.pending.hash }}</code><pre>{{ images.state.pending.content_after }}</pre></details>
           <div class="button-row">
             <button class="quiet" :disabled="imageReviewBusy" @click="reviewImage($event, 'check')">{{ copy.check }}</button>
-            <button v-if="images.state.pending" :disabled="imageReviewBusy" @click="reviewImage($event, 'retry')">{{ copy.retryOriginal }}</button>
-            <button v-if="images.state.pending" class="quiet" :disabled="imageReviewBusy" @click="reviewImage($event, 'cancel')">{{ copy.cancelOriginal }}</button>
+            <template v-if="images.state.pending?.state === 'prepared'">
+              <button :disabled="imageReviewBusy" @click="reviewImage($event, 'retry')">{{ copy.retryOriginal }}</button>
+              <button class="quiet" :disabled="imageReviewBusy" @click="reviewImage($event, 'cancel')">{{ copy.cancelOriginal }}</button>
+            </template>
           </div>
         </template>
       </section>

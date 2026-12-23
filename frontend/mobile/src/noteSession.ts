@@ -189,6 +189,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   }
   // The last acknowledged draft can differ from both the open view and live input.
   let persistedContent = ''
+  let imageAwaitingStatus: number | null = null
   function rememberDraft(generation: number, content: string) {
     state.persistedGeneration = generation
     persistedContent = content
@@ -227,6 +228,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     resetFirstSave()
     unconfirmedPrepare = null
     state.view = view; state.content = view.draft.content; state.generation = view.draft.generation
+    imageAwaitingStatus = null
     rememberDraft(view.draft.generation, view.draft.content)
     state.savedGeneration = view.draft.saved_generation
     state.pendingSave = view.pending_save; state.unknownSave = Boolean(view.pending_save)
@@ -241,6 +243,9 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   }
   async function persist(c: Capture, owner: number) {
     if (!current(c)) throw new Error('DRAFT_SESSION_CHANGED')
+    // Applying an image already wrote this generation. A background flush must
+    // never replace the independent status check with a second draft write.
+    if (c.generation === imageAwaitingStatus) throw new Error('MOBILE_IMAGE_NOT_CONFIRMED')
     const fileId = state.view!.draft.file_id
     state.persisting = true
     try {
@@ -405,6 +410,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     }
     state.view = result
     rememberDraft(result.draft.generation, result.draft.content)
+    if (source === 'image') imageAwaitingStatus = null
     if (source !== 'status') return
     unconfirmedPrepare = null
     state.savedGeneration = result.draft.saved_generation
@@ -508,6 +514,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
     }
     stopTimer()
+    imageAwaitingStatus = inserted.generation
     await enqueue(() => refresh(inserted, 'image', active))
   }
   async function original(action: 'apply_save' | 'cancel_save') {

@@ -414,6 +414,35 @@ it('keeps a reopened Canvas draft write error visible when cancelling an old ima
   expect(h.image.state.pending).toBeNull()
 })
 
+it.each(['Canvas', 'Markdown', 'lost apply', 'new draft'])(
+  'guards draft writes during image status interruption in %s', async mode => {
+    const h = harness(mode === 'lost apply' ? 'lost-apply' : 'normal', mode !== 'Markdown')
+    if (mode === 'new draft') Object.assign(h.draft(), { file_id: null, base_hash: '', saved_generation: 0 })
+    await h.notes.openDraft('a'); h.image.bind()
+    h.replies.status = () => { throw Error('MOBILE_HOST_INTERRUPTED') }
+    await h.image.importFile(h.file, mode === 'Markdown' ? { from: 0, to: 0 } : { x: 7, y: 10 }, h.key, 1)
+    if (mode === 'lost apply') await h.image.check()
+    expect(h.image.state.pending?.state).toBe('committed')
+    expect(h.notes.state.persistedGeneration).toBe(1)
+    await expect(h.notes.flush()).rejects.toThrow('MOBILE_IMAGE_NOT_CONFIRMED')
+    expect(h.calls.some(r => r.kind === 'persist_draft')).toBe(false)
+    expect(h.notes.state.persistedGeneration).toBe(1)
+    h.replies.status = view => view
+    await h.image.check()
+    expect(h.inserted()).toBe(1)
+    expect(h.notes.state.persistedGeneration).toBe(2)
+    expect(h.image.state.pending).toBeNull()
+    expect(writes(h.calls)).toEqual([{ kind: 'apply_image', operation_id: 'original-image-id' }])
+    await h.notes.flush()
+    expect(h.calls.some(r => r.kind === 'persist_draft')).toBe(false)
+    const next = h.notes.state.content + '\n'
+    h.notes.edit(next)
+    await h.notes.flush()
+    expect(h.draft().content).toBe(next)
+    expect(h.draft().generation).toBe(3)
+  },
+)
+
 it.each(['base', 'missing image'])('does not adopt a mismatched committed image status (%s)', async variant => {
   const h = await interruptedCanvas()
   await h.image.check()

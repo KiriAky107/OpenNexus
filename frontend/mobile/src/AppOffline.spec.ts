@@ -812,14 +812,15 @@ for (const action of ['retry', 'cancel'] as const) {
       const canvas = wrapper!.getComponent({ name: 'MobileCanvas' })
       const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
       const calls = () => host.mobileRequest.mock.calls.map(([r]) => r)
+      const originalButton = button(label)
       try {
         if (stage !== 'hidden') {
-          await button(label).trigger('click'); await flushPromises()
+          await originalButton.trigger('click'); await flushPromises()
           expect(calls().some(r => r.kind === hold)).toBe(true)
         }
         visibility.mockReturnValue('hidden')
         document.dispatchEvent(new Event('visibilitychange'))
-        await button(label).trigger('click'); await flushPromises()
+        await originalButton.trigger('click'); await flushPromises()
         visibility.mockReturnValue('visible')
         document.dispatchEvent(new Event('visibilitychange'))
       } finally { visibility.mockRestore(); release() }
@@ -848,6 +849,74 @@ for (const action of ['retry', 'cancel'] as const) {
     },
   )
 }
+
+it.each(['lost', 'late failure', 'wrong draft', 'cancel'])(
+  'keeps Canvas changes after an image status interruption (%s)', async stage => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = board('saved')
+    draft.content = board('original')
+    draft.generation = 1
+    image = pendingBoardImage('once')
+    const original = clone(image)
+    const cancelled = stage === 'cancel'
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let interrupted = false
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'read_image') return { content_base64: 'iVBORw0KGgpw' }
+      if (request.kind === 'draft_status' && !interrupted) {
+        interrupted = true
+        if (stage === 'late failure') await gate
+        if (stage === 'wrong draft') {
+          const reply = snapshot()
+          reply.draft.id = 'other'
+          return reply
+        }
+        throw Error('MOBILE_HOST_INTERRUPTED')
+      }
+      return api(request)
+    })
+    const app = await start()
+    await openBoard()
+    const canvas = app.getComponent({ name: 'MobileCanvas' })
+    host.mobileRequest.mockClear()
+    const calls = () => host.mobileRequest.mock.calls.map(([r]) => r)
+    const writes = () => calls().filter(r => /^(prepare|apply|cancel|persist)_/.test(r.kind))
+    const write = { kind: cancelled ? 'cancel_image' : 'apply_image', operation_id: 'once' }
+    await button(cancelled ? 'Cancel original intent' : 'Retry original content').trigger('click')
+    await flushPromises()
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    try {
+      document.dispatchEvent(new Event('visibilitychange'))
+      await flushPromises()
+    } finally { release(); visibility.mockRestore() }
+    await flushPromises()
+    expect(interrupted).toBe(true)
+    expect(writes()).toEqual([write])
+    expect(canvas.props('readOnly')).toBe(true)
+    expect(canvas.props('modelValue')).toBe(cancelled ? original.content_before : original.content_after)
+    expect(app.text()).not.toContain('Retry original content')
+    expect(app.text()).not.toContain('Cancel original intent')
+    expect(app.text()).toContain(cancelled ? 'Import cancelled' : 'Image imported')
+    await button('Check original result').trigger('click'); await flushPromises()
+    expect(canvas.props('readOnly')).toBe(false)
+    expect(calls().filter(r => r.kind === 'observe_image')).toEqual(
+      Array(2).fill({ kind: 'observe_image', operation_id: 'once' }))
+    expect(writes()).toEqual([write])
+    await button('Undo').trigger('click'); await flushPromises()
+    expect(canvas.props('modelValue')).toBe(original.content_before)
+    await button('Redo').trigger('click'); await flushPromises()
+    expect(canvas.props('modelValue')).toBe(cancelled ? original.content_before : original.content_after)
+    await (await selectBoardText()).setValue('later input')
+    await openBoard()
+    const expected = JSON.parse(cancelled ? original.content_before : original.content_after)
+    expected.nodes[0].text = 'later input'
+    expect(JSON.parse(draft.content)).toEqual(expected)
+    expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(draft.content)
+    expect(writes()).toEqual([write, expect.objectContaining({ kind: 'persist_draft', content: draft.content })])
+    expect(doc.content).toBe(board('saved'))
+  },
+)
 
 it('applies one reviewed Canvas image after reopening with no unfinished fields', async () => {
   doc.path = draft.path = 'board.canvas'
