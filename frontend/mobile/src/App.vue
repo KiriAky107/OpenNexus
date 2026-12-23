@@ -407,7 +407,7 @@ function reviewSave(event: Event, action: 'checkResult' | 'retryOriginal' | 'can
   return runEditor(session[action])
 }
 function reviewImage(event: Event, action: 'check' | 'retry' | 'cancel') {
-  if (imageReviewBusy.value || !currentReview(event, imageReview.value)) return
+  if (document.visibilityState === 'hidden' || imageReviewBusy.value || !currentReview(event, imageReview.value)) return
   return images[action]()
 }
 async function imageSelected(event: Event) {
@@ -869,6 +869,7 @@ async function discard() {
 function pause() {
   if (document.visibilityState !== 'hidden') return
   invalidateCopyCheck()
+  images.pauseReview()
   void session.flush().catch(() => undefined)
 }
 onMounted(() => { void boot(); window.addEventListener('resize', resizeWorkspace); document.addEventListener('visibilitychange', pause) })

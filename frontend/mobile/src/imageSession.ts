@@ -135,10 +135,10 @@ function requireStatus(view: DraftView, expected: Draft) {
 export function createImageSession(notes: ReturnType<typeof createNoteSession>, editor: () => ImageEditor | undefined, rpc: NativeRequest = mobileRequest) {
   const state = reactive({ busy: false, pending: null as ImageIntent | null, unknown: false, error: '' })
   const key = () => { const d = notes.state.view?.draft; return d ? `${d.id}:${d.edit_session}` : '' }
-  let epoch = 0
+  let epoch = 0, boundView = notes.viewEpoch, reviewRevision = 0
   let pendingLookup: { draft: Draft; selected?: SelectedImage } | null = null
   function bind() {
-    epoch++; pendingLookup = null
+    epoch++; boundView = notes.viewEpoch; pendingLookup = null
     state.pending = null; state.unknown = false; state.error = ''; state.busy = false
     const view = notes.state.view
     if (!view || view.pending_image == null) return
@@ -171,7 +171,7 @@ export function createImageSession(notes: ReturnType<typeof createNoteSession>, 
       requireReadyEditor()
       requireInsertion(intent)
     }
-    await notes.acceptImage(intent, () => editor()?.acceptImage(intent.content_before, intent.content_after) ?? false)
+    await notes.acceptImage(intent, () => editor()?.acceptImage(intent.content_before, intent.content_after) ?? false, active)
     if (!active()) return
     if (notes.state.view?.pending_image !== null) throw Error(invalidReceipt)
     state.pending = null; state.unknown = false; state.error = ''
@@ -185,8 +185,9 @@ export function createImageSession(notes: ReturnType<typeof createNoteSession>, 
     await accept(result, active)
   }
   async function perform(action: (active: () => boolean) => Promise<void>) {
-    if (state.busy) return
-    const owner = epoch, document = key(), active = () => owner === epoch && document === key()
+    if (state.busy || boundView !== notes.viewEpoch) return
+    const owner = epoch, document = key()
+    const active = () => owner === epoch && boundView === notes.viewEpoch && document === key()
     state.busy = true; state.error = ''
     try { await action(active) }
     catch (error) {
@@ -251,6 +252,7 @@ export function createImageSession(notes: ReturnType<typeof createNoteSession>, 
   }
   async function resolve(action: 'check' | 'retry' | 'cancel') {
     return perform(async active => {
+      const revision = reviewRevision
       const reviewed = state.pending !== null
       let original = state.pending ? { ...state.pending } : null
       if (!original) {
@@ -274,6 +276,12 @@ export function createImageSession(notes: ReturnType<typeof createNoteSession>, 
       state.unknown = false
       // Discovery is read-only. Only act on an operation shown before this request.
       if (observed.state !== 'prepared' || !reviewed || action === 'check') return accept(observed, active)
+      // Backgrounding revokes only unsent actions. Keep reconciling a write already sent.
+      if (revision !== reviewRevision) {
+        state.error = 'MOBILE_IMAGE_REVIEW_PAUSED'
+        return
+      }
+      if (notes.state.loading) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
       if (action === 'retry') return apply(original, active)
       const cancelled = await rpc<ImageIntent>({ kind: 'cancel_image', operation_id: original.operation_id })
       if (!active()) return
@@ -281,5 +289,9 @@ export function createImageSession(notes: ReturnType<typeof createNoteSession>, 
       await accept(cancelled, active)
     })
   }
-  return { state, bind, importFile, check: () => resolve('check'), retry: () => resolve('retry'), cancel: () => resolve('cancel'), dispose: () => { epoch++ } }
+  return {
+    state, bind, importFile, pauseReview: () => { reviewRevision++ },
+    check: () => resolve('check'), retry: () => resolve('retry'), cancel: () => resolve('cancel'),
+    dispose: () => { epoch++ },
+  }
 }

@@ -543,6 +543,40 @@ it('keeps the current editor when a changed reopened Canvas image is reported co
   expect(writes(h.calls)).toEqual([])
 })
 
+it.each(['retry', 'cancel'] as const)('keeps a new binding across the Canvas image review boundary during %s status', async action => {
+  const h = await reopenedCanvas('valid')
+  const next = { ...h.image.state.pending!, operation_id: 'next-image' }
+  h.replies.status = view => {
+    h.notes.state.view!.pending_image = next
+    h.image.bind()
+    return view
+  }
+  await h.image[action]()
+  expect(h.image.state.pending).toEqual(next)
+  expect(h.notes.state.view!.pending_image).toEqual(next)
+  expect(h.image.state.busy).toBe(false)
+  expect(writes(h.calls)).toEqual([{ kind: action === 'retry' ? 'apply_image' : 'cancel_image', operation_id: 'old' }])
+})
+
+it.each(['retry', 'cancel'] as const)('drops an old observation at the Canvas image review boundary during %s', async action => {
+  const h = await reopenedCanvas('valid')
+  const before = h.notes.state.content
+  h.replies.image = async (kind, reply) => {
+    if (kind === 'observe_image') {
+      h.setPending({ ...reply, operation_id: 'next-image' })
+      // Reopening can preserve the original draft ID, lease and generation.
+      await h.notes.openDraft('a')
+    }
+    return reply
+  }
+  await h.image[action]()
+  h.image.bind()
+  expect(writes(h.calls)).toEqual([])
+  expect(h.image.state.pending?.operation_id).toBe('next-image')
+  expect(h.notes.state.content).toBe(before)
+  expect(h.inserted()).toBe(0)
+})
+
 it('accepts a reopened Canvas image with reordered keys and exactly one new node', async () => {
   const h = await reopenedCanvas('valid')
   const after = h.image.state.pending!.content_after

@@ -373,9 +373,11 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     if (!original) return state.unknownSave && !!unconfirmedPrepare && matchesSave(pending, unconfirmedPrepare)
     return pending.operation_id === original.operation_id && matchesSave(pending, original)
   }
-  async function refresh(c: Capture, source: 'status' | 'image' | 'cancel-image' = 'status') {
+  async function refresh(c: Capture, source: 'status' | 'image' | 'cancel-image' = 'status', imageActive?: () => boolean) {
+    // An image review can change even if the draft and edit session stay the same.
+    if (imageActive && (!current(c) || !imageActive())) return
     let result = await rpc<DraftView>({ kind: 'draft_status', draft_id: c.id })
-    if (!current(c)) return
+    if (!current(c) || (imageActive && !imageActive())) return
     const draft = result?.draft, fileId = state.view?.draft.file_id
     if (!draft || draft.edit_session !== c.session) throw new Error('DRAFT_SESSION_CHANGED')
     // A status read may confirm the captured text, never typing that happened during the read.
@@ -493,10 +495,10 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       } finally { state.checkingSave = false }
     })
   }
-  async function acceptImage(intent: ImageIntent, updateEditor: () => boolean) {
+  async function acceptImage(intent: ImageIntent, updateEditor: () => boolean, active?: () => boolean) {
     const c = capture()
     if (!c || c.id !== intent.draft_id || c.path !== intent.path) throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
-    if (intent.state === 'cancelled') return enqueue(() => refresh(c, 'cancel-image'))
+    if (intent.state === 'cancelled') return enqueue(() => refresh(c, 'cancel-image', active))
     if (intent.state !== 'committed') throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
     if (state.content !== intent.content_after || state.generation !== intent.generation + 1) {
       if (state.content !== intent.content_before || state.generation !== intent.generation || !updateEditor()) throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
@@ -506,7 +508,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
     }
     stopTimer()
-    await enqueue(() => refresh(inserted, 'image'))
+    await enqueue(() => refresh(inserted, 'image', active))
   }
   async function original(action: 'apply_save' | 'cancel_save') {
     const c = capture(), pending = state.pendingSave

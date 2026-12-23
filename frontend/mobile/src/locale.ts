@@ -96,6 +96,7 @@ const errors: Record<string, [string, string]> = {
   FILE_ALREADY_EXISTS: ['此路径已有文件，请选择另一个名称。', 'A file already uses this path. Choose another name.'],
   PATH_CONFLICT: ['目标路径已被占用，请重新审阅。', 'The destination is already in use. Review another path.'],
   DRAFT_REQUIRES_SAVE: ['请先保存或处理当前草稿。', 'Save or resolve the current draft first.'],
+  MOBILE_IMAGE_REVIEW_PAUSED: ['切到后台时，重试或取消操作尚未执行。请重新核对图片后再选择。', 'Review the image again. Switching apps paused your retry or cancellation before it was sent.'],
   MOBILE_IMAGE_NOT_CONFIRMED: ['未能确认这次图片导入。请先核对原操作的结果，当前输入已保留。', 'Could not confirm this image import. Check the original result. Your current input was kept.'],
   MOBILE_MUTATION_NOT_CONFIRMED: ['无法确认此次文件操作。请核对原操作结果。', 'Could not confirm this file action. Check the original result.'],
   MOBILE_PENDING_IMAGE_CHANGED: ['未能确认这次图片导入。请刷新操作列表，或到“恢复草稿”中核对图片和后续编辑。', 'Could not confirm this image import. Refresh the list or check Recover drafts for the image and later edits.'],

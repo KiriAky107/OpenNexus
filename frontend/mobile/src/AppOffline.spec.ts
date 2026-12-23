@@ -783,6 +783,72 @@ it('binds the pending image from a second Canvas checkout even with identical dr
   expect(draft.content).toBe(doc.content)
 })
 
+for (const action of ['retry', 'cancel'] as const) {
+  it.each(['hidden', 'observing', 'sent', 'status'])(
+    'respects the Canvas image review boundary on background during ' + action + ' (%s)', async stage => {
+      doc.path = draft.path = 'board.canvas'
+      doc.content = board('saved')
+      const edited = JSON.parse(board('draft'))
+      const ink = emptyHandwriting()
+      ink.strokes.push({ id: 'keep', color: '#123456', width: 3, points: [{ x: 9, y: 8, pressure: .7 }] })
+      edited.nodes[0].opennexusHandwriting = ink
+      draft.content = JSON.stringify(edited)
+      draft.generation = 1
+      image = pendingBoardImage('reviewed')
+      const original = clone(image)
+      const label = action === 'retry' ? 'Retry original content' : 'Cancel original intent'
+      const write = action === 'retry' ? 'apply_image' : 'cancel_image'
+      const hold = stage === 'status' ? 'draft_status' : stage === 'sent' ? write : 'observe_image'
+      let release!: () => void
+      const gate = new Promise<void>(resolve => { release = resolve })
+      host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+        if (request.kind === 'read_image') return { content_base64: 'iVBORw0KGgoA' }
+        const result = await api(request)
+        if (request.kind === hold) await gate
+        return result
+      })
+      await start(); await openBoard()
+      host.mobileRequest.mockClear()
+      const canvas = wrapper!.getComponent({ name: 'MobileCanvas' })
+      const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+      const calls = () => host.mobileRequest.mock.calls.map(([r]) => r)
+      try {
+        if (stage !== 'hidden') {
+          await button(label).trigger('click'); await flushPromises()
+          expect(calls().some(r => r.kind === hold)).toBe(true)
+        }
+        visibility.mockReturnValue('hidden')
+        document.dispatchEvent(new Event('visibilitychange'))
+        await button(label).trigger('click'); await flushPromises()
+        visibility.mockReturnValue('visible')
+        document.dispatchEvent(new Event('visibilitychange'))
+      } finally { visibility.mockRestore(); release() }
+      await flushPromises()
+      if (stage === 'observing' || stage === 'hidden') {
+        expect(calls()).toEqual(stage === 'hidden' ? [] : [{ kind: 'observe_image', operation_id: 'reviewed' }])
+        expect(canvas.props('modelValue')).toBe(original.content_before)
+        expect(canvas.props('readOnly')).toBe(true)
+        expect(image).toEqual(original)
+        if (stage === 'observing') {
+          expect(wrapper!.text()).toContain('Review the image')
+          await switchCanvasLanguage('zh-CN')
+          expect(wrapper!.text()).toContain('请重新核对图片')
+          await switchCanvasLanguage('en')
+          expect(calls()).toEqual([{ kind: 'observe_image', operation_id: 'reviewed' }])
+        }
+        await button(label).trigger('click'); await flushPromises()
+      }
+      const expected = action === 'retry' ? original.content_after : original.content_before
+      expect(canvas.props('modelValue')).toBe(expected)
+      expect(canvas.props('readOnly')).toBe(false)
+      expect(draft.content).toBe(expected)
+      expect(doc.content).toBe(board('saved'))
+      expect(calls().filter(r => /^(apply|cancel|persist|prepare)_/.test(r.kind))).toEqual([{ kind: write, operation_id: 'reviewed' }])
+      expect(calls().filter(r => r.kind === 'draft_status')).toEqual([{ kind: 'draft_status', draft_id: draft.id }])
+    },
+  )
+}
+
 it('applies one reviewed Canvas image after reopening with no unfinished fields', async () => {
   doc.path = draft.path = 'board.canvas'
   doc.content = draft.content = '{"nodes":[],"edges":[]}'
