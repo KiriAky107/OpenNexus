@@ -439,23 +439,29 @@ function openDraft(row: DraftSummary) {
     || !Number.isSafeInteger(generation) || !Number.isSafeInteger(saved_generation)
     || saved_generation < 0 || saved_generation > generation || !Number.isSafeInteger(bytes) || bytes < 0
     || (file_id === null && (generation < 1 || saved_generation !== 0))) {
-    session.reportError('MOBILE_EDITOR_CONTENT_CHANGED')
+    listError.value = 'MOBILE_DRAFT_LIST_CHANGED'
     return
   }
   const active = beginSelection()
+  // Checkout may reconcile a first save and bind the draft to a file. Retire
+  // the old rows until a successful refresh; never reopen by path or retry.
+  function rejectRow(): never {
+    listError.value = 'MOBILE_DRAFT_LIST_CHANGED'
+    throw Error(listError.value)
+  }
   void runEditor(() => session.openDraft(id, {
     active,
     validate({ draft, current, current_error, pending_mutation }) {
-      if (!draft || draft.file_id !== file_id || draft.path !== path
-        || draft.generation < generation || draft.saved_generation < saved_generation) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+      if (!draft || draft.id !== id || draft.file_id !== file_id || draft.path !== path
+        || draft.generation < generation || draft.saved_generation < saved_generation) rejectRow()
+      // A replaced file still permits draft recovery. unavailableSaveTarget blocks overwriting it.
+      if (pending_mutation !== null && pending_mutation?.file_id !== file_id) rejectRow()
       // The native list counts UTF-8 bytes. A later edit may legitimately change the size.
       if (draft.generation === generation && (typeof draft.content !== 'string'
-        || new TextEncoder().encode(draft.content).length !== bytes)) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+        || new TextEncoder().encode(draft.content).length !== bytes)) rejectRow()
       // An unfiled draft cannot own a file revision or its pending mutation.
       if (file_id === null && (draft.saved_generation !== 0 || draft.base_hash !== ''
-        || current !== null || current_error !== null || pending_mutation !== null)) {
-        throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
-      }
+        || current !== null || current_error !== null || pending_mutation !== null)) rejectRow()
     },
   }))
 }
@@ -1000,8 +1006,10 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
         </template>
       </template>
       <template v-else-if="tab === 'drafts'">
-        <button v-for="draft in draftPage.items" :key="listRevision + '-' + draft.id" class="note-row" @click="openDraft(draft)"><strong>{{ draft.path }}</strong><span>{{ copy.draftKept }} · {{ number(draft.bytes) }} B</span></button>
-        <p v-if="!loading && !draftPage.items.length" class="empty-message">{{ copy.noDrafts }}</p>
+        <template v-if="showNoteResults">
+          <button v-for="draft in draftPage.items" :key="listRevision + '-' + draft.id" class="note-row" @click="openDraft(draft)"><strong>{{ draft.path }}</strong><span>{{ copy.draftKept }} · {{ number(draft.bytes) }} B</span></button>
+          <p v-if="!draftPage.items.length" class="empty-message">{{ copy.noDrafts }}</p>
+        </template>
       </template>
       <template v-else>
         <button v-for="operation in pendingPage.items" :key="listRevision + '-' + operation.operation_id" class="note-row" @click="inspect($event, operation)"><strong>{{ operation.path }}</strong><span>{{ copy.check }} · {{ operation.kind }}</span><code>{{ operation.operation_id }}</code></button>

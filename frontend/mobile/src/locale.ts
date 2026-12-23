@@ -114,6 +114,7 @@ const errors: Record<string, [string, string]> = {
   MOBILE_IMAGE_TOO_LARGE: ['图片为空或超过 5 MiB 上限，请选择另一张图片。', 'The image is empty or exceeds 5 MiB. Choose another image.'],
   WORKSPACE_IMAGE_UNSUPPORTED: ['请选择 PNG、JPEG、GIF 或 WebP 原图片。', 'Choose a PNG, JPEG, GIF or WebP image.'],
   MOBILE_SELECTION_INVALID: ['选区已失效，请重新选择插入位置。', 'The selection is invalid. Choose the insertion point again.'],
+  MOBILE_DRAFT_LIST_CHANGED: ['草稿信息与列表不符。请刷新后重新选择草稿。若草稿已不在列表中，请到文件中核对。', 'The draft no longer matches the list. Refresh and select the draft again. If it no longer appears, check Files.'],
   MOBILE_EDITOR_CONTENT_CHANGED: ['正文状态已改变，未替换当前输入。请核对原操作或保留为新笔记。', 'The document state changed. Current input was kept. Check the original operation or keep a new note.'],
   PENDING_IMAGE_REQUIRES_REVIEW: ['此草稿有一项待处理的图片导入。请先核对原操作，再决定重试或取消。', 'This draft has a pending image import. Check the original operation before retrying or cancelling it.'],
   MOBILE_EXPORT_RESULT_UNKNOWN: ['尚未确认文件保存结果，请核对原保存位置。', 'The file save is not confirmed. Check the original destination.'],

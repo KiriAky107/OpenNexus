@@ -349,6 +349,95 @@ it.each(['foreign file', 'foreign save', 'future save', 'saved already', 'change
   },
 )
 
+it.each(['clean', 'later edit', 'failed refresh', 'late checkout', 'foreign current', 'different draft', 'foreign mutation', 'missing file'])(
+  'requires a fresh choice when first save binds a recovery row to a file (%s)', async scenario => {
+    const path = 'New/手写.canvas'
+    const saved = board('first')
+    const later = board('later input')
+    const dirty = scenario !== 'clean'
+    doc = { ...doc, file_id: 'first-file', path, content: saved, hash: await contentHash(saved) }
+    draft = { ...draft, file_id: null, path, base_hash: '', generation: dirty ? 2 : 1, saved_generation: 0,
+      content: dirty ? later : saved }
+    pending = { operation_id: 'first-save', draft_id: draft.id, file_id: null, path, expected: '',
+      generation: 1, content: saved, state: 'prepared', error: null }
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let checkouts = 0
+    let failed = false
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'list_drafts' && checkouts && scenario === 'failed refresh' && !failed) {
+        failed = true
+        throw Error('DATABASE_ERROR')
+      }
+      if (request.kind !== 'open_draft') return api(request)
+      // The native checkout observes the first save before returning the draft.
+      checkouts++
+      draft = { ...draft, edit_session: 'session-' + checkouts, file_id: doc.file_id, saved_generation: 1, base_hash: doc.hash }
+      pending = null
+      const view = snapshot()
+      if (checkouts === 1) await gate
+      else if (scenario === 'foreign current') view.current = { ...doc, file_id: 'unrelated' }
+      else if (scenario === 'different draft') view.draft.id = 'same-path-other-id'
+      else if (scenario === 'foreign mutation') view.pending_mutation = {
+        operation_id: 'unrelated', file_id: 'other-file', kind: 'delete', path,
+        destination: '', expected: doc.hash, state: 'prepared', error: null,
+      }
+      else if (scenario === 'missing file') { view.current = null; view.current_error = 'FILE_NOT_FOUND' }
+      return view
+    })
+    const app = await start()
+    await app.get('button[title="Recover drafts"]').trigger('click'); await flushPromises()
+    const oldRow = app.get('.notes-page .note-row')
+    const startAt = host.mobileRequest.mock.calls.length
+    const refresh = async () => { await button('Refresh').trigger('click'); await flushPromises() }
+    await oldRow.trigger('click'); await flushPromises()
+    expect(checkouts).toBe(1)
+    if (scenario === 'late checkout') await refresh()
+    release(); await flushPromises()
+    expect(app.find('.editor-page').exists()).toBe(false)
+    if (scenario !== 'late checkout') {
+      await oldRow.trigger('click'); await flushPromises()
+      expect(checkouts).toBe(1)
+      expect(app.find('.notes-page .note-row').exists()).toBe(false)
+      expect(app.get('.notes-page [role="alert"]').text()).toContain('Refresh')
+      if (scenario === 'clean') {
+        await switchCanvasLanguage('zh-CN')
+        expect(app.get('.notes-page [role="alert"]').text()).toContain('刷新')
+        await switchCanvasLanguage('en')
+      }
+      await refresh()
+      if (scenario === 'failed refresh') {
+        expect(failed).toBe(true)
+        expect(app.find('.notes-page .note-row').exists()).toBe(false)
+        await refresh()
+      }
+    }
+    await oldRow.trigger('click'); await flushPromises()
+    expect(checkouts).toBe(1)
+    expect(app.find('.editor-page').exists()).toBe(false)
+    expect(app.find('.notes-page [role="alert"]').exists()).toBe(false)
+    if (dirty) {
+      await app.get('.notes-page .note-row').trigger('click'); await flushPromises()
+      if (scenario === 'different draft' || scenario === 'foreign mutation') {
+        expect(app.find('.editor-page').exists()).toBe(false)
+        expect(app.get('.notes-page [role="alert"]').text()).toContain('Refresh')
+      } else {
+        expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(later)
+        expect(app.text()).not.toContain('first-save')
+        if (scenario === 'foreign current' || scenario === 'missing file') {
+          expect(app.get('.save-target-feedback').text()).toContain('no longer available')
+          expect(button('Save').attributes('disabled')).toBeDefined()
+          await button('Save').trigger('click')
+        }
+      }
+    } else expect(app.find('.notes-page .note-row').exists()).toBe(false)
+    const actions = host.mobileRequest.mock.calls.slice(startAt).map(([r]) => r).filter(r => !r.kind.startsWith('list_'))
+    expect(actions).toEqual(Array.from({ length: dirty ? 2 : 1 }, () => ({ kind: 'open_draft', draft_id: draft.id })))
+    expect(doc.content).toBe(saved)
+    expect(draft.content).toBe(dirty ? later : saved)
+  },
+)
+
 it.each(['wrong draft', 'wrong file', 'wrong path', 'older draft', 'late refresh', 'later typing'])(
   'binds a regular checkout to one visible draft row (%s)', async scenario => {
     doc.path = draft.path = 'board.canvas'
