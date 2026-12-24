@@ -189,7 +189,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   }
   // The last acknowledged draft can differ from both the open view and live input.
   let persistedContent = ''
-  let imageAwaitingStatus: number | null = null
+  let imageAwaitingStatus: { generation: number; reason: string } | null = null
   function rememberDraft(generation: number, content: string) {
     state.persistedGeneration = generation
     persistedContent = content
@@ -245,7 +245,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     if (!current(c)) throw new Error('DRAFT_SESSION_CHANGED')
     // Applying an image already wrote this generation. A background flush must
     // never replace the independent status check with a second draft write.
-    if (c.generation === imageAwaitingStatus) throw new Error('MOBILE_IMAGE_NOT_CONFIRMED')
+    if (imageAwaitingStatus && c.generation === imageAwaitingStatus.generation) throw new Error(imageAwaitingStatus.reason)
     const fileId = state.view!.draft.file_id
     state.persisting = true
     try {
@@ -384,6 +384,9 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     let result = await rpc<DraftView>({ kind: 'draft_status', draft_id: c.id })
     if (!current(c) || (imageActive && !imageActive())) return
     const draft = result?.draft, fileId = state.view?.draft.file_id
+    // A malformed or unrelated reply cannot establish loss of our edit session.
+    if (source === 'image' && (!draft || draft.id !== c.id || draft.path !== c.path || draft.file_id !== fileId
+      || typeof draft.edit_session !== 'string' || !draft.edit_session.trim())) throw new Error('MOBILE_IMAGE_NOT_CONFIRMED')
     if (!draft || draft.edit_session !== c.session) throw new Error('DRAFT_SESSION_CHANGED')
     // A status read may confirm the captured text, never typing that happened during the read.
     const matchesText = draft.generation === state.persistedGeneration
@@ -514,8 +517,19 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
     }
     stopTimer()
-    imageAwaitingStatus = inserted.generation
-    await enqueue(() => refresh(inserted, 'image', active))
+    const pending = { generation: inserted.generation, reason: 'MOBILE_IMAGE_NOT_CONFIRMED' }
+    imageAwaitingStatus = pending
+    await enqueue(async () => {
+      try { await refresh(inserted, 'image', active) }
+      catch (error) {
+        // Only an explicit copy can recover this input after losing the lease.
+        // Keep blocking writes to the original, including background flushes.
+        const code = errorCode(error)
+        if (imageAwaitingStatus === pending && current(inserted) && (!active || active())
+          && (code === 'DRAFT_SESSION_CHANGED' || code === 'DRAFT_NOT_FOUND')) pending.reason = code
+        throw error
+      }
+    })
   }
   async function original(action: 'apply_save' | 'cancel_save') {
     const c = capture(), pending = state.pendingSave

@@ -166,6 +166,7 @@ interface DiscardDialog { kind: 'discard'; confirm: (active: () => boolean) => P
 interface LinkDialog { kind: 'link'; owner: number; generation: number; href: string; path: string | null; busy: boolean; error: string }
 const dialog = ref<PathDialog | MutationDialog | DiscardDialog | LinkDialog | null>(null), pathInput = ref<HTMLInputElement>()
 const dialogRevision = ref(0)
+const imageReviewDisabled = computed(() => imageReviewBusy.value || Boolean(dialog.value))
 const pathComposing = ref(false)
 function setPathComposition(event: Event, composing: boolean) {
   if (event.currentTarget !== pathInput.value) return
@@ -409,7 +410,7 @@ function reviewSave(event: Event, action: 'checkResult' | 'retryOriginal' | 'can
   return runEditor(session[action])
 }
 function reviewImage(event: Event, action: 'check' | 'retry' | 'cancel') {
-  if (document.visibilityState === 'hidden' || imageReviewBusy.value || !currentReview(event, imageReview.value)) return
+  if (document.visibilityState === 'hidden' || imageReviewDisabled.value || !currentReview(event, imageReview.value)) return
   return images[action]()
 }
 function imageSelected(event: Event) {
@@ -478,7 +479,7 @@ function openDraft(row: DraftSummary) {
 }
 function openPath(action: 'create' | 'copy', format: 'markdown' | 'canvas' = isCanvas.value ? 'canvas' : 'markdown', content?: string) {
   if (disposed || dialog.value || navigationBusy.value || actionBusy.value || session.state.loading
-    || session.state.composing || canvasFieldsPending.value || (action === 'copy' && !session.state.view)) return
+    || session.state.composing || canvasFieldsPending.value || (action === 'copy' && (!session.state.view || images.state.busy))) return
   inspectionRevision++
   dialog.value = { kind: 'path', owner: documentKey(), generation: session.state.generation,
     action, path: action === 'copy' ? session.lastCopyPath : '', format, content, doc: null, busy: false, error: '' }
@@ -936,7 +937,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
           <button v-if="!isCanvas" class="quiet" :disabled="session.state.composing" @click="togglePreview">{{ preview ? copy.editText : copy.preview }}</button>
           <button v-if="exportAllowed" class="quiet" :disabled="session.state.composing || session.state.saving || imageBlocked || canvasNavigationBlocked" @click="openExport">{{ copy.exportContent }}</button>
           <button v-if="!isCanvas" class="quiet" :disabled="preview || session.state.composing || saveUnsettled || imageBlocked" @click="selectImage">{{ copy.addImage }}</button>
-          <button class="quiet" :disabled="session.state.composing || canvasFieldsPending" @click="openPath('copy')">{{ copy.copy }}</button>
+          <button class="quiet" :disabled="session.state.composing || canvasFieldsPending || images.state.busy" @click="openPath('copy')">{{ copy.copy }}</button>
           <button class="quiet" :disabled="fileReviewBlocked || actionBusy || needsFileCheck" @click="reviewFile('rename')">{{ copy.rename }}</button>
           <button class="quiet danger" :disabled="fileReviewBlocked || actionBusy || needsFileCheck" @click="reviewFile('delete')">{{ copy.delete }}</button>
           <button class="quiet" :disabled="discardBlocked" @click="reviewDiscard">{{ copy.discard }}</button>
@@ -963,10 +964,10 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
           <p v-else>{{ copy.imagePending }}</p>
           <details v-if="images.state.pending"><summary>{{ copy.details }}</summary><code>{{ images.state.pending.operation_id }}</code><p>{{ images.state.pending.reference }}</p><code>{{ images.state.pending.hash }}</code><pre>{{ images.state.pending.content_after }}</pre></details>
           <div class="button-row">
-            <button class="quiet" :disabled="imageReviewBusy" @click="reviewImage($event, 'check')">{{ copy.check }}</button>
+            <button class="quiet" :disabled="imageReviewDisabled" @click="reviewImage($event, 'check')">{{ copy.check }}</button>
             <template v-if="images.state.pending?.state === 'prepared'">
-              <button :disabled="imageReviewBusy" @click="reviewImage($event, 'retry')">{{ copy.retryOriginal }}</button>
-              <button class="quiet" :disabled="imageReviewBusy" @click="reviewImage($event, 'cancel')">{{ copy.cancelOriginal }}</button>
+              <button :disabled="imageReviewDisabled" @click="reviewImage($event, 'retry')">{{ copy.retryOriginal }}</button>
+              <button class="quiet" :disabled="imageReviewDisabled" @click="reviewImage($event, 'cancel')">{{ copy.cancelOriginal }}</button>
             </template>
           </div>
         </template>

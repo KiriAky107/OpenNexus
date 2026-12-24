@@ -918,6 +918,107 @@ it.each(['lost', 'late failure', 'wrong draft', 'cancel'])(
   },
 )
 
+it.each(['rotated', 'missing', 'session error', 'lost copy', 'wrong copy', 'foreign draft', 'empty lease', 'transient', 'recheck', 'in flight'])(
+  'protects the imported Canvas when the image checkout changes (%s)', async scenario => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = board('saved')
+    const edited = JSON.parse(board('edited'))
+    const ink = emptyHandwriting()
+    ink.strokes.push({ id: 'keep', color: '#123456', width: 3, points: [{ x: 9, y: 8, pressure: .7 }] })
+    edited.nodes[0].opennexusHandwriting = ink
+    draft.content = JSON.stringify(edited)
+    draft.generation = 1
+    image = pendingBoardImage('import')
+    const receipt = clone(image)
+    const path = 'New/Recovery.canvas'
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let reads = 0
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'read_image') return { content_base64: 'iVBORw0KGgpw' }
+      if (request.kind === 'draft_status') {
+        reads++
+        if (scenario === 'missing') throw Error('DRAFT_NOT_FOUND')
+        if (scenario === 'session error') throw Error('DRAFT_SESSION_CHANGED')
+        if (scenario === 'transient' || reads > 1) throw Error('MOBILE_HOST_INTERRUPTED')
+        if (scenario === 'in flight') await gate
+        const other = snapshot()
+        other.draft.edit_session = scenario === 'empty lease' ? '' : 'replacement'
+        if (scenario === 'foreign draft') other.draft.id = 'unrelated'
+        other.draft.content = board('other editor')
+        other.draft.generation++
+        return other
+      }
+      if (request.kind === 'create_draft') {
+        if (scenario === 'lost copy') throw Error('MOBILE_HOST_INTERRUPTED')
+        return { ...snapshot(), current: null, draft: { ...draft, id: 'kept', file_id: null, edit_session: 'new',
+          generation: 1, saved_generation: 0, base_hash: '', path: request.path,
+          content: scenario === 'wrong copy' ? board('wrong') : request.content } }
+      }
+      if (request.kind === 'check_draft_copy') {
+        return { source_draft_id: draft.id, path, matching_hash: scenario === 'lost copy' ? request.expected : null }
+      }
+      return api(request)
+    })
+    const app = await start()
+    await openBoard()
+    host.mobileRequest.mockClear()
+    await button('Retry original content').trigger('click'); await flushPromises()
+    const canvas = app.getComponent({ name: 'MobileCanvas' })
+    const calls = () => host.mobileRequest.mock.calls.map(([r]) => r)
+    const writes = () => calls().filter(r => /^(apply|cancel|persist|create|discard|prepare)_/.test(r.kind))
+    const applied = { kind: 'apply_image', operation_id: 'import' }
+    const copy = { kind: 'create_draft', path, content: receipt.content_after }
+    try {
+      expect(reads).toBe(1)
+      expect(canvas.props('modelValue')).toBe(receipt.content_after)
+      expect(canvas.props('readOnly')).toBe(true)
+      if (scenario === 'in flight') {
+        await button('Keep as a new note').trigger('click')
+        expect(app.find('.mobile-dialog').exists()).toBe(false)
+      }
+    } finally { release() }
+    await flushPromises()
+    if (scenario === 'recheck') {
+      await button('Check original result').trigger('click'); await flushPromises()
+      expect(reads).toBe(2)
+    }
+    expect(writes()).toEqual([applied])
+    const check = button('Check original result')
+    await button('Keep as a new note').trigger('click')
+    const form = app.get('.mobile-dialog form')
+    await form.get('input').setValue('New/Recovery')
+    await check.trigger('click'); await flushPromises()
+    expect(reads).toBe(scenario === 'recheck' ? 2 : 1)
+    await form.trigger('submit'); await flushPromises()
+    if (['foreign draft', 'empty lease', 'transient', 'recheck'].includes(scenario)) {
+      expect(writes()).toEqual([applied])
+      expect(form.text()).toContain('Check the original result')
+    } else {
+      expect(writes()).toEqual([applied, copy])
+      if (scenario === 'lost copy' || scenario === 'wrong copy') {
+        await button('Check local copy').trigger('click')
+        await vi.waitFor(() => expect(form.text()).toContain(scenario === 'lost copy' ? 'matching local draft' : 'No identical new draft'))
+        expect(calls().filter(r => r.kind === 'check_draft_copy')).toEqual([
+          { kind: 'check_draft_copy', source_draft_id: draft.id, path, expected: await contentHash(receipt.content_after) },
+        ])
+        await form.trigger('submit'); await flushPromises()
+        expect(writes()).toEqual([applied, copy])
+        expect(canvas.props('readOnly')).toBe(true)
+        expect(app.find('.mobile-dialog').exists()).toBe(true)
+      } else {
+        expect(app.find('.mobile-dialog').exists()).toBe(false)
+        expect(app.getComponent({ name: 'MobileCanvas' }).props('readOnly')).toBe(false)
+        expect(app.text()).not.toContain('Check original result')
+      }
+    }
+    expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(receipt.content_after)
+    expect(doc.content).toBe(board('saved'))
+    expect(draft.content).toBe(receipt.content_after)
+    expect(image).toEqual({ ...receipt, state: 'committed' })
+  },
+)
+
 it('applies one reviewed Canvas image after reopening with no unfinished fields', async () => {
   doc.path = draft.path = 'board.canvas'
   doc.content = draft.content = '{"nodes":[],"edges":[]}'
