@@ -703,7 +703,7 @@ it.each(['prepared', 'committed', 'rejected', 'interrupted'])(
     await text.setValue('later edit')
     for (const control of controls) control.element.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     if (outcome === 'committed') {
-      doc = { ...doc, content: draft.content, hash: 'b'.repeat(64), revision: 2 }
+      doc = { ...doc, content: draft.content, hash: await contentHash(draft.content), revision: 2 }
       draft = { ...draft, saved_generation: draft.generation, base_hash: doc.hash }
       pending = null
     }
@@ -712,7 +712,7 @@ it.each(['prepared', 'committed', 'rejected', 'interrupted'])(
     expect(requests()).toEqual([{ kind: 'draft_status', draft_id: 'draft-a' }])
     expect(disabled).toEqual([true, true, true])
     if (outcome === 'committed') {
-      expect(wrapper!.text()).not.toContain('Retry original content')
+      await vi.waitFor(() => expect(wrapper!.text()).not.toContain('Retry original content'))
       expect(button('Save').attributes('disabled')).toBeUndefined()
     } else {
       if (outcome === 'interrupted') expect(wrapper!.text()).toContain('MOBILE_HOST_INTERRUPTED')
@@ -1323,6 +1323,103 @@ it.each(['canvas', 'md'] as const)(
     expect(doc).toEqual(saved)
     expect(draft.content).toBe(original.content_after)
     expect(image).toEqual({ ...original, state: 'committed' })
+  },
+)
+
+it.each(['saved', 'external edit', 'moved', 'replaced', 'external base', 'later base', 'bad hash',
+  'foreign ID', 'read failure', 'pending image', 'pending mutation', 'new session'])(
+  'binds a lost existing Canvas commit to the clicked version (%s)', async scenario => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = board('saved')
+    doc.hash = draft.base_hash = await contentHash(doc.content)
+    const edited = JSON.parse(board('clicked'))
+    const ink = emptyHandwriting()
+    ink.strokes.push({ id: 'kept', color: '#123456', width: 3, points: [{ x: 5, y: 8, pressure: .7 }] })
+    edited.nodes[0].opennexusHandwriting = ink
+    draft.content = JSON.stringify(edited)
+    draft.content = pendingBoardImage('kept').content_after
+    draft.generation = 3
+    draft.saved_generation = 2
+    const clicked = clone(draft), base = await contentHash(clicked.content)
+    const external = board('external'), externalHash = await contentHash(external)
+    let checking = true
+    host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+      if (r.kind === 'read_image') return { content_base64: 'iVBORw0KGgpw' }
+      if (r.kind === 'apply_save') {
+        await api(r)
+        draft.base_hash = doc.hash = base
+        if (scenario === 'moved') doc.path = 'moved.canvas'
+        else if (scenario !== 'saved') {
+          doc = { ...doc, content: external, hash: externalHash, revision: 3 }
+          if (scenario === 'replaced' || scenario === 'foreign ID') doc.file_id = 'other'
+        }
+        throw Error('MOBILE_HOST_INTERRUPTED')
+      }
+      if (r.kind === 'draft_status' && checking) {
+        const view = snapshot()
+        if (scenario === 'external base') view.draft.base_hash = externalHash
+        if (scenario === 'later base') view.draft.base_hash = await contentHash(draft.content)
+        if (scenario === 'bad hash') view.current!.hash = base
+        if (scenario === 'replaced' || scenario === 'read failure') {
+          view.current = null
+          view.current_error = scenario === 'replaced' ? 'FILE_NOT_FOUND' : 'FILESYSTEM_ERROR'
+        }
+        if (scenario === 'pending image') view.pending_image = pendingBoardImage('foreign')
+        if (scenario === 'pending mutation') Object.assign(view, { pending_mutation: { operation_id: 'foreign' } })
+        if (scenario === 'new session') view.draft.edit_session = 'other'
+        return view
+      }
+      return api(r)
+    })
+    const app = await start()
+    await openBoard()
+    host.mobileRequest.mockClear()
+    await button('Save').trigger('click')
+    await vi.waitFor(() => expect(app.text()).toContain('MOBILE_HOST_INTERRUPTED'))
+    const disk = clone(doc)
+    await (await selectBoardText()).setValue('later')
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    try { document.dispatchEvent(new Event('visibilitychange')) }
+    finally { visibility.mockRestore() }
+    await vi.waitFor(() => expect(draft.generation).toBe(4))
+    await button('Check original result').trigger('click')
+    const accepted = ['saved', 'external edit', 'moved', 'replaced'].includes(scenario)
+    if (accepted) {
+      await vi.waitFor(() => expect(app.text()).not.toContain('Check original result'))
+      const unavailable = scenario === 'moved' || scenario === 'replaced'
+      expect(app.find('.save-target-feedback').exists()).toBe(unavailable)
+      expect(button('Save').attributes('disabled') !== undefined).toBe(unavailable)
+      if (scenario === 'external edit') {
+        expect(app.get('details.feedback pre').text()).toBe(external)
+        expect(app.text()).toContain('Your save was confirmed')
+        expect(app.text()).not.toContain('REVISION_CONFLICT')
+      }
+    } else {
+      const reason = scenario === 'new session' ? 'DRAFT_SESSION_CHANGED' : 'MOBILE_EDITOR_CONTENT_CHANGED'
+      await vi.waitFor(() => expect(app.text()).toContain(reason))
+      expect(button('Retry original content').attributes('disabled')).toBeDefined()
+      expect(button('Cancel original intent').attributes('disabled')).toBeDefined()
+      expect(button('Save').attributes('disabled')).toBeDefined()
+      expect(app.find('details.feedback pre').exists()).toBe(false)
+    }
+    const expected = JSON.parse(clicked.content)
+    expected.nodes[0].text = 'later'
+    expect(JSON.parse(draft.content)).toEqual(expected)
+    expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(draft.content)
+    expect(draft).toMatchObject({ saved_generation: 3, file_id: clicked.file_id, base_hash: base })
+    expect(doc).toEqual(disk)
+    const saves = () => host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind.endsWith('_save'))
+    expect(saves()).toEqual([
+      { kind: 'prepare_save', draft_id: clicked.id, edit_session: clicked.edit_session, generation: 3 },
+      { kind: 'apply_save', operation_id: 'original-native-save' },
+    ])
+    if (scenario === 'external base' || scenario === 'later base') {
+      checking = false
+      await button('Check original result').trigger('click')
+      await vi.waitFor(() => expect(app.text()).not.toContain('Check original result'))
+      expect(app.get('details.feedback pre').text()).toBe(external)
+      expect(saves()).toHaveLength(2)
+    }
   },
 )
 
@@ -2529,7 +2626,7 @@ it.each(['background', 'late comparison', 'original status', 'committed status',
         if (scenario === 'failed status') throw Error('DRAFT_SESSION_CHANGED')
         if (scenario === 'committed status') {
           // Only the frozen generation reached the file while the reply was lost.
-          doc = { ...doc, content: pending!.content, hash: 'b'.repeat(64), revision: 2 }
+          doc = { ...doc, content: pending!.content, hash: await contentHash(pending!.content), revision: 2 }
           draft = { ...draft, base_hash: doc.hash, saved_generation: pending!.generation }
           pending = null
         }
@@ -2560,6 +2657,7 @@ it.each(['background', 'late comparison', 'original status', 'committed status',
       await button('Check local copy').trigger('click')
       expect(reads).toBe(0)
       release(); await flushPromises()
+      if (scenario === 'committed status') await vi.waitFor(() => expect(wrapper!.text()).not.toContain('Check original result'))
     }
     await button('Check local copy').trigger('click')
     await vi.waitFor(() => expect(reads).toBe(1))
@@ -3961,7 +4059,12 @@ async function openPendingDraft(kind: 'save' | 'image', scenario: string) {
     if (request.kind === 'open_draft') {
       if (scenario === 'late checkout') await gate
       if (scenario === 'committed') {
-        if (kind === 'save') { draft.saved_generation = draft.generation; pending = null }
+        if (kind === 'save') {
+          draft.saved_generation = draft.generation
+          doc.content = draft.content
+          doc.hash = draft.base_hash = await contentHash(doc.content)
+          pending = null
+        }
         else { draft.generation++; draft.content = image!.content_after; image = null }
       }
       const view = snapshot()
@@ -3983,6 +4086,10 @@ async function openPendingDraft(kind: 'save' | 'image', scenario: string) {
   await wrapper!.get('button[title="Check operations"]').trigger('click'); await flushPromises()
   host.mobileRequest.mockClear()
   await pendingButtons()[0].trigger('click'); await flushPromises()
+  if (kind === 'save' && (scenario === 'committed' || scenario === 'unconfirmed commit')) {
+    await vi.waitFor(() => expect(host.mobileRequest.mock.calls.some(([r]) => r.kind === 'open_draft')).toBe(true))
+    await flushPromises()
+  }
   return finish
 }
 

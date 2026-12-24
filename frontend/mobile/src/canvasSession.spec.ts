@@ -430,7 +430,9 @@ it('accepts Canvas status confirming the original save while typing continues', 
     const checking = session.checkResult()
     await started
     session.edit(latest)
-    complete({ ...pendingView, draft: { ...pendingView.draft, saved_generation: 2, base_hash: 'updated' }, pending_save: null })
+    complete({ ...pendingView, draft: { ...pendingView.draft, saved_generation: 2, base_hash: firstHash },
+      pending_save: null, pending_image: null, current: { file_id: original.file_id, path: original.path,
+        content: first, hash: firstHash, revision: 2, deleted: false, is_folder: false } })
     await checking
     expect(session.state).toMatchObject({ content: latest, generation: 3, persistedGeneration: 2,
       savedGeneration: 2, pendingSave: null, unknownSave: false })

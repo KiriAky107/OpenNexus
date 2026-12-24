@@ -59,12 +59,11 @@ export async function reviewListedSave(result: SaveIntent) {
   }
   requireSaveState(result, ['prepared', 'committed', 'cancelled', 'rejected'])
   const original = { ...result }
-  // A first save has no prior file ID. Check its persisted base, not the current
-  // file or the draft text, both of which can change independently after saving.
-  const firstBase = original.file_id === null && original.state === 'committed' ? await contentHash(original.content) : null
+  // The current file and the draft can both advance independently after saving.
+  const savedBase = original.state === 'committed' ? await contentHash(original.content) : null
   return (view: DraftView) => {
     const draft = view.draft
-    if (firstBase !== null && draft.saved_generation === original.generation && draft.base_hash !== firstBase) throw Error(invalid)
+    if (savedBase !== null && draft.saved_generation === original.generation && draft.base_hash !== savedBase) throw Error(invalid)
     if (view.pending_image != null || (original.file_id !== null && draft.file_id !== original.file_id)
       || (draft.generation === original.generation && draft.content !== original.content)) throw Error(invalid)
     if (original.state !== 'prepared') {
@@ -127,7 +126,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   const state = reactive({
     view: null as DraftView | null, content: '', generation: 0, persistedGeneration: 0, savedGeneration: 0,
     loading: false, saving: false, checkingSave: false, persisting: false, composing: false, error: '',
-    pendingSave: null as SaveIntent | null, firstSaveConflict: false, saveReviewNeedsCheck: false, unknownSave: false, saveRefreshError: null as SaveRefreshFailure | null,
+    savedVersionChanged: false, pendingSave: null as SaveIntent | null, firstSaveConflict: false, saveReviewNeedsCheck: false, unknownSave: false, saveRefreshError: null as SaveRefreshFailure | null,
   })
   // A new checkout owns a fresh editor even if the host reuses its draft keys.
   const epoch = ref(0)
@@ -235,6 +234,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     state.firstSaveConflict = false
     resetFirstSave()
     unconfirmedPrepare = null
+    state.savedVersionChanged = false
     state.view = view; state.content = view.draft.content; state.generation = view.draft.generation
     imageAwaitingStatus = null
     rememberDraft(view.draft.generation, view.draft.content)
@@ -386,6 +386,22 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     if (!original) return state.unknownSave && !!unconfirmedPrepare && matchesSave(pending, unconfirmedPrepare)
     return pending.operation_id === original.operation_id && matchesSave(pending, original)
   }
+  async function requireExistingFile(view: DraftView, savedText?: string) {
+    const invalid = 'MOBILE_EDITOR_CONTENT_CHANGED'
+    const { draft, current: doc } = view
+    if (!/^[a-f0-9]{64}$/.test(draft.base_hash)) throw Error(invalid)
+    if (doc === null) {
+      if (view.current_error !== 'FILE_NOT_FOUND') throw Error(invalid)
+      return
+    }
+    // A moved original is still readable, but the editor blocks saving to its old path.
+    if (typeof doc?.path !== 'string' || !doc.path.trim() || view.current_error !== null) throw Error(invalid)
+    requireLinkTarget(doc, doc.path)
+    if (doc.file_id !== draft.file_id) throw Error(invalid)
+    if (savedText !== undefined && doc.hash === draft.base_hash) {
+      if (doc.content !== savedText) throw Error(invalid)
+    } else if (doc.hash !== await contentHash(doc.content)) throw Error(invalid)
+  }
   async function checkMissingSave(c: Capture, view: DraftView) {
     const invalid = 'MOBILE_EDITOR_CONTENT_CHANGED'
     const pending = state.pendingSave, { draft, current: doc } = view
@@ -402,17 +418,9 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         throw Error(invalid)
       }
     } else {
-      if (!/^[a-f0-9]{64}$/.test(draft.base_hash)) throw Error(invalid)
-      if (doc === null) {
-        if (view.current_error !== 'FILE_NOT_FOUND') throw Error(invalid)
-      } else {
-        // A moved original is still readable, but the editor blocks saving to its old path.
-        if (typeof doc?.path !== 'string' || !doc.path.trim() || view.current_error !== null) throw Error(invalid)
-        requireLinkTarget(doc, doc.path)
-        if (doc.file_id !== draft.file_id || doc.hash !== await contentHash(doc.content)) throw Error(invalid)
-        if (!current(c)) return
-        if (pending !== state.pendingSave) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
-      }
+      await requireExistingFile(view)
+      if (!current(c)) return
+      if (pending !== state.pendingSave) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
     }
     const receipt = await rpc<SaveIntent>({ kind: 'observe_save', operation_id: frozen.operation_id })
     if (!current(c)) return
@@ -454,7 +462,25 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       || draft.saved_generation < state.savedGeneration || draft.saved_generation > draft.generation) {
       throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
     }
-    if (!matchesPending(draft, result.pending_save)) {
+    let savedVersionChanged = false
+    const pending = state.pendingSave
+    if (source === 'status' && fileId !== null && pending && draft.saved_generation === pending.generation) {
+      // A lost acknowledgement can leave a later edit in the draft and yet
+      // another version on disk. Only the frozen click can establish the base.
+      state.saveReviewNeedsCheck = true
+      result = { ...result, draft: { ...draft }, current: result.current && { ...result.current } }
+      const frozen = { ...pending }
+      if (result.pending_save !== null || result.pending_image !== null || result.pending_mutation !== null
+        || frozen.draft_id !== c.id || frozen.path !== c.path || frozen.file_id !== fileId
+        || frozen.expected !== state.view?.draft.base_hash || frozen.generation <= state.savedGeneration
+        || (draft.generation === frozen.generation && draft.content !== frozen.content)
+        || draft.base_hash !== await contentHash(frozen.content)) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+      if (!current(c)) return
+      await requireExistingFile(result, frozen.content)
+      if (!current(c)) return
+      if (pending !== state.pendingSave) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
+      savedVersionChanged = result.current !== null && result.current.hash !== result.draft.base_hash
+    } else if (!matchesPending(draft, result.pending_save)) {
       if (source !== 'status') throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
       result = { ...result, draft: { ...draft }, current: result.current && { ...result.current } }
       await checkMissingSave(c, result)
@@ -473,6 +499,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       if (!current(c)) return
       resetFirstSave()
     }
+    state.savedVersionChanged = savedVersionChanged
     state.view = result
     rememberDraft(result.draft.generation, result.draft.content)
     if (source === 'image') imageAwaitingStatus = null

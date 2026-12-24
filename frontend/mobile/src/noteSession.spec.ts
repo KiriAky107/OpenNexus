@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createNoteSession } from './noteSession'
+import { createNoteSession, reviewListedSave } from './noteSession'
+import { contentHash } from './mutationReceipt'
 import type { Draft, DraftView, MobileRequest, NativeRequest, SaveIntent } from './types'
 
 function view(id = 'a', content = 'base'): DraftView {
@@ -397,6 +398,24 @@ describe('mobile editor persistence and request ownership', () => {
         expect(s.state.view?.draft).toEqual(next.draft)
         expect(s.state.content).toBe('newer')
       }
+    },
+  )
+
+  it.each(['clicked base', 'external base', 'later draft base', 'newer save'])(
+    'checks an existing listed commitment against the saved generation (%s)', async scenario => {
+      const opened = fileView('file-a', 'clicked')
+      const original = intent(opened.draft, 'clicked', 1)
+      const validate = await reviewListedSave({ ...original, state: 'committed' })
+      const later = scenario === 'newer save'
+      opened.draft.generation = 2
+      opened.draft.content = 'later typing'
+      opened.draft.saved_generation = later ? 2 : 1
+      opened.draft.base_hash = await contentHash(scenario === 'clicked base' ? 'clicked'
+        : scenario === 'external base' ? 'external' : 'later typing')
+      opened.current = { file_id: 'file-a', path: opened.draft.path, hash: await contentHash('external'),
+        content: 'external', revision: 3, deleted: false, is_folder: false }
+      if (later || scenario === 'clicked base') expect(() => validate(opened)).not.toThrow()
+      else expect(() => validate(opened)).toThrow('MOBILE_SAVE_NOT_CONFIRMED')
     },
   )
 

@@ -95,6 +95,7 @@ const draftKey = () => session.state.view ? `${session.state.view.draft.id}:${se
 watch(documentKey, () => { images.bind(); imagePicker.value = undefined; preview.value = false; canvasFieldsPending.value = false })
 // Reopening a draft can return the same ID, session and generation.
 const saveUnsettled = computed(session.saveUnsettled)
+const showChangedVersion = computed(() => session.state.savedVersionChanged && !unavailableSaveTarget.value && !saveUnsettled.value)
 watch(() => saveUnsettled.value || navigationBusy.value, busy => {
   if (busy) imagePicker.value = undefined
 }, { flush: 'sync' })
@@ -1065,7 +1066,8 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
           <button v-if="session.state.pendingSave" class="quiet" :disabled="saveBusy || session.state.saveReviewNeedsCheck" @click="reviewSave($event, 'cancelOriginal')">{{ copy.cancelOriginal }}</button>
         </div>
       </section>
-      <details v-if="session.state.error === 'REVISION_CONFLICT' && current && !session.state.saveRefreshError && !saveBusy" class="feedback"><summary>{{ copy.currentVersion }}</summary><pre>{{ current.content }}</pre><button class="quiet" @click="openPath('copy')">{{ copy.copy }}</button></details>
+      <p v-if="showChangedVersion" class="feedback" role="status">{{ t('上次保存已确认，文件随后发生了变化。请核对当前版本，或将编辑内容另存为新文件。', 'Your save was confirmed. The file changed afterward. Review the current version or keep your edits in a new file.') }}</p>
+      <details v-if="(session.state.error === 'REVISION_CONFLICT' || showChangedVersion) && current && !session.state.saveRefreshError && !saveBusy" class="feedback"><summary>{{ copy.currentVersion }}</summary><pre>{{ current.content }}</pre><button class="quiet" @click="openPath('copy')">{{ copy.copy }}</button></details>
       <p v-if="session.state.view.current_error && !unavailableSaveTarget" class="feedback">{{ copy.missing }}</p>
       <MobileCanvas v-if="isCanvas" :key="documentKey()" :image-import-blocked="saveUnsettled" ref="canvas" :model-value="session.state.content" :language="language"
         :read-only="session.state.loading || Boolean(dialog) || exportOpen || actionBusy || imageBlocked || navigationBusy" @update:model-value="session.edit" @composition-start="session.compositionStart"
