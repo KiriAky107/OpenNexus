@@ -376,9 +376,15 @@ impl MobileWorkspace {
                     "matching_hash": matched.as_ref().map(|_| &expected)
                 });
                 if let Some(copy) = matched {
-                    result["copy_id"] = json!(copy.id);
-                    let lease = crate::workspace::hash(copy.edit_session.as_bytes());
-                    result["session_hash"] = json!(lease);
+                    // Preserve the content comparison, but do not offer checkout
+                    // when a file already occupies the draft's destination.
+                    if self.workspace.resolve(&path)?.try_exists()? {
+                        result["file_exists"] = json!(true);
+                    } else {
+                        result["copy_id"] = json!(copy.id);
+                        let lease = crate::workspace::hash(copy.edit_session.as_bytes());
+                        result["session_hash"] = json!(lease);
+                    }
                 }
                 Ok(result)
             }
@@ -1062,11 +1068,24 @@ mod tests {
             assert_eq!(engine.drafts.get(&copy.id).unwrap(), copy);
         }
         let file = engine.workspace.resolve(path).unwrap();
+        let check = || MobileRequest::CheckDraftCopy {
+            source_draft_id: "source".into(),
+            path: path.into(),
+            expected: digest.clone(),
+        };
+        assert_eq!(engine.dispatch(check()).unwrap()["copy_id"], copy.id);
         std::fs::write(&file, b"external").unwrap();
-        assert!(engine.dispatch(reviewed()).is_err());
+        let blocked = engine.dispatch(check()).unwrap();
+        assert_eq!(blocked["matching_hash"], digest);
+        assert_eq!(blocked["file_exists"], true);
+        assert!(blocked.get("copy_id").is_none());
+        assert!(blocked.get("session_hash").is_none());
+        let error = engine.dispatch(reviewed()).unwrap_err();
+        assert_eq!(error.code, "FILE_ALREADY_EXISTS");
         assert_eq!(engine.drafts.get(&copy.id).unwrap(), copy);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "external");
         std::fs::remove_file(file).unwrap();
+        assert_eq!(engine.dispatch(check()).unwrap()["copy_id"], copy.id);
         let view = engine.dispatch(reviewed()).unwrap();
         let fresh = engine.drafts.get(&copy.id).unwrap();
         assert_ne!(fresh.edit_session, copy.edit_session);

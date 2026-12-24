@@ -159,7 +159,7 @@ interface CopyReview {
   reason: 'occupied' | 'unknown'
   path: string
   content: string
-  state: 'idle' | 'checking' | 'match' | 'different' | 'error' | 'stale' | 'recheck'
+  state: 'idle' | 'checking' | 'match' | 'different' | 'error' | 'stale' | 'recheck' | 'file-exists'
 }
 interface PathDialog { unconfirmedCopy?: CopyReview; content?: string; kind: 'path'; owner: number; generation: number; action: 'create' | 'copy' | 'rename'; path: string; format: 'markdown' | 'canvas'; doc: NoteDocument | null; busy: boolean; error: string }
 interface MutationDialog { kind: 'mutation'; snapshotOnly?: boolean; owner: number; generation: number; intent: MutationIntent; doc: NoteDocument | null; busy: boolean; error: string }
@@ -636,15 +636,17 @@ async function checkLocalCopy() {
     const expected = await contentHash(review.content)
     if (!valid()) return
     const reply = await mobileRequest<{
-      source_draft_id: string; path: string; matching_hash: string | null; copy_id?: string; session_hash?: string
+      source_draft_id: string; path: string; matching_hash: string | null; copy_id?: string; session_hash?: string; file_exists?: boolean
     }>({
       kind: 'check_draft_copy', source_draft_id: source, path, expected,
     })
     if (!valid()) return
     if (reply?.source_draft_id !== source || reply.path !== path
+      || (reply.file_exists !== undefined && typeof reply.file_exists !== 'boolean')
       || (reply.matching_hash !== null && reply.matching_hash !== expected)) {
       review.state = 'error'
     } else if (reply.matching_hash === null) review.state = 'different'
+    else if (reply.file_exists) review.state = 'file-exists'
     else {
       review.state = 'match'
       if (typeof reply.copy_id === 'string' && reply.copy_id.trim() && reply.copy_id !== source
@@ -682,7 +684,11 @@ async function openCheckedCopy() {
   try {
     await session.openCheckedCopy(review.path, review.match, current)
   } catch (error) {
-    if (current()) active.error = errorCode(error)
+    // A file may appear between the comparison and the transactional checkout.
+    if (current()) {
+      active.error = errorCode(error)
+      if (active.error === 'FILE_ALREADY_EXISTS') review.state = 'file-exists'
+    }
   } finally {
     if (dialog.value === active) {
       active.busy = false
@@ -1129,6 +1135,10 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
           <div v-if="dialog.unconfirmedCopy && !pathComposing" role="alert">
             <code>{{ dialog.unconfirmedCopy.path }}</code>
             <p v-if="dialog.unconfirmedCopy.state === 'match'">{{ t('核对时找到内容相同的本地草稿。原文仍在编辑，请单独核对原文的保存结果。', 'Found a matching local draft at the time of the check. The original is still open. Check its save result separately.') }}</p>
+            <p v-else-if="dialog.unconfirmedCopy.state === 'file-exists'">
+              {{ t('核对时本地草稿内容相同，当前输入已保留。', 'The local draft matched at the time of the check. Your input is still in the editor.') }}
+              {{ displayError('FILE_ALREADY_EXISTS') }}
+            </p>
             <p v-else-if="dialog.unconfirmedCopy.state === 'recheck'">{{ t('请重新核对本地副本。当前输入仍在编辑器中。', 'Check the local copy again. Your input is still in the editor.') }}</p>
             <p v-else-if="dialog.unconfirmedCopy.state === 'different'">{{ t('未找到完全相同的新草稿。请保留当前输入，在“恢复草稿”中核对。', 'No identical new draft was found. Keep your input and review Recover drafts.') }}</p>
             <p v-else-if="dialog.unconfirmedCopy.state === 'error'">{{ t('暂时无法核对本地草稿。当前输入已保留。', 'Could not check the local draft. Current input was kept.') }}</p>
