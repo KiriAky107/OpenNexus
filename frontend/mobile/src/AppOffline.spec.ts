@@ -1326,6 +1326,137 @@ it.each(['canvas', 'md'] as const)(
   },
 )
 
+it.each(['external edit', 'moved', 'replaced', 'cancelled', 'disk full', 'new session', 'foreign ID',
+  'bad hash', 'changed base', 'wrong receipt', 'prepared', 'committed', 'disk rejection', 'lost observation'])(
+  'checks a missing existing Canvas save without replay (%s)', async scenario => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = board('saved')
+    doc.hash = draft.base_hash = await contentHash(doc.content)
+    const edited = JSON.parse(board('edited'))
+    const ink = emptyHandwriting()
+    ink.strokes.push({ id: 'keep', color: '#123456', width: 3, points: [{ x: 9, y: 8, pressure: .7 }] })
+    edited.nodes[0].opennexusHandwriting = ink
+    draft.generation = 3
+    draft.saved_generation = 2
+    draft.content = JSON.stringify(edited)
+    draft.content = pendingBoardImage('import').content_after
+    const original = clone(draft)
+    const external = board('external'), hash = await contentHash(external)
+    let frozen: SaveIntent
+    host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+      if (r.kind === 'read_image') return { content_base64: 'iVBORw0KGgpw' }
+      if (r.kind === 'apply_save') {
+        frozen = clone(pending!)
+        pending = scenario === 'disk full' ? { ...frozen, error: 'QUOTA_EXCEEDED' } : null
+        if (scenario === 'moved') doc.path = 'moved.canvas'
+        else if (scenario !== 'disk full' && scenario !== 'cancelled') {
+          doc = { ...doc, content: external, hash, revision: 2 }
+          if (scenario === 'replaced' || scenario === 'foreign ID') doc.file_id = 'replacement'
+        }
+        throw Error('MOBILE_HOST_INTERRUPTED')
+      }
+      if (r.kind === 'draft_status') {
+        const view = snapshot()
+        if (scenario === 'replaced') { view.current = null; view.current_error = 'FILE_NOT_FOUND' }
+        if (scenario === 'new session') view.draft.edit_session = 'other'
+        if (scenario === 'changed base') view.draft.base_hash = hash
+        if (scenario === 'bad hash') view.current!.hash = original.base_hash
+        return view
+      }
+      if (r.kind === 'observe_save') {
+        if (scenario === 'lost observation') throw Error('MOBILE_HOST_INTERRUPTED')
+        if (scenario === 'cancelled' || scenario === 'committed' || scenario === 'prepared') {
+          return { ...frozen, state: scenario, error: null }
+        }
+        if (scenario === 'wrong receipt') return { ...frozen, state: 'rejected', error: 'REVISION_CONFLICT', file_id: 'other' }
+        if (scenario === 'disk rejection') return { ...frozen, state: 'rejected', error: 'QUOTA_EXCEEDED' }
+        const changed = scenario === 'moved' || scenario === 'replaced'
+        return { ...frozen, state: 'rejected', error: changed ? 'FILE_IDENTITY_CHANGED' : 'REVISION_CONFLICT' }
+      }
+      return api(r)
+    })
+    const app = await start()
+    await openBoard()
+    host.mobileRequest.mockClear()
+    await button('Save').trigger('click')
+    await vi.waitFor(() => expect(app.text()).toContain('MOBILE_HOST_INTERRUPTED'))
+    const disk = clone(doc)
+    await (await selectBoardText()).setValue('later')
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    try { document.dispatchEvent(new Event('visibilitychange')) }
+    finally { visibility.mockRestore() }
+    await vi.waitFor(() => expect(draft.generation).toBe(4))
+    await button('Check original result').trigger('click')
+    const resolved = ['external edit', 'moved', 'replaced', 'cancelled'].includes(scenario)
+    if (resolved) {
+      await vi.waitFor(() => expect(app.text()).not.toContain('Check original result'))
+      if (scenario === 'external edit') expect(app.get('details.feedback pre').text()).toBe(external)
+      if (scenario === 'moved' || scenario === 'replaced') {
+        expect(app.find('.save-target-feedback').exists()).toBe(true)
+        expect(button('Save').attributes('disabled')).toBeDefined()
+      }
+    } else {
+      await vi.waitFor(() => expect(button('Check original result').attributes('disabled')).toBeUndefined())
+      if (scenario === 'disk full') expect(app.text()).toContain('QUOTA_EXCEEDED')
+      else expect(button('Retry original content').attributes('disabled')).toBeDefined()
+      expect(app.find('details.feedback pre').exists()).toBe(false)
+    }
+    const expected = JSON.parse(original.content)
+    expected.nodes[0].text = 'later'
+    expect(JSON.parse(draft.content)).toEqual(expected)
+    expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(draft.content)
+    expect(draft).toMatchObject({ saved_generation: 2, file_id: original.file_id, base_hash: original.base_hash })
+    expect(doc).toEqual(disk)
+    const observe = !['disk full', 'new session', 'foreign ID', 'bad hash', 'changed base'].includes(scenario)
+    expect(host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind.endsWith('_save'))).toEqual([
+      { kind: 'prepare_save', draft_id: original.id, edit_session: original.edit_session, generation: 3 },
+      { kind: 'apply_save', operation_id: 'original-native-save' },
+      ...(observe ? [{ kind: 'observe_save', operation_id: 'original-native-save' }] : []),
+    ])
+  },
+)
+
+it.each(['QUOTA_EXCEEDED', 'FILESYSTEM_ERROR', 'different error'])(
+  'checks a missing existing Canvas save after a lost cancellation with %s', async scenario => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = board('saved')
+    doc.hash = draft.base_hash = await contentHash(doc.content)
+    const disk = clone(doc)
+    prepareBoardSave('out-of-space')
+    const error = scenario === 'different error' ? 'QUOTA_EXCEEDED' : scenario
+    pending = { ...pending!, error }
+    const original = clone(pending)
+    host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+      if (r.kind === 'cancel_save') {
+        pending = null
+        throw Error('MOBILE_HOST_INTERRUPTED')
+      }
+      if (r.kind === 'observe_save' && !pending) {
+        return { ...original, state: 'cancelled', error: scenario === 'different error' ? 'FILESYSTEM_ERROR' : error }
+      }
+      return api(r)
+    })
+    const app = await start()
+    await openBoard()
+    host.mobileRequest.mockClear()
+    await button('Cancel original intent').trigger('click')
+    await vi.waitFor(() => expect(app.text()).toContain('MOBILE_HOST_INTERRUPTED'))
+    await button('Check original result').trigger('click')
+    if (scenario === 'different error') {
+      await vi.waitFor(() => expect(app.text()).toContain('MOBILE_SAVE_NOT_CONFIRMED'))
+      expect(button('Cancel original intent').attributes('disabled')).toBeDefined()
+    } else {
+      await vi.waitFor(() => expect(app.text()).not.toContain('Check original result'))
+      expect(button('Save').attributes('disabled')).toBeUndefined()
+    }
+    expect(doc).toEqual(disk)
+    expect(draft.saved_generation).toBe(0)
+    expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(original.content)
+    expect(host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind.endsWith('_save')))
+      .toEqual(['observe_save', 'cancel_save', 'observe_save'].map(kind => ({ kind, operation_id: original.operation_id })))
+  },
+)
+
 it.each(['rejected', 'lost rejection', 'lost commit'])(
   'keeps newer handwriting and images when the first recovered Canvas save is %s', async outcome => {
     const edited = JSON.parse(board('original'))

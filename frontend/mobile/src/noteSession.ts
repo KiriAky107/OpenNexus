@@ -386,28 +386,47 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     if (!original) return state.unknownSave && !!unconfirmedPrepare && matchesSave(pending, unconfirmedPrepare)
     return pending.operation_id === original.operation_id && matchesSave(pending, original)
   }
-  async function checkMissingFirstSave(c: Capture, view: DraftView) {
-    const pending = state.pendingSave
-    if (!state.checkingSave || !state.unknownSave || !pending || !belongsToDraft(view.draft, pending)
+  async function checkMissingSave(c: Capture, view: DraftView) {
+    const invalid = 'MOBILE_EDITOR_CONTENT_CHANGED'
+    const pending = state.pendingSave, { draft, current: doc } = view
+    if (!state.checkingSave || !state.unknownSave || !pending || !belongsToDraft(draft, pending)
       || view.pending_save !== null || view.pending_image !== null || view.pending_mutation !== null
-      || view.draft.saved_generation !== 0 || view.draft.file_id !== null || view.draft.base_hash !== ''
-      || view.current !== null || view.current_error !== null || firstFileId !== null || firstCommit) {
-      throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
-    }
-    // A rejection or cancellation removes the prepared row without filing the
-    // draft. Absence alone cannot settle the operation, even at the same path.
+      || draft.saved_generation !== state.savedGeneration || draft.file_id !== state.view?.draft.file_id
+      || draft.base_hash !== state.view?.draft.base_hash || firstFileId !== null || firstCommit) throw Error(invalid)
+    // The prepared row can disappear without a commit. Validate the original
+    // file separately from the operation, even if its path has been reused.
     state.saveReviewNeedsCheck = true
     const frozen = { ...pending }, owner = feedback
+    if (draft.file_id === null) {
+      if (draft.saved_generation !== 0 || draft.base_hash !== '' || doc !== null || view.current_error !== null) {
+        throw Error(invalid)
+      }
+    } else {
+      if (!/^[a-f0-9]{64}$/.test(draft.base_hash)) throw Error(invalid)
+      if (doc === null) {
+        if (view.current_error !== 'FILE_NOT_FOUND') throw Error(invalid)
+      } else {
+        // A moved original is still readable, but the editor blocks saving to its old path.
+        if (typeof doc?.path !== 'string' || !doc.path.trim() || view.current_error !== null) throw Error(invalid)
+        requireLinkTarget(doc, doc.path)
+        if (doc.file_id !== draft.file_id || doc.hash !== await contentHash(doc.content)) throw Error(invalid)
+        if (!current(c)) return
+        if (pending !== state.pendingSave) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
+      }
+    }
     const receipt = await rpc<SaveIntent>({ kind: 'observe_save', operation_id: frozen.operation_id })
     if (!current(c)) return
     requireSaveReceipt(receipt, frozen, ['rejected', 'cancelled'], frozen.operation_id)
     if (pending !== state.pendingSave) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
     if (receipt.state === 'cancelled') {
-      if (receipt.error !== null) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
+      // cancel_save changes only the state. A prior storage error can remain
+      // on the cancelled row, but it must match the reviewed prepared intent.
+      if (receipt.error !== null && (receipt.error !== frozen.error
+        || !['QUOTA_EXCEEDED', 'FILESYSTEM_ERROR'].includes(receipt.error))) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
     } else {
-      // Only the pre-journal rejections from DraftStore::apply_save can
-      // terminate a new-file intent here. Transport errors leave it pending.
-      if (!receipt.error || !['REVISION_CONFLICT', 'INVALID_OPERATION', 'UNSAFE_PATH'].includes(receipt.error)) {
+      // Only pre-journal rejections from DraftStore::apply_save settle the intent.
+      const identityChanged = frozen.file_id !== null && receipt.error === 'FILE_IDENTITY_CHANGED'
+      if (!receipt.error || (!identityChanged && !['REVISION_CONFLICT', 'INVALID_OPERATION', 'UNSAFE_PATH'].includes(receipt.error))) {
         throw Error('MOBILE_SAVE_NOT_CONFIRMED')
       }
       recordSaveConflict(receipt.error)
@@ -436,9 +455,9 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
     }
     if (!matchesPending(draft, result.pending_save)) {
-      if (source !== 'status' || fileId !== null) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
-      result = { ...result, draft: { ...draft } }
-      await checkMissingFirstSave(c, result)
+      if (source !== 'status') throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+      result = { ...result, draft: { ...draft }, current: result.current && { ...result.current } }
+      await checkMissingSave(c, result)
       if (!current(c)) return
     }
     // Image completion never saves the file or changes its identity. A cancellation
