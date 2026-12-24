@@ -238,6 +238,62 @@ describe('mobile editor persistence and request ownership', () => {
     await s.flush(); expect(s.state.persistedGeneration).toBe(3); expect(s.state.savedGeneration).toBe(2)
   })
 
+  it.each(['rejected', 'cancelled', 'other id', 'other payload', 'prepared', 'committed', 'lost read',
+    'missing reason', 'transport reason', 'new session', 'file appeared', 'pending image', 'pending mutation', 'disposed'])(
+    'checks a vanished first save by its original operation without replay (%s)', async scenario => {
+      const opened = { ...view('copy', 'reviewed bytes'), pending_image: null }
+      const frozen = intent(opened.draft, opened.draft.content, 1)
+      const observed = deferred<SaveIntent>()
+      const { s, rpc } = session(async r => {
+        if (r.kind === 'open_draft') return opened
+        if (r.kind === 'persist_draft') return { ...opened.draft, generation: r.generation, content: r.content }
+        if (r.kind === 'prepare_save') return frozen
+        if (r.kind === 'apply_save') throw Error('MOBILE_HOST_INTERRUPTED')
+        if (r.kind === 'draft_status') {
+          const status = { ...opened, draft: { ...opened.draft } }
+          if (scenario === 'new session') status.draft.edit_session = 'other'
+          if (scenario === 'file appeared') status.draft.file_id = 'other'
+          if (scenario === 'pending image') Object.assign(status, { pending_image: { operation_id: 'other' } })
+          if (scenario === 'pending mutation') Object.assign(status, { pending_mutation: { operation_id: 'other' } })
+          return status
+        }
+        if (r.kind === 'observe_save') return observed.promise
+        throw Error('Unexpected ' + r.kind)
+      })
+      await s.openDraft('copy')
+      await expect(s.save()).rejects.toThrow('MOBILE_HOST_INTERRUPTED')
+      const checking = s.checkResult().then(() => true, () => false)
+      await tick()
+      const canRead = !['new session', 'file appeared', 'pending image', 'pending mutation'].includes(scenario)
+      expect(rpc.mock.calls.filter(([r]) => r.kind === 'observe_save').map(([r]) => r))
+        .toEqual(canRead ? [{ kind: 'observe_save', operation_id: frozen.operation_id }] : [])
+      s.edit('newer text')
+      if (canRead) await Promise.all([s.checkResult(), s.cancelOriginal(), s.retryOriginal()])
+      if (scenario === 'disposed') s.dispose()
+      const reply: SaveIntent = { ...frozen, state: 'rejected', error: 'REVISION_CONFLICT' }
+      if (scenario === 'other id') reply.operation_id = 'unrelated'
+      if (scenario === 'other payload') reply.content = 'newer text'
+      if (scenario === 'missing reason') reply.error = null
+      if (scenario === 'transport reason') reply.error = 'MOBILE_HOST_INTERRUPTED'
+      if (scenario === 'prepared' || scenario === 'committed' || scenario === 'cancelled') {
+        reply.state = scenario
+        reply.error = null
+      }
+      if (scenario === 'lost read') observed.reject(Error('MOBILE_HOST_INTERRUPTED'))
+      else observed.resolve(reply)
+      const resolved = scenario === 'rejected' || scenario === 'cancelled'
+      expect(await checking).toBe(resolved || scenario === 'disposed')
+      expect(s.state.pendingSave).toEqual(resolved ? null : frozen)
+      expect(s.state.unknownSave).toBe(!resolved)
+      if (resolved) expect(s.state.error).toBe(scenario === 'rejected' ? 'REVISION_CONFLICT' : '')
+      expect(s.state.savedGeneration).toBe(0)
+      expect(s.state.content).toBe('newer text')
+      expect(rpc.mock.calls.map(([r]) => r.kind)).toEqual([
+        'open_draft', 'persist_draft', 'prepare_save', 'apply_save', 'draft_status', ...(canRead ? ['observe_save'] : []),
+      ])
+    },
+  )
+
   it('checks an unknown original read-only and retries the same frozen operation explicitly', async () => {
     const initial = view(), frozen = intent(initial.draft, 'changed')
     let failed = false, committed = false

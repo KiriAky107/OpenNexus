@@ -1036,7 +1036,12 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
         <p>{{ copy.missing }}</p>
         <button class="quiet" :disabled="session.state.composing || session.state.saving || imageBlocked || canvasFieldsPending" @click="openPath('copy')">{{ copy.copy }}</button>
       </section>
-      <section v-if="session.state.error && (!unavailableSaveTarget || session.state.error !== 'FILE_IDENTITY_CHANGED')" class="feedback" role="alert">
+      <section v-if="session.state.firstSaveConflict && !saveUnsettled && (!session.state.error || session.state.error === 'REVISION_CONFLICT')" class="feedback" role="alert">
+        <p>{{ t('保存时此路径已有文件。原文件未被覆盖，请换一个名称保留当前输入。', 'A file already used this path when you saved. It was not overwritten. Choose a different name to keep your edits.') }}</p>
+        <small>REVISION_CONFLICT</small>
+        <button class="quiet" :disabled="saveBusy || session.state.composing || images.state.busy || canvasFieldsPending" @click="openPath('copy')">{{ copy.copy }}</button>
+      </section>
+      <section v-else-if="session.state.error && (!unavailableSaveTarget || session.state.error !== 'FILE_IDENTITY_CHANGED')" class="feedback" role="alert">
         <p>{{ displayError(session.state.error) }}</p><small>{{ session.state.error }}</small>
         <div class="button-row"><button class="quiet" @click="runEditor(session.flush)">{{ copy.retryDraft }}</button><button v-if="!unavailableSaveTarget" class="quiet" @click="openPath('copy')">{{ copy.copy }}</button></div>
       </section>

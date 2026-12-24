@@ -1326,6 +1326,76 @@ it.each(['canvas', 'md'] as const)(
   },
 )
 
+it.each(['rejected', 'lost rejection', 'lost commit'])(
+  'keeps newer handwriting and images when the first recovered Canvas save is %s', async outcome => {
+    const edited = JSON.parse(board('original'))
+    const ink = emptyHandwriting()
+    ink.strokes.push({ id: 'one', color: '#123456', width: 3, points: [{ x: 9, y: 8, pressure: .7 }] })
+    edited.nodes[0].opennexusHandwriting = ink
+    draft = { ...draft, path: 'copy.canvas', file_id: null, base_hash: '', generation: 1, content: JSON.stringify(edited) }
+    draft.content = pendingBoardImage('import').content_after
+    const original = clone(draft)
+    const committed = outcome === 'lost commit'
+    let rejected: SaveIntent | null = null
+    host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+      if (r.kind === 'read_image') return { content_base64: 'iVBORw0KGgpw' }
+      if (r.kind === 'apply_save') {
+        if (committed) {
+          await api(r)
+          draft.base_hash = doc.hash = await contentHash(original.content)
+        } else {
+          doc = { ...doc, path: original.path, content: board('external') }
+          rejected = { ...pending!, state: 'rejected', error: 'REVISION_CONFLICT' }
+          pending = null
+        }
+        throw Error(outcome === 'rejected' ? 'REVISION_CONFLICT' : 'MOBILE_HOST_INTERRUPTED')
+      }
+      if (r.kind === 'observe_save') return clone(rejected)
+      return api(r)
+    })
+    const app = await start()
+    await app.get('button[title="Recover drafts"]').trigger('click'); await flushPromises()
+    await app.get('.notes-page .note-row').trigger('click'); await flushPromises()
+    host.mobileRequest.mockClear()
+    await button('Save').trigger('click')
+    await vi.waitFor(() => expect(app.text()).toContain(outcome === 'rejected' ? 'REVISION_CONFLICT' : 'MOBILE_HOST_INTERRUPTED'))
+    const disk = clone(doc)
+    await (await selectBoardText()).setValue('later')
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    try { document.dispatchEvent(new Event('visibilitychange')) }
+    finally { visibility.mockRestore() }
+    await vi.waitFor(() => expect(draft.generation).toBe(2))
+    if (outcome !== 'rejected') await button('Check original result').trigger('click')
+    await vi.waitFor(() => expect(app.text()).not.toContain('Check original result'))
+    if (!committed) expect(app.text()).toContain('REVISION_CONFLICT')
+    const expected = JSON.parse(original.content)
+    expected.nodes[0].text = 'later'
+    expect(JSON.parse(draft.content)).toEqual(expected)
+    expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(draft.content)
+    expect(draft.saved_generation).toBe(committed ? 1 : 0)
+    expect(draft.file_id).toBe(committed ? doc.file_id : null)
+    expect(doc).toEqual(disk)
+    expect(doc.content).toBe(committed ? original.content : board('external'))
+    expect(host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind.endsWith('_save'))).toEqual([
+      { kind: 'prepare_save', draft_id: original.id, edit_session: original.edit_session, generation: 1 },
+      { kind: 'apply_save', operation_id: 'original-native-save' },
+      ...(outcome === 'lost rejection' ? [{ kind: 'observe_save', operation_id: 'original-native-save' }] : []),
+    ])
+    if (!committed) {
+      const conflict = app.get('.feedback[role="alert"]')
+      expect(conflict.text()).toContain('Choose a different name')
+      await conflict.get('button').trigger('click')
+      await app.get('.mobile-dialog input').setValue('Different')
+      await app.get('.mobile-dialog form').trigger('submit'); await flushPromises()
+      expect(app.get('.titlebar .file-name').text()).toBe('Different.canvas')
+      expect(JSON.parse(draft.content)).toEqual(expected)
+      expect(app.text()).not.toContain('REVISION_CONFLICT')
+      expect(doc).toEqual(disk)
+      expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'apply_save')).toHaveLength(1)
+    }
+  },
+)
+
 it('applies one reviewed Canvas image after reopening with no unfinished fields', async () => {
   doc.path = draft.path = 'board.canvas'
   doc.content = draft.content = '{"nodes":[],"edges":[]}'

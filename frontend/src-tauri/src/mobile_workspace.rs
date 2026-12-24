@@ -1107,6 +1107,62 @@ mod tests {
     }
 
     #[test]
+    fn first_copy_collision_keeps_later_draft_and_original_rejection() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut engine = MobileWorkspace::open(temp.path()).unwrap();
+        let path = "recovered.canvas";
+        let copy = engine.drafts.create(&engine.workspace, path).unwrap();
+        let intent = engine
+            .drafts
+            .prepare_save(&engine.workspace, &copy.id, &copy.edit_session, 1)
+            .unwrap();
+        // Even identical bytes at the destination do not prove this save ran.
+        let other = engine
+            .workspace
+            .write(path, "", copy.content.as_bytes(), "local")
+            .unwrap();
+        let error = engine
+            .dispatch(MobileRequest::ApplySave {
+                operation_id: intent.operation_id.clone(),
+            })
+            .unwrap_err();
+        assert_eq!(error.code, "REVISION_CONFLICT");
+        let later = engine
+            .drafts
+            .persist(&copy.id, &copy.edit_session, 2, "unfinished input")
+            .unwrap();
+        let status = engine
+            .dispatch(MobileRequest::DraftStatus {
+                draft_id: copy.id.clone(),
+            })
+            .unwrap();
+        assert_eq!(status["draft"], json!(later));
+        assert_eq!(later.saved_generation, 0);
+        assert!(later.file_id.is_none());
+        assert!(status["pending_save"].is_null());
+        assert!(status["current"].is_null());
+        let receipt = engine
+            .dispatch(MobileRequest::ObserveSave {
+                operation_id: intent.operation_id.clone(),
+            })
+            .unwrap();
+        assert_eq!(receipt["operation_id"], intent.operation_id);
+        assert_eq!(receipt["content"], copy.content);
+        assert_eq!(receipt["state"], "rejected");
+        assert_eq!(receipt["error"], "REVISION_CONFLICT");
+        assert_eq!(engine.drafts.get(&copy.id).unwrap(), later);
+        let disk = engine.workspace.read(path).unwrap();
+        assert_eq!(disk.entry.file_id, other.file_id);
+        assert_eq!(disk.entry.revision, other.revision);
+        assert_eq!(disk.content, copy.content);
+        assert!(engine
+            .workspace
+            .operation(&intent.operation_id)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
     fn discard_requires_the_reviewed_canvas_revision_and_session() {
         let temp = tempfile::tempdir().unwrap();
         let mut engine = MobileWorkspace::open(temp.path()).unwrap();
