@@ -155,6 +155,7 @@ const displayError = (code: string) => errorText(code, language.value)
 const number = (value: number) => new Intl.NumberFormat(language.value).format(value)
 
 interface CopyReview {
+  match?: { id: string; sessionHash: string; expected: string }
   reason: 'occupied' | 'unknown'
   path: string
   content: string
@@ -630,21 +631,63 @@ async function checkLocalCopy() {
     && active.generation === session.state.generation && !canvasFieldsPending.value && !session.state.composing
     && review.state === 'checking'
   review.state = 'checking'
+  delete review.match
   try {
     const expected = await contentHash(review.content)
     if (!valid()) return
-    const reply = await mobileRequest<{ source_draft_id: string; path: string; matching_hash: string | null }>({
+    const reply = await mobileRequest<{
+      source_draft_id: string; path: string; matching_hash: string | null; copy_id?: string; session_hash?: string
+    }>({
       kind: 'check_draft_copy', source_draft_id: source, path, expected,
     })
     if (!valid()) return
     if (reply?.source_draft_id !== source || reply.path !== path
       || (reply.matching_hash !== null && reply.matching_hash !== expected)) {
       review.state = 'error'
-    } else review.state = reply.matching_hash === expected ? 'match' : 'different'
+    } else if (reply.matching_hash === null) review.state = 'different'
+    else {
+      review.state = 'match'
+      if (typeof reply.copy_id === 'string' && reply.copy_id.trim() && reply.copy_id !== source
+        && typeof reply.session_hash === 'string' && /^[0-9a-f]{64}$/.test(reply.session_hash)) {
+        review.match = { id: reply.copy_id, sessionHash: reply.session_hash, expected }
+      }
+    }
   } catch {
     if (valid()) review.state = 'error'
   } finally {
     if (review.state === 'checking') review.state = 'stale'
+  }
+}
+
+function canOpenCopy(review: CopyReview) {
+  return review.state === 'match' && review.match && session.canResumeCopy(review.path)
+    && images.state.pending?.state === 'committed' && !images.state.busy && !saveBusy.value
+}
+async function openCheckedCopy() {
+  const active = dialog.value
+  if (active?.kind !== 'path' || active.action !== 'copy' || active.busy || actionBusy.value || navigationBusy.value) return
+  const review = active.unconfirmedCopy, input = pathInput.value, path = active.path
+  if (!review?.match || !canOpenCopy(review) || !input || notePath(path, active.format) !== review.path) return
+  const original = session.state.view, image = images.state.pending
+  // Consume the comparison before the native call. A lost reply may have
+  // rotated the copy's lease, so another attempt always requires a new check.
+  active.busy = true
+  active.error = ''
+  review.state = 'recheck'
+  const current = () => !disposed && dialog.value === active && active.unconfirmedCopy === review
+    && review.state === 'recheck' && !active.error && active.owner === documentKey() && session.state.view === original
+    && active.generation === session.state.generation && !canvasFieldsPending.value && !session.state.composing
+    && images.state.pending === image && !images.state.busy && document.visibilityState !== 'hidden'
+    && !pathComposing.value && active.path === path && pathInput.value === input && input.value === path
+  try {
+    await session.openCheckedCopy(review.path, review.match, current)
+  } catch (error) {
+    if (current()) active.error = errorCode(error)
+  } finally {
+    if (dialog.value === active) {
+      active.busy = false
+      if (path !== active.path) bindCopyReview(active)
+    }
   }
 }
 
@@ -1100,6 +1143,10 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
             <button v-if="dialog.unconfirmedCopy && dialog.unconfirmedCopy.state !== 'stale'" type="button" class="quiet"
               :disabled="dialog.busy || saveBusy || pathComposing || dialog.unconfirmedCopy.state === 'checking'" @click="checkLocalCopy">
               {{ dialog.unconfirmedCopy.state === 'checking' ? copy.loading : t('核对本地副本', 'Check local copy') }}
+            </button>
+            <button v-if="dialog.unconfirmedCopy && canOpenCopy(dialog.unconfirmedCopy)" type="button"
+              :disabled="dialog.busy || pathComposing" @click="openCheckedCopy">
+              {{ t('打开匹配的草稿', 'Open matching draft') }}
             </button>
             <button :disabled="dialog.busy || Boolean(dialog.unconfirmedCopy) || pathComposing || !dialog.path.trim() || (dialog.action === 'rename' && needsFileCheck)">{{ dialog.action === 'rename' ? copy.review : copy.create }}</button>
           </div>

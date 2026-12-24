@@ -643,6 +643,41 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     if (!reason || !c || disposed) return
     return { path, reason, content: copyContent(c, path) }
   }
+  function canResumeCopy(path: string) {
+    return copyPaths.get(path) === 'unknown' && state.view?.draft.path !== path
+      && imageAwaitingStatus?.generation === state.generation
+      && ['DRAFT_SESSION_CHANGED', 'DRAFT_NOT_FOUND'].includes(imageAwaitingStatus.reason)
+      && !state.unknownSave && !state.pendingSave && !state.saveRefreshError && !state.view?.pending_mutation
+  }
+  async function openCheckedCopy(path: string, match: { id: string; sessionHash: string; expected: string }, active: () => boolean) {
+    const previous = capture(), pending = imageAwaitingStatus
+    if (!previous || disposed || saveBusy() || !canResumeCopy(path) || !active()) return
+    const { id, sessionHash, expected } = match
+    const content = copyContent(previous, path)
+    const request = ++navigation
+    const valid = () => !disposed && request === navigation && pending === imageAwaitingStatus && canResumeCopy(path) && active()
+    // The inserted image is frozen in RAM. Do not flush to the lost lease or
+    // use open_draft, which can reconcile a different revision before checkout.
+    state.loading = true
+    try {
+      await enqueue(async () => {
+        if (!valid()) return
+        requireUnchanged(previous)
+        const view = await rpc<DraftView>({
+          kind: 'open_checked_copy', source_draft_id: previous.id, path, expected, copy_id: id, session_hash: sessionHash,
+        })
+        if (!valid()) return
+        requireUnchanged(previous)
+        requireFreshDraft(view, previous, path, content)
+        if (view.draft.id !== id || view.pending_image !== null || await contentHash(view.draft.edit_session) === sessionHash) {
+          throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+        }
+        if (!valid()) return
+        requireUnchanged(previous)
+        applyView(view)
+      })
+    } finally { if (!disposed && request === navigation) state.loading = false }
+  }
   async function copy(path: string, active?: () => boolean) {
     if (disposed || state.loading) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
     const c = capture(); if (!c) return
@@ -653,7 +688,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   return {
     get viewEpoch() { return epoch.value },
     get lastCopyPath() { return lastCopyPath },
-    reviewCopy,
+    reviewCopy, canResumeCopy, openCheckedCopy,
     state, edit, flush, save, saveBusy, saveUnsettled, checkResult, acceptImage, close, reviewDiscard, copy, dispose, clearError, reportError,
     openNote: (file_id: string, review?: DraftReview) => open({ kind: 'open_note', file_id }, review),
     openDraft: (draft_id: string, review?: DraftReview) => open({ kind: 'open_draft', draft_id }, review),

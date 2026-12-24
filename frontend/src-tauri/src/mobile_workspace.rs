@@ -50,6 +50,13 @@ pub enum MobileRequest {
         path: String,
         expected: String,
     },
+    OpenCheckedCopy {
+        source_draft_id: String,
+        path: String,
+        expected: String,
+        copy_id: String,
+        session_hash: String,
+    },
     ReadNote {
         file_id: String,
     },
@@ -357,18 +364,45 @@ impl MobileWorkspace {
                 path,
                 expected,
             } => {
-                let matching_hash = self.drafts.matching_copy_hash(
+                let matched = self.drafts.matching_copy(
                     &self.workspace,
                     &source_draft_id,
                     &path,
                     &expected,
                 )?;
-                Ok(json!({
+                let mut result = json!({
                     "source_draft_id": source_draft_id,
                     "path": path,
-                    "matching_hash": matching_hash
-                }))
+                    "matching_hash": matched.as_ref().map(|_| &expected)
+                });
+                if let Some(copy) = matched {
+                    result["copy_id"] = json!(copy.id);
+                    let lease = crate::workspace::hash(copy.edit_session.as_bytes());
+                    result["session_hash"] = json!(lease);
+                }
+                Ok(result)
             }
+            OpenCheckedCopy {
+                source_draft_id,
+                path,
+                expected,
+                copy_id,
+                session_hash,
+            } => value(DraftView {
+                draft: self.drafts.checkout_copy(
+                    &self.workspace,
+                    &source_draft_id,
+                    &path,
+                    &expected,
+                    &copy_id,
+                    &session_hash,
+                )?,
+                current: None,
+                current_error: None,
+                pending_save: None,
+                pending_mutation: None,
+                pending_image: None,
+            }),
             CreateDraft { path, content } => {
                 let draft = self.drafts.create_with_content(
                     &self.workspace,
@@ -959,7 +993,10 @@ mod tests {
             .drafts
             .create_with_content(&engine.workspace, path, body)
             .unwrap();
-        let original = json!({"source_draft_id":"source","path":path,"matching_hash":digest});
+        let original = json!({
+            "source_draft_id":"source","path":path,"matching_hash":digest,
+            "copy_id":copy.id,"session_hash":crate::workspace::hash(copy.edit_session.as_bytes())
+        });
         assert_eq!(engine.dispatch(check()).unwrap(), original);
         let different = crate::workspace::hash(body.trim_end().as_bytes());
         for query in [
@@ -993,6 +1030,61 @@ mod tests {
             .dispatch(request("source", "copy.md", &digest))
             .unwrap();
         assert!(reply["matching_hash"].is_null());
+    }
+
+    #[test]
+    fn checked_copy_rotates_only_the_reviewed_lease_without_replaying_save() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut engine = MobileWorkspace::open(temp.path()).unwrap();
+        let path = "copy.canvas";
+        let body = EMPTY_CANVAS;
+        let copy = engine
+            .drafts
+            .create_with_content(&engine.workspace, path, body)
+            .unwrap();
+        let digest = crate::workspace::hash(body.as_bytes());
+        let open = |d: &Draft, source: &str, id: &str, expected: &str| {
+            serde_json::from_value::<MobileRequest>(json!({
+                "kind":"open_checked_copy","source_draft_id":source,"path":path,
+                "expected":expected,"copy_id":id,
+                "session_hash":crate::workspace::hash(d.edit_session.as_bytes())
+            }))
+            .unwrap()
+        };
+        let reviewed = || open(&copy, "source", &copy.id, &digest);
+        let different = crate::workspace::hash(b"other");
+        for invalid in [
+            open(&copy, &copy.id, &copy.id, &digest),
+            open(&copy, "source", "replaced", &digest),
+            open(&copy, "source", &copy.id, &different),
+        ] {
+            assert!(engine.dispatch(invalid).is_err());
+            assert_eq!(engine.drafts.get(&copy.id).unwrap(), copy);
+        }
+        let file = engine.workspace.resolve(path).unwrap();
+        std::fs::write(&file, b"external").unwrap();
+        assert!(engine.dispatch(reviewed()).is_err());
+        assert_eq!(engine.drafts.get(&copy.id).unwrap(), copy);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "external");
+        std::fs::remove_file(file).unwrap();
+        let view = engine.dispatch(reviewed()).unwrap();
+        let fresh = engine.drafts.get(&copy.id).unwrap();
+        assert_ne!(fresh.edit_session, copy.edit_session);
+        assert_eq!(view["draft"], json!(fresh));
+        assert_eq!(fresh.content, body);
+        assert_eq!(fresh.generation, 1);
+        assert!(engine.dispatch(reviewed()).is_err());
+        assert_eq!(engine.drafts.get(&copy.id).unwrap(), fresh);
+        let intent = engine
+            .drafts
+            .prepare_save(&engine.workspace, &fresh.id, &fresh.edit_session, 1)
+            .unwrap();
+        assert!(engine
+            .dispatch(open(&fresh, "source", &fresh.id, &digest))
+            .is_err());
+        assert_eq!(engine.drafts.get(&copy.id).unwrap(), fresh);
+        assert_eq!(engine.drafts.pending(&copy.id).unwrap(), Some(intent));
+        assert!(!engine.workspace.resolve(path).unwrap().exists());
     }
 
     #[test]

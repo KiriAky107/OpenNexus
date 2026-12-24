@@ -270,13 +270,13 @@ impl DraftStore {
 
     /// Check a possible lost create without checkout or observation of pending operations.
     /// A match describes the current draft only, not which request created it.
-    pub fn matching_copy_hash(
+    pub fn matching_copy(
         &self,
         ws: &Workspace,
         source_draft_id: &str,
         path: &str,
         expected: &str,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<Draft>> {
         Self::validate_path(ws, path)?;
         if source_draft_id.trim().is_empty()
             || source_draft_id.len() > 128
@@ -287,22 +287,44 @@ impl DraftStore {
         }
         let limit =
             document_limit(path).ok_or_else(|| HostError::new("MOBILE_NOTE_PATH_INVALID"))?;
-        let content: Option<String> = self
+        let copy = self
             .db
             .query_row(
-                "SELECT content FROM drafts
+                &format!("SELECT {DRAFT_COLUMNS} FROM drafts
                  WHERE path=?1 AND id<>?2 AND file_id IS NULL AND base_hash=''
                    AND generation=1 AND saved_generation=0
                    AND length(CAST(content AS BLOB))<=?3
                    AND NOT EXISTS (SELECT 1 FROM save_intents WHERE draft_id=drafts.id AND state='prepared')
-                   AND NOT EXISTS (SELECT 1 FROM image_intents WHERE draft_id=drafts.id AND state='prepared')",
+                   AND NOT EXISTS (SELECT 1 FROM image_intents WHERE draft_id=drafts.id AND state='prepared')"),
                 params![path, source_draft_id, limit as i64],
-                |row| row.get(0),
+                draft_row,
             )
             .optional()?;
-        Ok(content
-            .map(|text| hash(text.as_bytes()))
-            .filter(|actual| actual == expected))
+        Ok(copy.filter(|draft| hash(draft.content.as_bytes()) == expected))
+    }
+
+    /// Recheck the reviewed snapshot and rotate only that draft's lease in one
+    /// transaction. Normal open may reconcile a save that arrived after review.
+    pub fn checkout_copy(
+        &self,
+        ws: &Workspace,
+        source_draft_id: &str,
+        path: &str,
+        expected: &str,
+        copy_id: &str,
+        session_hash: &str,
+    ) -> Result<Draft> {
+        let tx = self.db.unchecked_transaction()?;
+        let copy = self
+            .matching_copy(ws, source_draft_id, path, expected)?
+            .filter(|d| d.id == copy_id && hash(d.edit_session.as_bytes()) == session_hash)
+            .ok_or_else(|| HostError::new("MOBILE_EDITOR_CONTENT_CHANGED"))?;
+        if ws.resolve(path)?.try_exists()? {
+            return Err(HostError::new("FILE_ALREADY_EXISTS"));
+        }
+        let draft = self.checkout(&copy.id)?;
+        tx.commit()?;
+        Ok(draft)
     }
 
     pub fn create(&self, ws: &Workspace, path: &str) -> Result<Draft> {

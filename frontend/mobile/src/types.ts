@@ -39,6 +39,7 @@ export type MobileRequest =
   | { kind: 'open_draft' | 'draft_status'; draft_id: string }
   | { kind: 'create_draft'; path: string; content?: string }
   | { kind: 'check_draft_copy'; source_draft_id: string; path: string; expected: string }
+  | { kind: 'open_checked_copy'; source_draft_id: string; path: string; expected: string; copy_id: string; session_hash: string }
   | { kind: 'persist_draft'; draft_id: string; edit_session: string; generation: number; content: string }
   | { kind: 'prepare_save'; draft_id: string; edit_session: string; generation: number }
   | { kind: 'observe_save' | 'apply_save' | 'cancel_save' | 'observe_mutation' | 'apply_mutation' | 'cancel_mutation'; operation_id: string }

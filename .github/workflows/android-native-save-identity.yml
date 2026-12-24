@@ -41,6 +41,7 @@ jobs:
           set -euo pipefail
           for test_name in \
             mobile_workspace::tests::check_copy_reads_exact_unsaved_content_without_checkout_or_replay \
+            mobile_workspace::tests::checked_copy_rotates_only_the_reviewed_lease_without_replaying_save \
             mobile_workspace::tests::discard_requires_the_reviewed_canvas_revision_and_session \
             mobile_workspace::tests::discarded_pending_draft_cannot_be_saved_by_a_late_apply_and_copy_keeps_both_texts
           do
