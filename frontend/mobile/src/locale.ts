@@ -100,6 +100,7 @@ const errors: Record<string, [string, string]> = {
   FILE_ALREADY_EXISTS: ['此路径已有文件，请选择另一个名称。', 'A file already uses this path. Choose another name.'],
   PATH_CONFLICT: ['目标路径已被占用，请重新审阅。', 'The destination is already in use. Review another path.'],
   DRAFT_REQUIRES_SAVE: ['请先保存或处理当前草稿。', 'Save or resolve the current draft first.'],
+  MOBILE_COPY_INTERRUPTED: ['另存操作中断，当前输入已保留。请核对路径后再继续。', 'Copy interrupted. Your input is still here. Review the path before continuing.'],
   MOBILE_IMAGE_SELECTION_PAUSED: ['切到后台时图片尚未导入。请重新选择图片。', 'Select the image again. Switching apps interrupted the import before it started.'],
   MOBILE_IMAGE_PREPARED_PAUSED: ['图片已准备好，尚未插入。请核对原图片后选择重试或取消。', 'The image is ready to insert. Review the original image before retrying or cancelling.'],
   MOBILE_IMAGE_REVIEW_PAUSED: ['切到后台时，重试或取消操作尚未执行。请重新核对图片后再选择。', 'Review the image again. Switching apps paused your retry or cancellation before it was sent.'],

@@ -172,7 +172,7 @@ function setPathComposition(event: Event, composing: boolean) {
   if (event.currentTarget !== pathInput.value) return
   pathComposing.value = composing
   // A cancelled composition can leave v-model unchanged and skip the path watcher.
-  if (composing) invalidateCopyCheck()
+  if (composing) { interruptCopy(); invalidateCopyCheck() }
 }
 const pausedMutation = shallowRef<MutationDialog>()
 // Pending-list reviews can outlive their row. Retain receipts, never their document previews.
@@ -572,7 +572,14 @@ async function reviewFile(action: 'rename' | 'delete') {
   } catch (error) { if (!disposed && key === documentKey() && !interruptedPrepare.value) session.reportError(errorCode(error)) }
   finally { if (!disposed) actionBusy.value = false }
 }
-function bindCopyReview(active: PathDialog, path: string) {
+// A path or visibility change revokes this submission even if the user
+// returns to the same path before the host replies.
+function interruptCopy() {
+  const active = dialog.value
+  if (active?.kind === 'path' && active.action === 'copy' && active.busy) active.error = 'MOBILE_COPY_INTERRUPTED'
+}
+function bindCopyReview(active: PathDialog) {
+  const path = active.path.trim() ? notePath(active.path, active.format) : ''
   const review = session.reviewCopy(path)
   const stale = active.generation !== session.state.generation || canvasFieldsPending.value || session.state.composing
   active.unconfirmedCopy = review && { ...review, state: stale ? 'stale' : 'idle' }
@@ -584,9 +591,10 @@ watch(() => {
   return active?.kind === 'path' && active.action === 'copy' ? active.path : undefined
 }, path => {
   const active = dialog.value
-  if (path === undefined || active?.kind !== 'path' || active.busy) return
+  if (path === undefined || active?.kind !== 'path') return
+  if (active.busy) { interruptCopy(); return }
   active.error = ''
-  bindCopyReview(active, path.trim() ? notePath(path, active.format) : '')
+  bindCopyReview(active)
 }, { flush: 'sync' })
 
 // The editor may not be able to flush or leave. Check the frozen copy directly:
@@ -647,6 +655,7 @@ async function submitPath() {
   // During IME composition the displayed path can already differ from the last committed v-model value.
   if (pathComposing.value || pathInput.value?.value !== active.path) return
   if (active.action === 'rename' && needsFileCheck.value) return
+  if (active.action === 'copy' && document.visibilityState === 'hidden') return
   const path = notePath(active.path, active.format); active.busy = true; active.error = ''
   try {
     if (active.owner !== documentKey() || active.generation !== session.state.generation
@@ -655,6 +664,7 @@ async function submitPath() {
       const input = pathInput.value, reviewed = active.path
       const current = () => {
         if (disposed || dialog.value !== active) return false
+        if (active.action === 'copy' && document.visibilityState === 'hidden') interruptCopy()
         // A render may restore the input value before submitPath resumes.
         if (canvasFieldsPending.value || pathComposing.value || active.path !== reviewed
           || pathInput.value !== input || input?.value !== reviewed) active.error = 'MOBILE_EDITOR_CONTENT_CHANGED'
@@ -663,7 +673,7 @@ async function submitPath() {
       if (active.action === 'create') await session.create(path, active.content, current)
       else {
         try { await session.copy(path, current) }
-        finally { if (!disposed && dialog.value === active) bindCopyReview(active, path) }
+        finally { if (!disposed && dialog.value === active) bindCopyReview(active) }
       }
       if (active.error || active.unconfirmedCopy) return
     } else {
@@ -880,6 +890,7 @@ async function discard() {
 }
 function visibilityChanged() {
   if (document.visibilityState === 'visible') { void importSelectedImage(); return }
+  interruptCopy()
   invalidateCopyCheck()
   images.pauseReview()
   void session.flush().catch(() => undefined)
