@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest'
 import { createNoteSession } from './noteSession'
 import { contentHash } from './mutationReceipt'
-import type { Draft, DraftView, NativeRequest, MobileRequest } from './types'
+import type { Draft, DraftView, NativeRequest, MobileRequest, SaveIntent } from './types'
 it('keeps an invalid Canvas draft after a definite validation refusal without inventing an unknown save', async () => {
   const view: DraftView = { draft: { id: 'canvas', file_id: null, path: 'a.canvas', content: '{ invalid', edit_session: 'lease', base_hash: '', generation: 1, saved_generation: 0 }, current: null, current_error: null, pending_save: null, pending_mutation: null }
   const rpc = async (request: MobileRequest) => {
@@ -27,19 +27,23 @@ const latest = '{"nodes":[],"edges":[],"label":"最新修改"}\r\n'
 
 const firstHash = '63d0a0f75865f1cbe967efffd33c6113d2d79c8a93ede41d514609b014d7927d'
 
-async function firstSaveRecovery(lost: boolean) {
+async function firstSaveRecovery(lost: boolean, interrupt?: 'open_note' | 'observe_save') {
   const calls: MobileRequest[] = []
   const draft = { ...initial.draft, file_id: null, base_hash: '', saved_generation: 0, content: first }
-  const intent = { operation_id: 'save-first', draft_id: draft.id, file_id: null, expected: '',
+  const intent: SaveIntent = { operation_id: 'save-first', draft_id: draft.id, file_id: null, expected: '',
     generation: 1, path: draft.path, content: first, state: 'prepared', error: null }
   const saved = { ...draft, file_id: 'new-file', base_hash: firstHash, saved_generation: 1 }
   const current = { file_id: saved.file_id, path: saved.path, content: first, hash: firstHash,
     deleted: false, is_folder: false, revision: 1 }
-  const status: DraftView = { ...initial, draft: { ...saved }, current }
+  const status: DraftView = { ...initial, draft: { ...saved }, current, pending_image: null }
+  const observed = { ...intent, state: 'committed' }
   let failRead = !lost
   const rpc = async (request: MobileRequest) => {
     calls.push(request)
-    if (request.kind === 'open_draft') return { ...initial, draft }
+    if (request.kind === interrupt) throw Error('MOBILE_HOST_INTERRUPTED')
+    if (request.kind === 'open_draft') return calls.length === 1 ? { ...initial, draft } : status
+    if (request.kind === 'open_note') return status
+    if (request.kind === 'observe_save') return observed
     if (request.kind === 'persist_draft') return { ...(request.generation === 1 ? draft : saved),
       generation: request.generation, content: request.content }
     if (request.kind === 'prepare_save') return intent
@@ -57,8 +61,95 @@ async function firstSaveRecovery(lost: boolean) {
   await session.openDraft(draft.id)
   if (lost) await expect(session.save()).rejects.toThrow('MOBILE_HOST_INTERRUPTED')
   else await session.save()
-  return { session, calls, saved, status, current }
+  return { session, calls, saved, status, current, intent, observed }
 }
+
+for (const lost of [false, true]) {
+  it.each(['draft', 'file', 'clean', 'external', 'deleted', 'same path', 'wrong base', 'wrong file', 'wrong path',
+    'wrong current', 'bad hash', 'stale text', 'other generation', 'old lease', 'late input', 'clean replacement',
+    ...(lost ? ['wrong operation', 'not committed', 'prepared', 'substituted'] : [])])(
+    `checks first Canvas save on reopen (lost apply: ${lost}, %s)`, async scenario => {
+      const { session, calls, saved, status, current, intent, observed } = await firstSaveRecovery(lost)
+      try {
+        const later = JSON.stringify({ nodes: [
+          { id: 'text', type: 'text', text: 'more', opennexusHandwriting: { strokes: [{ points: [{ x: 9, y: 8 }] }] } },
+          { id: 'image', type: 'file', file: 'assets/photo.png' },
+        ], edges: [] })
+        const prepared = scenario === 'prepared' || scenario === 'substituted'
+        const dirty = !prepared && scenario !== 'clean replacement' && scenario !== 'clean'
+        if (dirty) session.edit(later)
+        status.draft = { ...saved, edit_session: 'edit-c', ...(dirty ? { generation: 2, content: later } : {}) }
+        const next = status.draft
+        if (scenario === 'same path') next.id = 'other'
+        if (scenario === 'wrong base') next.base_hash = 'a'.repeat(64)
+        if (scenario === 'wrong file') next.file_id = current.file_id = 'replacement'
+        if (scenario === 'wrong path') next.path = current.path = 'b.canvas'
+        if (scenario === 'wrong current') current.file_id = 'replacement'
+        if (scenario === 'bad hash') current.content = latest
+        if (scenario === 'stale text') next.content = first
+        if (scenario === 'other generation') next.generation++
+        if (scenario === 'old lease') next.edit_session = saved.edit_session
+        if (scenario === 'deleted') { status.current = null; status.current_error = 'FILE_NOT_FOUND' }
+        if (scenario === 'external' || scenario === 'clean replacement') {
+          current.content = latest
+          current.hash = await contentHash(latest)
+          if (!dirty) { next.content = latest; next.base_hash = current.hash }
+        }
+        if (scenario === 'wrong operation') observed.operation_id = 'other'
+        if (scenario === 'not committed') observed.state = 'prepared'
+        if (prepared) {
+          Object.assign(next, { file_id: null, base_hash: '', saved_generation: 0 })
+          status.current = null
+          status.pending_save = { ...intent, operation_id: scenario === 'prepared' ? intent.operation_id : 'other' }
+        }
+        let edited = false
+        const review = { active() {
+          if (scenario === 'late input' && !edited && calls.at(-1)?.kind === 'open_note') {
+            edited = true
+            queueMicrotask(() => session.edit(later + ' '))
+          }
+          return true
+        } }
+        const opening = prepared || scenario === 'draft' || scenario === 'deleted'
+          ? session.openDraft('board') : session.openNote(next.file_id!, review)
+        const bound = ['draft', 'file', 'clean', 'external', 'deleted'].includes(scenario)
+        const badReceipt = ['wrong operation', 'not committed', 'substituted'].includes(scenario)
+        if (bound || scenario === 'prepared') {
+          await opening
+          expect(session.state.view?.draft).toEqual(next)
+          expect(session.state).toMatchObject({ content: dirty ? later : first, savedGeneration: bound ? 1 : 0,
+            pendingSave: bound ? null : intent, saveRefreshError: null, savedVersionChanged: scenario === 'external' })
+        } else {
+          await expect(opening).rejects.toThrow(badReceipt ? 'MOBILE_SAVE_NOT_CONFIRMED' : 'MOBILE_EDITOR_CONTENT_CHANGED')
+          expect(session.state.view?.draft).toMatchObject({ file_id: null, edit_session: 'edit-a' })
+          expect(session.state.content).toBe(edited ? later + ' ' : dirty ? later : first)
+          if (lost) expect(session.state).toMatchObject({ pendingSave: intent, saveReviewNeedsCheck: true })
+          else expect(session.state.saveRefreshError?.outcome).toBe('committed')
+          await session.retryOriginal()
+          await session.cancelOriginal()
+        }
+        const observe = lost && !prepared && (bound || badReceipt)
+        expect(calls.filter(r => r.kind.endsWith('_save')).map(r => r.kind))
+          .toEqual(['prepare_save', 'apply_save', ...(observe ? ['observe_save'] : [])])
+        if (observe) expect(calls.at(-1)).toEqual({ kind: 'observe_save', operation_id: intent.operation_id })
+      } finally { session.dispose() }
+    },
+  )
+}
+
+it.each(['open_note', 'observe_save'] as const)('locks first Canvas save on reopen interrupted at %s', async step => {
+  const { session, status, intent, calls } = await firstSaveRecovery(true, step)
+  try {
+    status.draft.edit_session = 'edit-c'
+    await expect(session.openNote('new-file')).rejects.toThrow('MOBILE_HOST_INTERRUPTED')
+    expect(session.state).toMatchObject({ content: first, pendingSave: intent, saveReviewNeedsCheck: true })
+    expect(session.state.view?.draft).toMatchObject({ file_id: null, edit_session: 'edit-a' })
+    await session.retryOriginal()
+    await session.cancelOriginal()
+    expect(calls.filter(r => r.kind.endsWith('_save')).map(r => r.kind))
+      .toEqual(['prepare_save', 'apply_save', ...(step === 'observe_save' ? ['observe_save'] : [])])
+  } finally { session.dispose() }
+})
 
 it.each([true, false])('binds the first Canvas save to the original version after newer typing (lost apply: %s)', async lost => {
   const { session, calls, saved, status, current } = await firstSaveRecovery(lost)

@@ -306,6 +306,40 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       await persist(c, owner)
     })
   }
+  async function verifyReopenedFirstSave(previous: Capture, response: DraftView, active: () => boolean) {
+    const invalid = 'MOBILE_EDITOR_CONTENT_CHANGED'
+    const receipt = confirmedSave, pending = state.pendingSave
+    const original = receipt ?? pending ?? unconfirmedPrepare
+    const next = { ...response.draft }
+    const view = { ...response, draft: next, current: response.current && { ...response.current },
+      pending_save: response.pending_save && { ...response.pending_save } }
+    // A new file has no prior ID to check. Require the original draft, the
+    // clicked base and the full text acknowledged by flush, even on open_note.
+    if (!original || original.file_id !== null || original.expected !== '' || original.draft_id !== previous.id
+      || original.path !== previous.path || next.id !== previous.id || next.path !== previous.path
+      || next.edit_session === previous.session || next.generation !== previous.generation
+      || next.content !== previous.content || (next.generation === original.generation && next.content !== original.content)
+      || view.pending_image !== null || view.pending_mutation !== null) throw Error(invalid)
+    if (next.file_id === null) {
+      if (receipt || firstFileId !== null || next.saved_generation !== 0 || next.base_hash !== ''
+        || view.current !== null || view.current_error !== null) throw Error(invalid)
+      if (!view.pending_save || !matchesPending(next, view.pending_save)) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
+      return view
+    }
+    if ((!receipt && !pending) || view.pending_save !== null) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
+    const text = await requireFirstFile(next)
+    await requireExistingFile(view, text)
+    if (pending) {
+      if (!active()) return
+      requireUnchanged(previous)
+      if (pending !== state.pendingSave) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
+      const observed = await rpc<SaveIntent>({ kind: 'observe_save', operation_id: pending.operation_id })
+      requireSaveReceipt(observed, pending, ['committed'], pending.operation_id)
+    }
+    if (receipt !== confirmedSave || pending !== state.pendingSave) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
+    if (firstFileId !== null && next.file_id !== firstFileId) throw Error(invalid)
+    return view
+  }
   async function verifyReopenedSave(previous: Capture, response: DraftView, target: Checkout, active: () => boolean) {
     const invalid = 'MOBILE_EDITOR_CONTENT_CHANGED'
     const receipt = confirmedSave, pending = state.pendingSave
@@ -341,8 +375,15 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   }
   function requireReopenedDraft(previous: Capture | null, view: DraftView, target: Checkout, currentRequest: () => boolean) {
     const active = state.view?.draft, next = view.draft
-    if (!previous || !active || active.file_id === null
-      || (next.id !== previous.id && next.file_id !== active.file_id)) return
+    if (!previous || !active) return
+    if (active.file_id === null) {
+      if (!confirmedSave && !state.pendingSave && !unconfirmedPrepare) return
+      if (next.id !== previous.id && next.path !== previous.path
+        && (firstFileId === null || next.file_id !== firstFileId)) return
+      if (state.pendingSave) state.saveReviewNeedsCheck = true
+      return verifyReopenedFirstSave(previous, view, currentRequest)
+    }
+    if (next.id !== previous.id && next.file_id !== active.file_id) return
     if (confirmedSave || (state.pendingSave && next.saved_generation === state.pendingSave.generation)) {
       return verifyReopenedSave(previous, view, target, currentRequest)
     }
@@ -386,7 +427,8 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         requireUnchanged(previous)
         // Native checkout rotates the edit session before the returned view is validated.
         // A rejected or interrupted reopen must not leave the old save controls armed.
-        if (state.pendingSave && ((target.kind === 'open_note' && target.file_id === state.view?.draft.file_id)
+        const fileId = state.view?.draft.file_id ?? firstFileId
+        if (state.pendingSave && ((target.kind === 'open_note' && (fileId === null || target.file_id === fileId))
           || (target.kind === 'open_draft' && target.draft_id === previous?.id))) {
           state.saveReviewNeedsCheck = true
         }
