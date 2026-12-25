@@ -438,9 +438,49 @@ describe('mobile editor persistence and request ownership', () => {
     },
   )
 
+  it.each(['first replacement', 'invalid later base', 'prepared snapshot'])(
+    'preserves the listed Canvas file on checkout with %s', async scenario => {
+      const opened = fileView('board', 'newer input')
+      opened.pending_image = null
+      opened.draft.path = 'board.canvas'
+      opened.draft.generation = 3
+      const original = intent(opened.draft, 'clicked', 1)
+      const prepared = scenario === 'prepared snapshot'
+      if (prepared) opened.pending_save = { ...original }
+      else {
+        Object.assign(original, { state: 'committed', expected: '', file_id: null })
+        opened.draft.saved_generation = scenario === 'invalid later base' ? 2 : 1
+        opened.draft.base_hash = scenario === 'invalid later base' ? 'invalid' : await contentHash(original.content)
+      }
+      opened.current = { file_id: prepared ? 'board' : 'replacement', path: opened.draft.path,
+        content: 'disk', hash: await contentHash('disk'), revision: 3, deleted: false, is_folder: false }
+      const validate = await reviewListedSave(original)
+      const { s, rpc } = session(async () => opened)
+      const opening = s.openDraft('board', {
+        active: () => true,
+        validate(view) {
+          const result = validate(view)
+          if (prepared) queueMicrotask(() => { opened.pending_save!.content = 'substitute' })
+          return result
+        },
+      })
+      if (scenario === 'invalid later base') {
+        await expect(opening).rejects.toThrow('MOBILE_SAVE_NOT_CONFIRMED')
+        expect(s.state.view).toBeNull()
+      } else {
+        await opening
+        expect(s.state.content).toBe('newer input')
+        if (prepared) expect(s.state.pendingSave).toEqual(original)
+        else expect(s.state.view).toMatchObject({ current: null, current_error: 'FILE_IDENTITY_CHANGED' })
+      }
+      expect(rpc).toHaveBeenCalledTimes(1)
+    },
+  )
+
   it.each(['clicked base', 'external base', 'later draft base', 'newer save'])(
     'checks an existing listed commitment against the saved generation (%s)', async scenario => {
       const opened = fileView('file-a', 'clicked')
+      opened.pending_image = null
       const original = intent(opened.draft, 'clicked', 1)
       const validate = await reviewListedSave({ ...original, state: 'committed' })
       const later = scenario === 'newer save'

@@ -4120,6 +4120,83 @@ function addLaterBoardInput() {
   draft.generation++
 }
 
+for (const state of ['prepared', 'committed'] as const) {
+  it.each(['matching', 'moved', 'deleted', 'external', 'replacement', 'bad digest', 'missing status',
+    'unknown image', 'pending mutation', 'wrong base', ...(state === 'prepared'
+      ? ['changed error', 'missing row'] : ['later save', 'clean later save', 'false clean save'])])(
+    `verifies a listed ${state} Canvas file on checkout (%s)`, async scenario => {
+      doc.path = draft.path = 'board.canvas'
+      doc.content = board('disk')
+      doc.hash = draft.base_hash = await contentHash(doc.content)
+      prepareBoardSave('selected')
+      const original = clone(pending!)
+      const committed = state === 'committed'
+      if (committed) {
+        pending = null
+        draft.saved_generation = original.generation
+        doc.content = original.content
+        doc.hash = draft.base_hash = await contentHash(original.content)
+      }
+      addLaterBoardInput()
+      if (['later save', 'clean later save', 'false clean save'].includes(scenario)) {
+        draft.saved_generation = draft.generation
+        doc.content = draft.content
+        draft.base_hash = doc.hash = await contentHash(doc.content)
+        if (scenario === 'later save') { draft.generation++; draft.content += ' ' }
+      }
+      if (scenario === 'moved') doc.path = 'moved.canvas'
+      if (scenario === 'deleted') present = false
+      if (scenario === 'external') {
+        doc.content = board('external')
+        doc.hash = await contentHash(doc.content)
+      }
+      const before = clone(draft)
+      const row = { operation_id: original.operation_id, kind: 'save', draft_id: draft.id, path: draft.path,
+        destination: '', state: 'prepared', error: null }
+      host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+        if (r.kind === 'list_pending') return { items: [row], total: 1 }
+        if (r.kind === 'observe_save') return { ...original, state }
+        if (r.kind === 'read_image') return { content_base64: 'iVBORw0KGgpw' }
+        if (r.kind !== 'open_draft') return api(r)
+        const view = snapshot()
+        if (scenario === 'replacement') view.current!.file_id = 'foreign'
+        if (scenario === 'bad digest') view.current!.content = board('unverified')
+        if (scenario === 'missing status') view.current = null
+        if (scenario === 'unknown image') delete view.pending_image
+        if (scenario === 'pending mutation') view.pending_mutation = { operation_id: 'other', kind: 'delete',
+          file_id: doc.file_id, path: draft.path, expected: doc.hash, destination: '', state: 'prepared', error: null }
+        if (scenario === 'wrong base') view.draft.base_hash = 'f'.repeat(64)
+        if (scenario === 'changed error') view.pending_save!.error = 'FILESYSTEM_ERROR'
+        if (scenario === 'missing row') view.pending_save = null
+        if (scenario === 'false clean save') view.draft.content = board('substitute')
+        return view
+      })
+      const app = await start()
+      await app.get('button[title="Check operations"]').trigger('click'); await flushPromises()
+      host.mobileRequest.mockClear()
+      await pendingButtons()[0].trigger('click')
+      await vi.waitFor(() => expect(app.find('.editor-page').exists() || app.text().includes('Could not confirm')).toBe(true))
+      const blocked = scenario === 'deleted' || scenario === 'moved'
+      if (blocked || ['matching', 'external', 'later save', 'clean later save'].includes(scenario)) {
+        expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(before.content)
+        expect(app.find('.save-target-feedback').exists()).toBe(blocked)
+        if (!committed) {
+          expect(button('Retry original content').attributes('disabled') !== undefined).toBe(blocked)
+          expect(button('Cancel original intent').attributes('disabled')).toBeUndefined()
+          expect(app.get('details.feedback, .feedback details').text()).toContain('selected')
+        } else if (scenario === 'external') expect(app.get('details.feedback pre').text()).toBe(doc.content)
+      } else {
+        expect(app.find('.editor-page').exists()).toBe(false)
+        expect(app.text()).toContain('Could not confirm')
+        expect(app.text()).not.toContain('Completed')
+      }
+      expect(draft).toEqual(before)
+      expect(host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind.endsWith('_save') || r.kind === 'persist_draft'))
+        .toEqual([{ kind: 'observe_save', operation_id: original.operation_id }])
+    },
+  )
+}
+
 it.each(['conflict', 'cancelled', 'stored error', 'external', 'moved', 'deleted', 'identity change',
   'replacement', 'wrong draft file', 'different base', 'saved click', 'bad digest', 'missing current',
   'read error', 'both versions', 'unknown image', 'bad cancellation', 'quota rejection', 'missing reason'])(
@@ -4243,8 +4320,10 @@ it.each(['conflict', 'unsafe', 'cancelled', 'stored error', 'foreign file', 'bad
 async function openPendingDraft(kind: 'save' | 'image', scenario: string) {
   doc.path = draft.path = 'board.canvas'
   draft.content = doc.content = board('saved')
-  if (kind === 'save') prepareBoardSave('selected')
-  else image = pendingBoardImage('selected')
+  if (kind === 'save') {
+    doc.hash = draft.base_hash = await contentHash(doc.content)
+    prepareBoardSave('selected')
+  } else image = pendingBoardImage('selected')
   const row = { operation_id: 'selected', kind, draft_id: draft.id, path: draft.path,
     destination: kind === 'image' ? imagePath : '', state: 'prepared', error: null }
   const original = clone((kind === 'save' ? pending : image)!)
@@ -4296,9 +4375,8 @@ async function openPendingDraft(kind: 'save' | 'image', scenario: string) {
   await wrapper!.get('button[title="Check operations"]').trigger('click'); await flushPromises()
   host.mobileRequest.mockClear()
   await pendingButtons()[0].trigger('click'); await flushPromises()
-  if (kind === 'save' && (scenario === 'committed' || scenario === 'unconfirmed commit')) {
-    await vi.waitFor(() => expect(host.mobileRequest.mock.calls.some(([r]) => r.kind === 'open_draft')).toBe(true))
-    await flushPromises()
+  if (kind === 'save' && ['committed', 'prepared', 'later edits', 'unconfirmed commit'].includes(scenario)) {
+    await vi.waitFor(() => expect(wrapper!.find('.editor-page').exists() || wrapper!.text().includes('Could not confirm')).toBe(true))
   }
   return finish
 }
@@ -4376,6 +4454,7 @@ it.each(['return to first', 'refresh', 'late failure'])(
   'keeps interleaved pending save checks bound to the latest selection (%s)', async mode => {
     doc.path = draft.path = 'board.canvas'
     doc.content = board('saved')
+    doc.hash = draft.base_hash = await contentHash(doc.content)
     prepareBoardSave('selected')
     const later = JSON.parse(board('later text'))
     const ink = emptyHandwriting()
@@ -4415,6 +4494,7 @@ it.each(['return to first', 'refresh', 'late failure'])(
     if (mode === 'return to first') await pendingButtons()[0].trigger('click')
     releaseSelected(); await flushPromises()
     releaseOther(); await flushPromises()
+    await vi.waitFor(() => expect(app.find('.editor-page').exists()).toBe(true))
     const actions = host.mobileRequest.mock.calls.map(([r]) => r).filter(r => !r.kind.startsWith('list_'))
     expect(actions).toEqual([{ kind: 'observe_save', operation_id: 'other' },
       { kind: 'observe_save', operation_id: 'selected' }, { kind: 'open_draft', draft_id: draft.id }])

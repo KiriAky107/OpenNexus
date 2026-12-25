@@ -82,30 +82,30 @@ export async function reviewListedSave(result: SaveIntent, priorError: string | 
   return (view: DraftView) => {
     const draft = view.draft
     if (savedBase !== null && draft.saved_generation === original.generation && draft.base_hash !== savedBase) throw Error(invalid)
-    if (view.pending_image != null || (original.file_id !== null && draft.file_id !== original.file_id)
+    if (view.pending_image !== null || view.pending_mutation !== null
+      || (original.file_id !== null && draft.file_id !== original.file_id)
       || (draft.generation === original.generation && draft.content !== original.content)) throw Error(invalid)
     if (unwritten) {
       // A rejection or cancellation cannot advance the saved click or rebase
       // later input on the current disk revision.
       if (draft.file_id !== original.file_id || draft.base_hash !== original.expected
-        || draft.saved_generation >= original.generation || view.pending_save !== null
-        || view.pending_mutation !== null || view.pending_image !== null) throw Error(invalid)
+        || draft.saved_generation >= original.generation || view.pending_save !== null) throw Error(invalid)
       if (draft.file_id === null && (draft.saved_generation !== 0
         || view.current !== null || view.current_error !== null)) throw Error(invalid)
-      return { saveRejection: reason }
+    } else if (original.state === 'committed') {
+      if (view.pending_save !== null || !draft.file_id || draft.saved_generation < original.generation
+        || !/^[a-f0-9]{64}$/.test(draft.base_hash)) throw Error(invalid)
+    } else {
+      if (!view.pending_save || draft.file_id !== original.file_id || draft.base_hash !== original.expected
+        || draft.saved_generation >= original.generation || view.pending_save.error !== original.error) throw Error(invalid)
+      requireSaveReceipt(view.pending_save, original, ['prepared'], original.operation_id)
     }
-    if (original.state !== 'prepared') {
-      if (view.pending_save !== null || (original.state === 'committed'
-        && (!draft.file_id || draft.saved_generation < original.generation))) throw Error(invalid)
-      return
-    }
-    if (!view.pending_save || draft.file_id !== original.file_id || draft.base_hash !== original.expected
-      || draft.saved_generation >= original.generation) throw Error(invalid)
-    requireSaveReceipt(view.pending_save, original, ['prepared'], original.operation_id)
+    return { saveRejection: reason, firstCommit: original.file_id === null && original.state === 'committed' }
   }
 }
 
-interface DraftReview { active: () => boolean; validate?: (view: DraftView) => void | { saveRejection: string | null } }
+interface ListedSave { saveRejection: string | null; firstCommit: boolean }
+interface DraftReview { active: () => boolean; validate?: (view: DraftView) => void | ListedSave }
 type Checkout = { kind: 'open_note'; file_id: string } | { kind: 'open_draft'; draft_id: string } | { kind: 'create_draft'; path: string; content?: string }
 
 function belongsToDraft(draft: Draft, pending: SaveIntent) {
@@ -334,13 +334,25 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       await persist(c, owner)
     })
   }
-  async function verifyListedFile(response: DraftView, saveRejection: string | null) {
-    const view = { ...response, draft: { ...response.draft }, current: response.current && { ...response.current } }
-    // The file can move or change independently. Only the original ID can
-    // supply a preview. FILE_NOT_FOUND still permits draft rescue.
-    try { await requireExistingFile(view) }
-    catch { throw Error('MOBILE_SAVE_NOT_CONFIRMED') }
-    return { view, saveRejection }
+  async function verifyListedFile(response: DraftView, listed: ListedSave) {
+    const draft = { ...response.draft }, doc = response.current && { ...response.current }
+    const view = { ...response, draft, current: doc, pending_save: response.pending_save && { ...response.pending_save } }
+    const invalid = 'MOBILE_SAVE_NOT_CONFIRMED'
+    // A later clean save has its own base. Never hash newer unsaved input as the saved revision.
+    if (draft.saved_generation === draft.generation && draft.base_hash !== await contentHash(draft.content)) {
+      throw Error(invalid)
+    }
+    if (listed.firstCommit && doc && doc.path === draft.path && view.current_error === null
+      && typeof doc.file_id === 'string' && doc.file_id.trim() && doc.file_id !== draft.file_id) {
+      // The first receipt had no file ID. Keep the bound draft for rescue,
+      // but never install the replacement's text as the original's preview.
+      view.current = null
+      view.current_error = 'FILE_IDENTITY_CHANGED'
+    } else {
+      try { await requireExistingFile(view) }
+      catch { throw Error(invalid) }
+    }
+    return { view, saveRejection: listed.saveRejection }
   }
   async function verifyReopenedFirstSave(previous: Capture, response: DraftView, active: () => boolean) {
     const invalid = 'MOBILE_EDITOR_CONTENT_CHANGED'
@@ -496,7 +508,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         requireCheckout(target, view, previous)
         let rejection = listed ? listed.saveRejection : null
         const verification = !previous && listed && view.draft.file_id !== null
-          ? verifyListedFile(view, rejection)
+          ? verifyListedFile(view, listed)
           : target.kind !== 'create_draft' && requireReopenedDraft(previous, view, target, currentRequest)
         if (verification) {
           const verified = await verification

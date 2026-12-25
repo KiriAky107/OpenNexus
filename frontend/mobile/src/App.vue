@@ -86,7 +86,8 @@ const current = computed(() => session.state.view?.current ?? null)
 const unavailableSaveTarget = computed(() => {
   const view = session.state.view
   if (!view?.draft.file_id) return false
-  if (view.current_error === 'FILE_NOT_FOUND' || session.state.error === 'FILE_IDENTITY_CHANGED') return true
+  if (view.current_error === 'FILE_NOT_FOUND' || view.current_error === 'FILE_IDENTITY_CHANGED'
+    || session.state.error === 'FILE_IDENTITY_CHANGED') return true
   const target = view.current
   return target !== null && (target.file_id !== view.draft.file_id || target.path !== view.draft.path)
 })
@@ -408,7 +409,8 @@ function currentReview(event: Event, panel?: HTMLElement) {
   return !disposed && event.currentTarget instanceof Node && panel?.contains(event.currentTarget)
 }
 function reviewSave(event: Event, action: 'checkResult' | 'retryOriginal' | 'cancelOriginal') {
-  if (saveBusy.value || !currentReview(event, saveReview.value)) return
+  if (saveBusy.value || !currentReview(event, saveReview.value)
+    || (action === 'retryOriginal' && unavailableSaveTarget.value)) return
   return runEditor(session[action])
 }
 function reviewImage(event: Event, action: 'check' | 'retry' | 'cancel') {
@@ -1062,7 +1064,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
         <details v-if="session.state.pendingSave"><summary>{{ copy.details }}</summary><code>{{ session.state.pendingSave.operation_id }}</code><pre>{{ session.state.pendingSave.content }}</pre></details>
         <div class="button-row">
           <button class="quiet" :disabled="saveBusy" @click="reviewSave($event, 'checkResult')">{{ copy.check }}</button>
-          <button v-if="session.state.pendingSave" :disabled="saveBusy || session.state.saveReviewNeedsCheck" @click="reviewSave($event, 'retryOriginal')">{{ copy.retryOriginal }}</button>
+          <button v-if="session.state.pendingSave" :disabled="saveBusy || session.state.saveReviewNeedsCheck || unavailableSaveTarget" @click="reviewSave($event, 'retryOriginal')">{{ copy.retryOriginal }}</button>
           <button v-if="session.state.pendingSave" class="quiet" :disabled="saveBusy || session.state.saveReviewNeedsCheck" @click="reviewSave($event, 'cancelOriginal')">{{ copy.cancelOriginal }}</button>
         </div>
       </section>
