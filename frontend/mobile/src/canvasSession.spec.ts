@@ -151,6 +151,72 @@ it.each(['open_note', 'observe_save'] as const)('locks first Canvas save on reop
   } finally { session.dispose() }
 })
 
+it.each(['lost prepare', 'still prepared', 'foreign prepare', 'rejected', 'unsafe', 'cancelled', 'false commit',
+  'missing outcome', 'wrong receipt', 'cancel error', 'quota rejection', 'lost observation', 'late typing', 'repeat conflict'])(
+  'settles an unfiled Canvas on checkout after %s', async scenario => {
+    const calls: MobileRequest[] = []
+    const draft = { ...initial.draft, file_id: null, base_hash: '', saved_generation: 0, content: first }
+    const intent: SaveIntent = { operation_id: 'save-new', draft_id: draft.id, file_id: null, expected: '',
+      generation: 1, path: draft.path, content: first, state: 'prepared', error: null }
+    const prepareOnly = ['lost prepare', 'still prepared', 'foreign prepare'].includes(scenario)
+    let lease = 0
+    const session = createNoteSession((async (r: MobileRequest) => {
+      calls.push(r)
+      if (r.kind === 'open_draft') {
+        if (!lease++) return { ...initial, draft }
+        const pending_save = scenario === 'still prepared' ? intent
+          : scenario === 'foreign prepare' ? { ...intent, content: 'other' } : null
+        return { ...initial, draft: { ...draft, content: latest, generation: 2, edit_session: 'rotated-' + lease },
+          pending_save, pending_image: null }
+      }
+      if (r.kind === 'persist_draft') return { ...draft, generation: r.generation, content: r.content }
+      if (r.kind === 'prepare_save' && !prepareOnly) return intent
+      if (r.kind === 'prepare_save' || r.kind === 'apply_save') throw Error('MOBILE_HOST_INTERRUPTED')
+      if (r.kind === 'observe_save') {
+        if (scenario === 'late typing') session.edit(latest + ' ')
+        if (scenario === 'lost observation') throw Error('MOBILE_HOST_INTERRUPTED')
+        if (scenario === 'missing outcome') return intent
+        if (scenario === 'false commit') return { ...intent, state: 'committed' }
+        if (scenario === 'cancelled' || scenario === 'cancel error') {
+          return { ...intent, state: 'cancelled', error: scenario === 'cancel error' ? 'QUOTA_EXCEEDED' : null }
+        }
+        return { ...intent, state: 'rejected', operation_id: scenario === 'wrong receipt' ? 'foreign' : intent.operation_id,
+          error: scenario === 'unsafe' ? 'UNSAFE_PATH' : scenario === 'quota rejection' ? 'QUOTA_EXCEEDED' : 'REVISION_CONFLICT' }
+      }
+      throw Error('Unexpected ' + r.kind)
+    }) as NativeRequest)
+    try {
+      await session.openDraft(draft.id)
+      await expect(session.save()).rejects.toThrow('MOBILE_HOST_INTERRUPTED')
+      session.edit(latest)
+      const opening = session.openDraft(draft.id)
+      if (['lost prepare', 'still prepared', 'rejected', 'cancelled', 'unsafe', 'repeat conflict'].includes(scenario)) {
+        await opening
+        if (scenario === 'repeat conflict') await session.openDraft(draft.id)
+        const conflict = scenario === 'rejected' || scenario === 'repeat conflict'
+        expect(session.state).toMatchObject({ firstSaveConflict: conflict, unknownSave: scenario === 'still prepared',
+          pendingSave: scenario === 'still prepared' ? intent : null, saveReviewNeedsCheck: false,
+          error: conflict ? 'REVISION_CONFLICT' : scenario === 'unsafe' ? 'UNSAFE_PATH' : '' })
+        expect(session.state.view?.draft.edit_session).toBe('rotated-' + lease)
+      } else {
+        await expect(opening).rejects.toThrow(scenario === 'late typing' ? 'MOBILE_EDITOR_CONTENT_CHANGED'
+          : scenario === 'lost observation' ? 'MOBILE_HOST_INTERRUPTED' : 'MOBILE_SAVE_NOT_CONFIRMED')
+        expect(session.state.view?.draft.edit_session).toBe('edit-a')
+        expect(session.state).toMatchObject({ unknownSave: true, firstSaveConflict: false,
+          pendingSave: prepareOnly ? null : intent, saveReviewNeedsCheck: !prepareOnly })
+        await session.retryOriginal()
+        await session.cancelOriginal()
+      }
+      expect(session.state).toMatchObject({ content: scenario === 'late typing' ? latest + ' ' : latest,
+        persistedGeneration: 2, savedGeneration: 0 })
+      expect(calls.filter(r => r.kind.endsWith('_save'))).toEqual([
+        { kind: 'prepare_save', draft_id: 'board', generation: 1, edit_session: 'edit-a' },
+        ...(!prepareOnly ? [{ kind: 'apply_save', operation_id: 'save-new' }, { kind: 'observe_save', operation_id: 'save-new' }] : []),
+      ])
+    } finally { session.dispose() }
+  },
+)
+
 it.each([true, false])('binds the first Canvas save to the original version after newer typing (lost apply: %s)', async lost => {
   const { session, calls, saved, status, current } = await firstSaveRecovery(lost)
   try {

@@ -846,7 +846,7 @@ async function inspectDraft(row: PendingOperation, current: () => boolean) {
   if (!result || result.operation_id !== operation_id || result.draft_id !== draft_id || result.path !== path
     || (save ? 'asset_path' in result : !('asset_path' in result) || 'content' in result)) throw Error(invalid)
   const { generation, state } = result
-  const validate = 'asset_path' in result ? reviewListedImage(result, destination) : await reviewListedSave(result)
+  const validate = 'asset_path' in result ? reviewListedImage(result, destination) : await reviewListedSave(result, row.error)
   if (!current() || session.state.loading || session.state.view) return
   await session.openDraft(draft_id, {
     active: current,
@@ -861,7 +861,7 @@ async function inspectDraft(row: PendingOperation, current: () => boolean) {
       if (view.pending_mutation !== null && view.pending_mutation?.file_id !== draft.file_id) throw Error(invalid)
       if (draft.file_id === null && (draft.saved_generation !== 0 || draft.base_hash !== ''
         || view.current !== null || view.current_error !== null || view.pending_mutation !== null)) throw Error(invalid)
-      validate(view)
+      return validate(view)
     },
   })
   if (!current()) return

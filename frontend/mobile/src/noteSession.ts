@@ -47,9 +47,25 @@ function requireSaveReceipt(result: SaveIntent, frozen: SavePayload, states: Sav
   }
 }
 
+// Native cancellation keeps the prepared row's previous storage error.
+// Only rejections issued before journaling can resolve a missing save.
+function unwrittenSaveReason(receipt: SaveIntent, priorError: string | null) {
+  if (receipt.state === 'cancelled') {
+    if (receipt.error !== null && (receipt.error !== priorError
+      || !['QUOTA_EXCEEDED', 'FILESYSTEM_ERROR'].includes(receipt.error))) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
+    return null
+  }
+  const identityChanged = receipt.file_id !== null && receipt.error === 'FILE_IDENTITY_CHANGED'
+  if (receipt.state !== 'rejected' || !receipt.error
+    || (!identityChanged && !['REVISION_CONFLICT', 'INVALID_OPERATION', 'UNSAFE_PATH'].includes(receipt.error))) {
+    throw Error('MOBILE_SAVE_NOT_CONFIRMED')
+  }
+  return receipt.error
+}
+
 // The pending list has no text, generation or file identity. Bind the checkout to
 // the observed receipt before installing its draft or enabling recovery controls.
-export async function reviewListedSave(result: SaveIntent) {
+export async function reviewListedSave(result: SaveIntent, priorError: string | null = null) {
   const invalid = 'MOBILE_SAVE_NOT_CONFIRMED'
   if (!result || !Number.isSafeInteger(result.generation) || result.generation < 1
     || typeof result.content !== 'string' || typeof result.expected !== 'string'
@@ -61,11 +77,19 @@ export async function reviewListedSave(result: SaveIntent) {
   const original = { ...result }
   // The current file and the draft can both advance independently after saving.
   const savedBase = original.state === 'committed' ? await contentHash(original.content) : null
+  const unwritten = original.file_id === null && (original.state === 'rejected' || original.state === 'cancelled')
+  const reason = unwritten ? unwrittenSaveReason(original, priorError) : null
   return (view: DraftView) => {
     const draft = view.draft
     if (savedBase !== null && draft.saved_generation === original.generation && draft.base_hash !== savedBase) throw Error(invalid)
     if (view.pending_image != null || (original.file_id !== null && draft.file_id !== original.file_id)
       || (draft.generation === original.generation && draft.content !== original.content)) throw Error(invalid)
+    if (unwritten) {
+      if (draft.file_id !== null || draft.saved_generation !== 0 || draft.base_hash !== ''
+        || view.current !== null || view.current_error !== null || view.pending_save !== null
+        || view.pending_mutation !== null || view.pending_image !== null) throw Error(invalid)
+      return { saveRejection: reason }
+    }
     if (original.state !== 'prepared') {
       if (view.pending_save !== null || (original.state === 'committed'
         && (!draft.file_id || draft.saved_generation < original.generation))) throw Error(invalid)
@@ -77,7 +101,7 @@ export async function reviewListedSave(result: SaveIntent) {
   }
 }
 
-interface DraftReview { active: () => boolean; validate?: (view: DraftView) => void }
+interface DraftReview { active: () => boolean; validate?: (view: DraftView) => void | { saveRejection: string | null } }
 type Checkout = { kind: 'open_note'; file_id: string } | { kind: 'open_draft'; draft_id: string } | { kind: 'create_draft'; path: string; content?: string }
 
 function belongsToDraft(draft: Draft, pending: SaveIntent) {
@@ -315,16 +339,34 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       pending_save: response.pending_save && { ...response.pending_save } }
     // A new file has no prior ID to check. Require the original draft, the
     // clicked base and the full text acknowledged by flush, even on open_note.
-    if (!original || original.file_id !== null || original.expected !== '' || original.draft_id !== previous.id
-      || original.path !== previous.path || next.id !== previous.id || next.path !== previous.path
+    if (original && (original.file_id !== null || original.expected !== '' || original.draft_id !== previous.id
+      || original.path !== previous.path || (next.generation === original.generation && next.content !== original.content))) {
+      throw Error(invalid)
+    }
+    if (next.id !== previous.id || next.path !== previous.path
       || next.edit_session === previous.session || next.generation !== previous.generation
-      || next.content !== previous.content || (next.generation === original.generation && next.content !== original.content)
+      || next.content !== previous.content
       || view.pending_image !== null || view.pending_mutation !== null) throw Error(invalid)
     if (next.file_id === null) {
       if (receipt || firstFileId !== null || next.saved_generation !== 0 || next.base_hash !== ''
         || view.current !== null || view.current_error !== null) throw Error(invalid)
-      if (!view.pending_save || !matchesPending(next, view.pending_save)) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
-      return view
+      if (view.pending_save !== null) {
+        if (!matchesPending(next, view.pending_save)) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
+        return { view, saveRejection: null }
+      }
+      // A lost prepare never sent apply. With no operation to recover the
+      // exact unfiled draft is still dirty. Never infer a commit from absence.
+      if (!pending) {
+        const reason = state.firstSaveConflict ? 'REVISION_CONFLICT' : state.saveRefreshError?.reason
+        return { view, saveRejection: reason || null }
+      }
+      if (!active()) return
+      requireUnchanged(previous)
+      const frozen = { ...pending }
+      const observed = await rpc<SaveIntent>({ kind: 'observe_save', operation_id: frozen.operation_id })
+      requireSaveReceipt(observed, frozen, ['rejected', 'cancelled'], frozen.operation_id)
+      if (pending !== state.pendingSave || confirmedSave || firstFileId !== null) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
+      return { view, saveRejection: unwrittenSaveReason(observed, frozen.error) }
     }
     if ((!receipt && !pending) || view.pending_save !== null) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
     const text = await requireFirstFile(next)
@@ -338,7 +380,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     }
     if (receipt !== confirmedSave || pending !== state.pendingSave) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
     if (firstFileId !== null && next.file_id !== firstFileId) throw Error(invalid)
-    return view
+    return { view, saveRejection: null }
   }
   async function verifyReopenedSave(previous: Capture, response: DraftView, target: Checkout, active: () => boolean) {
     const invalid = 'MOBILE_EDITOR_CONTENT_CHANGED'
@@ -371,13 +413,13 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       await requireExistingFile(view, original.content)
     }
     if (receipt !== confirmedSave || pending !== state.pendingSave) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
-    return view
+    return { view, saveRejection: null }
   }
   function requireReopenedDraft(previous: Capture | null, view: DraftView, target: Checkout, currentRequest: () => boolean) {
     const active = state.view?.draft, next = view.draft
     if (!previous || !active) return
     if (active.file_id === null) {
-      if (!confirmedSave && !state.pendingSave && !unconfirmedPrepare) return
+      if (!confirmedSave && !state.pendingSave && !unconfirmedPrepare && !state.firstSaveConflict && !state.saveRefreshError) return
       if (next.id !== previous.id && next.path !== previous.path
         && (firstFileId === null || next.file_id !== firstFileId)) return
       if (state.pendingSave) state.saveReviewNeedsCheck = true
@@ -438,16 +480,23 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       if (currentRequest()) {
         if (!view) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
         requireUnchanged(previous)
-        review?.validate?.(view)
+        const listed = review?.validate?.(view)
         requireCheckout(target, view, previous)
         const verification = target.kind !== 'create_draft' && requireReopenedDraft(previous, view, target, currentRequest)
+        let rejection = listed ? listed.saveRejection : null
         if (verification) {
           const verified = await verification
           if (!verified || !currentRequest()) return
           requireUnchanged(previous)
-          applyView(verified)
-          state.savedVersionChanged = verified.current !== null && verified.current.hash !== verified.draft.base_hash
+          applyView(verified.view)
+          rejection = verified.saveRejection
+          const { current, draft } = verified.view
+          state.savedVersionChanged = current !== null && current.hash !== draft.base_hash
         } else applyView(view)
+        if (rejection) {
+          recordSaveConflict(rejection)
+          reportError(rejection)
+        }
       } else rememberCopy('unknown')
     } catch (error) {
       // A native draft may exist even if its receipt was lost or failed validation.
@@ -510,19 +559,10 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     if (!current(c)) return
     requireSaveReceipt(receipt, frozen, ['rejected', 'cancelled'], frozen.operation_id)
     if (pending !== state.pendingSave) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
-    if (receipt.state === 'cancelled') {
-      // cancel_save changes only the state. A prior storage error can remain
-      // on the cancelled row, but it must match the reviewed prepared intent.
-      if (receipt.error !== null && (receipt.error !== frozen.error
-        || !['QUOTA_EXCEEDED', 'FILESYSTEM_ERROR'].includes(receipt.error))) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
-    } else {
-      // Only pre-journal rejections from DraftStore::apply_save settle the intent.
-      const identityChanged = frozen.file_id !== null && receipt.error === 'FILE_IDENTITY_CHANGED'
-      if (!receipt.error || (!identityChanged && !['REVISION_CONFLICT', 'INVALID_OPERATION', 'UNSAFE_PATH'].includes(receipt.error))) {
-        throw Error('MOBILE_SAVE_NOT_CONFIRMED')
-      }
-      recordSaveConflict(receipt.error)
-      if (feedback === owner || !state.error) reportError(receipt.error)
+    const reason = unwrittenSaveReason(receipt, frozen.error)
+    if (reason) {
+      recordSaveConflict(reason)
+      if (feedback === owner || !state.error) reportError(reason)
     }
   }
   async function refresh(c: Capture, source: 'status' | 'image' | 'cancel-image' = 'status', imageActive?: () => boolean) {

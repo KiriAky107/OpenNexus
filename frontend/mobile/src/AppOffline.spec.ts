@@ -4110,6 +4110,66 @@ it.each(['commit during checkout', 'failed refresh', 'later ink', 'later removal
   },
 )
 
+it.each(['conflict', 'unsafe', 'cancelled', 'stored error', 'foreign file', 'bad cancellation', 'disk rejection', 'no reason',
+  'old payload', 'other pending', 'unknown image', 'missing file id'])(
+  'settles an unfiled Canvas on checkout from a pending row (%s)', async scenario => {
+    draft = { ...draft, path: 'new.canvas', file_id: null, base_hash: '' }
+    prepareBoardSave('first-save')
+    const original = clone(pending!)
+    pending = null
+    const edited = JSON.parse(board('later'))
+    const ink = emptyHandwriting()
+    ink.strokes.push({ id: 'keep', color: '#123456', width: 3, points: [{ x: 9, y: 8, pressure: .7 }] })
+    edited.nodes[0].opennexusHandwriting = ink
+    draft.content = JSON.stringify(edited)
+    draft.content = pendingBoardImage('later').content_after
+    draft.generation++
+    const row = { operation_id: original.operation_id, kind: 'save', draft_id: draft.id, path: draft.path,
+      destination: '', state: 'prepared', error: scenario === 'stored error' ? 'QUOTA_EXCEEDED' : null }
+    const cancelled = ['cancelled', 'stored error', 'bad cancellation'].includes(scenario)
+    const error = cancelled ? scenario === 'cancelled' ? null : 'QUOTA_EXCEEDED'
+      : scenario === 'disk rejection' ? 'FILESYSTEM_ERROR' : scenario === 'unsafe' ? 'UNSAFE_PATH'
+        : scenario === 'no reason' ? null : 'REVISION_CONFLICT'
+    host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+      if (r.kind === 'list_pending') return { items: [row], total: 1 }
+      if (r.kind === 'observe_save') return { ...original, state: cancelled ? 'cancelled' : 'rejected', error }
+      if (r.kind === 'read_image') return { content_base64: 'iVBORw0KGgpw' }
+      if (r.kind === 'open_draft' && scenario === 'old payload') {
+        const view = snapshot()
+        view.draft.generation = original.generation
+        return view
+      }
+      if (r.kind === 'open_draft' && scenario === 'other pending') return { ...snapshot(), pending_save: original }
+      if (r.kind === 'open_draft' && scenario === 'unknown image') return { ...snapshot(), pending_image: undefined }
+      if (r.kind === 'open_draft' && scenario === 'missing file id') return { ...snapshot(), draft: { ...draft, file_id: undefined } }
+      if (r.kind === 'open_draft' && scenario === 'foreign file') {
+        const view = snapshot()
+        view.draft.file_id = doc.file_id
+        view.draft.base_hash = doc.hash
+        view.current = { ...doc, path: draft.path }
+        return view
+      }
+      return api(r)
+    })
+    const app = await start()
+    await app.get('button[title="Check operations"]').trigger('click'); await flushPromises()
+    host.mobileRequest.mockClear()
+    await pendingButtons()[0].trigger('click'); await flushPromises()
+    if (['conflict', 'unsafe', 'cancelled', 'stored error'].includes(scenario)) {
+      expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(draft.content)
+      expect(app.text()).not.toContain('Check original result')
+      if (scenario === 'conflict') expect(app.text()).toContain('Choose a different name')
+      if (scenario === 'unsafe') expect(app.text()).toContain('UNSAFE_PATH')
+      if (cancelled) expect(app.text()).not.toContain('REVISION_CONFLICT')
+    } else {
+      expect(app.find('.editor-page').exists()).toBe(false)
+      expect(app.text()).toContain('Could not confirm')
+    }
+    expect(host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind.endsWith('_save') || r.kind === 'persist_draft'))
+      .toEqual([{ kind: 'observe_save', operation_id: original.operation_id }])
+  },
+)
+
 async function openPendingDraft(kind: 'save' | 'image', scenario: string) {
   doc.path = draft.path = 'board.canvas'
   draft.content = doc.content = board('saved')
