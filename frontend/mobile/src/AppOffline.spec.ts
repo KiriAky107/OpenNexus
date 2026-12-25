@@ -557,6 +557,7 @@ for (const action of ['create', 'copy']) {
 async function startBoardSwitch(review: 'image' | 'save' | null) {
   doc.path = draft.path = 'board.canvas'
   doc.content = draft.content = board('first')
+  if (review === 'save') doc.hash = draft.base_hash = await contentHash(doc.content)
   if (review === 'image') image = pendingBoardImage('first-image')
   if (review === 'save') prepareBoardSave('first-save')
   const other = { ...doc, file_id: 'file-b', path: 'other.canvas', content: board('second') }
@@ -730,7 +731,7 @@ it.each(['prepared', 'committed', 'rejected', 'interrupted'])(
         ...(outcome === 'rejected' ? [] : [{ kind: 'apply_save', operation_id: 'review-save' }]),
         { kind: 'draft_status', draft_id: 'draft-a' },
       ])
-      if (outcome === 'rejected') expect(wrapper!.text()).toContain('REVISION_CONFLICT')
+      if (outcome === 'rejected') await vi.waitFor(() => expect(wrapper!.text()).toContain('REVISION_CONFLICT'))
     }
     expect(doc.content).toBe(board(outcome === 'rejected' ? 'saved' : 'review-save'))
     expect(wrapper!.get<HTMLTextAreaElement>('.canvas-properties textarea').element.value).toBe('later edit')
@@ -5049,10 +5050,59 @@ it('preserves a frozen deletion across an accessible dialog language switch', as
   expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'apply_mutation').map(([r]) => r)).toEqual([{ kind: 'apply_mutation', operation_id: 'original-native-file-action' }])
 })
 
+it.each(['moved', 'deleted', 'external'])(
+  'refreshes a cancelled Canvas save without adopting a replacement file (%s)', async scenario => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = board('saved')
+    doc.hash = draft.base_hash = await contentHash(doc.content)
+    prepareBoardSave('save-a')
+    addLaterBoardInput()
+    const before = clone(draft)
+    let reads = 0
+    host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+      if (r.kind === 'read_image') return { content_base64: 'iVBORw0KGgpw' }
+      if (r.kind === 'cancel_save') {
+        const cancelled = { ...pending!, state: 'cancelled' }
+        pending = null
+        return cancelled
+      }
+      if (r.kind !== 'draft_status') return api(r)
+      if (++reads === 1) throw Error('MOBILE_HOST_INTERRUPTED')
+      const view = snapshot()
+      if (reads === 2) view.current!.file_id = 'other'
+      else if (scenario === 'moved') view.current!.path = 'moved.canvas'
+      else if (scenario === 'deleted') { view.current = null; view.current_error = 'FILE_NOT_FOUND' }
+      else view.current = { ...doc, revision: 2, content: board('newer'), hash: await contentHash(board('newer')) }
+      return view
+    })
+    const app = await start()
+    await openBoard()
+    host.mobileRequest.mockClear()
+    await button('Cancel original intent').trigger('click')
+    await vi.waitFor(() => expect(app.text()).toContain('MOBILE_HOST_INTERRUPTED'))
+    await button('Refresh note status').trigger('click')
+    await vi.waitFor(() => expect(app.text()).toContain('MOBILE_EDITOR_CONTENT_CHANGED'))
+    expect(app.text()).not.toContain('Retry original content')
+    expect(button('Save').attributes('disabled')).toBeDefined()
+    await button('Refresh note status').trigger('click')
+    await vi.waitFor(() => expect(app.text()).not.toContain('Refresh note status'))
+    if (scenario === 'external') expect(app.get('details.feedback pre').text()).toBe(board('newer'))
+    else expect(app.get('.save-target-feedback button').attributes('disabled')).toBeUndefined()
+    expect(button('Save').attributes('disabled') !== undefined).toBe(scenario !== 'external')
+    expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(before.content)
+    expect(draft).toEqual(before)
+    expect(reads).toBe(3)
+    expect(host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind.endsWith('_save'))).toEqual([
+      { kind: 'observe_save', operation_id: 'save-a' }, { kind: 'cancel_save', operation_id: 'save-a' },
+    ])
+  },
+)
+
 it.each(['committed', 'rejected', 'cancelled', 'interrupted'])(
   'keeps Canvas receipt refresh read-only after %s and preserves later typing', async outcome => {
     doc.path = draft.path = 'board.canvas'
     doc.content = draft.content = board('saved')
+    doc.hash = draft.base_hash = await contentHash(doc.content)
     prepareBoardSave('review-save')
     await start(); await openBoard()
     let finish!: () => void
@@ -5076,7 +5126,7 @@ it.each(['committed', 'rejected', 'cancelled', 'interrupted'])(
     })
     await button('Retry original content').trigger('click'); await flushPromises()
     const conflict = outcome === 'rejected' || outcome === 'interrupted'
-    if (conflict) doc = { ...doc, content: board('external'), revision: 2, hash: 'c'.repeat(64) }
+    if (conflict) doc = { ...doc, content: board('external'), revision: 2, hash: await contentHash(board('external')) }
     const field = await selectBoardText()
     await field.setValue('during read')
     finish(); await flushPromises()
@@ -5360,7 +5410,7 @@ it('keeps a draft until a lost save preparation is found and resolved', async ()
   expect(wrapper!.text()).toContain('original-native-save')
   expect((button('Discard draft').element as HTMLButtonElement).disabled).toBe(true)
   await button('Cancel original intent').trigger('click'); await flushPromises()
-  expect((button('Discard draft').element as HTMLButtonElement).disabled).toBe(false)
+  await vi.waitFor(() => expect((button('Discard draft').element as HTMLButtonElement).disabled).toBe(false))
   const calls = host.mobileRequest.mock.calls.map(([request]) => request)
   expect(calls.filter(request => request.kind === 'prepare_save')).toHaveLength(1)
   expect(calls.filter(request => request.kind === 'cancel_save')).toEqual([

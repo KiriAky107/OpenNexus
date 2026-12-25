@@ -968,6 +968,67 @@ it.each([
   } finally { session.dispose() }
 })
 
+for (const outcome of ['rejected', 'cancelled'] as const) {
+  it.each(['changed base', 'foreign file', 'corrupt file', 'missing error', 'ambiguous target', 'new image',
+    'pending mutation', 'stale intent', 'false commit', 'moved', 'missing', 'external', 'interrupted'])(
+    'checks the original Canvas file after a ' + outcome + ' save (%s)', async scenario => {
+      const status = structuredClone(pendingView)
+      status.pending_save = null
+      const receipt = { ...original, state: outcome, error: outcome === 'rejected' ? 'REVISION_CONFLICT' : null }
+      const cancel = outcome === 'cancelled'
+      const { session, calls } = await saveCanvasWith({
+        observe_save: cancel ? original : receipt, cancel_save: receipt, draft_status: status,
+      }, true)
+      try {
+        if (scenario === 'changed base') status.draft.base_hash = firstHash
+        if (scenario === 'foreign file') status.current!.file_id = 'another'
+        if (scenario === 'corrupt file') status.current!.content = first
+        if (scenario === 'missing error') status.current = null
+        if (scenario === 'ambiguous target') status.current_error = 'FILE_NOT_FOUND'
+        if (scenario === 'new image') delete status.pending_image
+        if (scenario === 'pending mutation') status.pending_mutation = { operation_id: 'move', file_id: original.file_id,
+          path: original.path, destination: 'next.canvas', kind: 'rename', expected: original.expected, state: 'prepared', error: null }
+        if (scenario === 'stale intent') status.pending_save = { ...original }
+        if (scenario === 'false commit') status.draft.saved_generation = original.generation
+        if (scenario === 'moved') status.current!.path = 'moved.canvas'
+        if (scenario === 'missing') { status.current = null; status.current_error = 'FILE_NOT_FOUND' }
+        if (scenario === 'external') status.current = { ...status.current!, hash: firstHash, content: first, revision: 2 }
+        if (scenario === 'interrupted') status.current_error = 'FILESYSTEM_ERROR'
+        const result = cancel ? session.cancelOriginal() : session.retryOriginal()
+        if (['external', 'missing', 'moved'].includes(scenario)) {
+          await result
+          expect(session.state.savedVersionChanged).toBe(scenario === 'external')
+          expect(session.unavailableSaveTarget()).toBe(scenario !== 'external')
+          if (scenario !== 'external') await session.save()
+        } else {
+          await expect(result).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+          expect(session.state).toMatchObject({ view: pendingView, saveRefreshError: { outcome },
+            content: latest, generation: 3, persistedGeneration: 2, savedGeneration: 1, unknownSave: false, pendingSave: null })
+          await session.save()
+          await session.retryOriginal()
+          await session.cancelOriginal()
+          Object.assign(status, structuredClone(pendingView), { pending_save: null })
+          status.current!.file_id = 'replacement'
+          await expect(session.checkResult()).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+          expect(session.state.saveRefreshError?.outcome).toBe(outcome)
+          status.current!.file_id = original.file_id
+          await session.checkResult()
+        }
+        status.draft.base_hash = 'changed after response'
+        if (status.current) status.current.path = 'changed.canvas'
+        expect(session.state.view?.draft.base_hash).toBe(original.expected)
+        expect(session.state.view?.current?.path).not.toBe('changed.canvas')
+        expect(session.state).toMatchObject({ content: latest, savedGeneration: 1, pendingSave: null,
+          saveRefreshError: null, unknownSave: false })
+        expect(calls.filter(r => r.kind.endsWith('_save'))).toEqual([
+          { kind: 'observe_save', operation_id: original.operation_id },
+          ...(cancel ? [{ kind: 'cancel_save', operation_id: original.operation_id }] : []),
+        ])
+      } finally { session.dispose() }
+    },
+  )
+}
+
 it.each(['direct', 'prepare', 'retry', 'observe', 'cancel'])(
   'validates the acknowledged Canvas save across multiple bad status reads (%s)', async route => {
     const recovering = !['direct', 'prepare'].includes(route)

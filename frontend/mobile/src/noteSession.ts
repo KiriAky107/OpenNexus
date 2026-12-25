@@ -636,14 +636,14 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       result = { ...result, draft: { ...draft }, current: result.current && { ...result.current } }
       await checkMissingSave(c, result)
       if (!current(c)) return
-    } else if (source === 'status' && fileId !== null && result.pending_save !== null) {
-      // A matching operation alone cannot restore retry permission. Check
-      // the original file independently, keeping a moved or missing target
-      // available for cancellation and rescue only.
+    } else if (source === 'status' && fileId !== null) {
+      // Without a commit the draft must keep its original base. Even after
+      // cancellation or rejection, check the file independently on each read
+      // so another file at the old path cannot become the next save target.
       if (pending) state.saveReviewNeedsCheck = true
       if (draft.base_hash !== state.view?.draft.base_hash || draft.saved_generation !== state.savedGeneration
         || result.pending_image !== null || result.pending_mutation !== null) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
-      result = { ...result, draft: { ...draft }, pending_save: { ...result.pending_save },
+      result = { ...result, draft: { ...draft }, pending_save: result.pending_save && { ...result.pending_save },
         current: result.current && { ...result.current } }
       await requireExistingFile(result)
       if (!current(c)) return
@@ -704,7 +704,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     const c = capture()
     if (!c || saveBusy() || state.saveRefreshError) return
     if (state.pendingSave || state.unknownSave) throw new Error('PENDING_SAVE_REQUIRES_REVIEW')
-    if (state.generation === state.savedGeneration && state.view?.draft.file_id) return
+    if (unavailableSaveTarget() || (state.generation === state.savedGeneration && state.view?.draft.file_id)) return
     stopTimer(); state.saving = true; state.firstSaveConflict = false; clearError()
     const owner = feedback
     return enqueue(async () => {
