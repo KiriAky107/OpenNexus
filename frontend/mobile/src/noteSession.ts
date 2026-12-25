@@ -636,6 +636,21 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       result = { ...result, draft: { ...draft }, current: result.current && { ...result.current } }
       await checkMissingSave(c, result)
       if (!current(c)) return
+    } else if (source === 'status' && fileId !== null && result.pending_save !== null) {
+      // A matching operation alone cannot restore retry permission. Check
+      // the original file independently, keeping a moved or missing target
+      // available for cancellation and rescue only.
+      if (pending) state.saveReviewNeedsCheck = true
+      if (draft.base_hash !== state.view?.draft.base_hash || draft.saved_generation !== state.savedGeneration
+        || result.pending_image !== null || result.pending_mutation !== null) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+      result = { ...result, draft: { ...draft }, pending_save: { ...result.pending_save },
+        current: result.current && { ...result.current } }
+      await requireExistingFile(result)
+      if (!current(c)) return
+      if (pending !== state.pendingSave || !matchesPending(result.draft, result.pending_save)) {
+        throw Error('MOBILE_SAVE_NOT_CONFIRMED')
+      }
+      savedVersionChanged = result.current !== null && result.current.hash !== result.draft.base_hash
     }
     // Image completion never saves the file or changes its identity. A cancellation
     // cannot acknowledge edits that have not received a draft write receipt.
@@ -671,6 +686,14 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       if (current(c)) state.saveRefreshError = { outcome, reason, code: errorCode(error) }
       if (outcome === 'rejected' || outcome === 'cancelled') throw error
     }
+  }
+  function unavailableSaveTarget() {
+    const view = state.view
+    if (!view?.draft.file_id) return false
+    if (view.current_error === 'FILE_NOT_FOUND' || view.current_error === 'FILE_IDENTITY_CHANGED'
+      || state.error === 'FILE_IDENTITY_CHANGED') return true
+    const target = view.current
+    return target !== null && (target.file_id !== view.draft.file_id || target.path !== view.draft.path)
   }
   function saveBusy() { return state.loading || state.saving || state.checkingSave }
   function saveUnsettled() {
@@ -775,7 +798,8 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   }
   async function original(action: 'apply_save' | 'cancel_save') {
     const c = capture(), pending = state.pendingSave
-    if (!c || !pending || saveBusy() || state.saveRefreshError || state.saveReviewNeedsCheck) return
+    if (!c || !pending || saveBusy() || state.saveRefreshError || state.saveReviewNeedsCheck
+      || (action === 'apply_save' && unavailableSaveTarget())) return
     const frozen = { ...pending }, id = frozen.operation_id
     state.saving = true; clearError()
     const owner = feedback
@@ -936,7 +960,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     get viewEpoch() { return epoch.value },
     get lastCopyPath() { return lastCopyPath },
     reviewCopy, canResumeCopy, openCheckedCopy,
-    state, edit, flush, save, saveBusy, saveUnsettled, checkResult, acceptImage, close, reviewDiscard, copy, dispose, clearError, reportError,
+    state, edit, flush, save, saveBusy, saveUnsettled, unavailableSaveTarget, checkResult, acceptImage, close, reviewDiscard, copy, dispose, clearError, reportError,
     openNote: (file_id: string, review?: DraftReview) => open({ kind: 'open_note', file_id }, review),
     openDraft: (draft_id: string, review?: DraftReview) => open({ kind: 'open_draft', draft_id }, review),
     create: (path: string, content?: string, active?: () => boolean) => open({ kind: 'create_draft', path, ...(content === undefined ? {} : { content }) }, active && { active }),

@@ -17,7 +17,7 @@ it('keeps an invalid Canvas draft after a definite validation refusal without in
 })
 
 const initial: DraftView = {
-  draft: { id: 'board', file_id: 'file-a', path: 'a.canvas', edit_session: 'edit-a', base_hash: 'base',
+  draft: { id: 'board', file_id: 'file-a', path: 'a.canvas', edit_session: 'edit-a', base_hash: 'a461bf77bc4e4d732f7afc121c70e7f70ed8bf225a082a4e01951d1eb6b5c278',
     generation: 1, saved_generation: 1, content: '{"nodes":[],"edges":[]}' },
   current: null, current_error: null, pending_save: null, pending_mutation: null,
 }
@@ -424,10 +424,12 @@ it('keeps newer Canvas feedback when an earlier write fails', async () => {
 
 const original = {
   operation_id: 'save-a', draft_id: 'board', generation: 2, file_id: 'file-a', path: 'a.canvas',
-  expected: 'base', content: first, state: 'prepared' as const, error: null,
+  expected: initial.draft.base_hash, content: first, state: 'prepared' as const, error: null,
 }
 const pendingView: DraftView = {
   ...initial, draft: { ...initial.draft, generation: 2, content: first }, pending_save: original,
+  pending_image: null, current: { file_id: original.file_id, path: original.path, hash: original.expected,
+    content: initial.draft.content, revision: 1, deleted: false, is_folder: false },
 }
 
 it.each(['retryOriginal', 'cancelOriginal'] as const)(
@@ -575,7 +577,7 @@ it('does not start a fresh save behind a pending Canvas status check', async () 
 it('keeps the unknown save ID when Canvas status omits it without confirming the generation', async () => {
   const { session, complete } = await checkingCanvas()
   try {
-    complete({ ...pendingView, pending_save: null })
+    complete({ ...pendingView, pending_save: null, current: null })
     await expect(session.checkResult()).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
     expect(session.state.pendingSave).toEqual(original)
     expect(session.state.unknownSave).toBe(true)
@@ -624,6 +626,47 @@ it('accepts Canvas status for a flushed edit while a newer edit remains in RAM',
     expect(session.state).toMatchObject({ content: latest, persistedGeneration: 2, generation: 3 })
   } finally { session.dispose() }
 })
+
+it.each(['moved', 'missing', 'replacement', 'independent snapshot'])(
+  'checks a still prepared Canvas save before retry and rescue (%s)', async scenario => {
+    const calls: MobileRequest[] = []
+    const response = structuredClone(pendingView)
+    if (scenario === 'moved') response.current!.path = 'moved.canvas'
+    if (scenario === 'missing') { response.current = null; response.current_error = 'FILE_NOT_FOUND' }
+    if (scenario === 'replacement') response.current!.file_id = 'replacement'
+    const session = createNoteSession((async (r: MobileRequest) => {
+      calls.push(r)
+      if (r.kind === 'open_draft') return pendingView
+      if (r.kind === 'draft_status') return response
+      if (r.kind === 'persist_draft') return { ...pendingView.draft, generation: r.generation, content: r.content }
+      if (r.kind === 'create_draft') return { ...initial, pending_image: null, draft: {
+        ...initial.draft, id: 'rescued', path: r.path, edit_session: 'new', file_id: null,
+        saved_generation: 0, base_hash: '', content: r.content,
+      } }
+      throw Error('Unexpected ' + r.kind)
+    }) as NativeRequest)
+    try {
+      await session.openDraft('board')
+      session.edit(latest)
+      if (scenario === 'replacement') await expect(session.checkResult()).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+      else await session.checkResult()
+      if (scenario === 'independent snapshot') {
+        response.pending_save!.operation_id = 'other'
+        response.current!.path = 'other.canvas'
+        response.draft.content = 'other'
+        expect(session.state.view).toEqual(pendingView)
+        expect(session.state.pendingSave).toEqual(original)
+      } else {
+        await session.retryOriginal()
+        expect(calls.map(r => r.kind)).toEqual(['open_draft', 'draft_status'])
+      }
+      await session.copy('rescued.canvas')
+      expect(calls.at(-1)).toEqual({ kind: 'create_draft', path: 'rescued.canvas', content: latest })
+      expect(session.state.content).toBe(latest)
+      expect(calls.some(r => r.kind.endsWith('_save'))).toBe(false)
+    } finally { session.dispose() }
+  },
+)
 
 it.each(['success', 'failure'])('keeps newer feedback on delayed Canvas status %s', async outcome => {
   const { session, complete, reject, started } = await checkingCanvas()

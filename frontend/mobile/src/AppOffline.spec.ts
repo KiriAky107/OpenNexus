@@ -683,6 +683,7 @@ it.each(['prepared', 'committed', 'rejected', 'interrupted'])(
   'protects later edits and ignores overlapping clicks during a pending Canvas status check (%s)', async outcome => {
     doc.path = draft.path = 'board.canvas'
     doc.content = draft.content = board('saved')
+    doc.hash = draft.base_hash = await contentHash(doc.content)
     prepareBoardSave('review-save')
     await start(); await openBoard()
     let finish!: () => void
@@ -721,7 +722,7 @@ it.each(['prepared', 'committed', 'rejected', 'interrupted'])(
       expect(button('Save').attributes('disabled')).toBeUndefined()
     } else {
       if (outcome === 'interrupted') expect(wrapper!.text()).toContain('MOBILE_HOST_INTERRUPTED')
-      expect(button('Retry original content').attributes('disabled')).toBeUndefined()
+      await vi.waitFor(() => expect(button('Retry original content').attributes('disabled')).toBeUndefined())
       await button('Retry original content').trigger('click'); await flushPromises()
       await vi.waitFor(() => expect(wrapper!.text()).not.toContain('Retry original content'))
       expect(requests().slice(1)).toEqual([
@@ -1484,6 +1485,78 @@ it.each(['saved', 'external edit', 'moved', 'replaced', 'external base', 'later 
   },
 )
 
+it.each(['moved', 'deleted', 'replacement', 'wrong hash', 'unavailable', 'missing error', 'both versions',
+  'pending mutation', 'unknown image', 'wrong base', 'changed operation', 'restored', 'quota'])(
+  'checks a still prepared Canvas save against its original file (%s)', async scenario => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = board('saved')
+    doc.hash = draft.base_hash = await contentHash(doc.content)
+    prepareBoardSave('save-a')
+    const frozen = clone(pending!)
+    addLaterBoardInput()
+    const later = clone(draft)
+    const disk = clone(doc)
+    let read = 0
+    host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+      if (r.kind === 'read_image') return { content_base64: 'iVBORw0KGgpw' }
+      if (r.kind === 'cancel_save') {
+        pending = null
+        return { ...frozen, state: 'cancelled' }
+      }
+      if (r.kind !== 'draft_status') return api(r)
+      const view = snapshot()
+      if (++read > 1) return view
+      if (scenario === 'moved') view.current!.path = 'moved.canvas'
+      if (scenario === 'deleted') { view.current = null; view.current_error = 'FILE_NOT_FOUND' }
+      if (scenario === 'replacement') view.current!.file_id = 'other'
+      if (scenario === 'wrong hash' || scenario === 'restored') view.current!.content = board('not verified')
+      if (scenario === 'unavailable') { view.current = null; view.current_error = 'FILESYSTEM_ERROR' }
+      if (scenario === 'missing error') view.current = null
+      if (scenario === 'both versions') view.current_error = 'FILE_NOT_FOUND'
+      if (scenario === 'pending mutation') view.pending_mutation = { operation_id: 'other', kind: 'delete',
+        file_id: doc.file_id, path: draft.path, expected: doc.hash, destination: '', state: 'prepared', error: null }
+      if (scenario === 'unknown image') delete view.pending_image
+      if (scenario === 'wrong base') view.draft.base_hash = 'f'.repeat(64)
+      if (scenario === 'changed operation') view.pending_save!.operation_id = 'other'
+      if (scenario === 'quota') view.pending_save!.error = 'QUOTA_EXCEEDED'
+      return view
+    })
+    const app = await start()
+    await openBoard()
+    host.mobileRequest.mockClear()
+    const check = async () => {
+      await button('Check original result').trigger('click')
+      await vi.waitFor(() => expect(button('Check original result').attributes('disabled')).toBeUndefined())
+    }
+    await check()
+    const unavailable = scenario === 'moved' || scenario === 'deleted'
+    expect(app.find('.save-target-feedback').exists()).toBe(unavailable)
+    expect(button('Retry original content').attributes('disabled') !== undefined).toBe(scenario !== 'quota')
+    expect(button('Cancel original intent').attributes('disabled') !== undefined).toBe(!unavailable && scenario !== 'quota')
+    if (scenario === 'quota') expect(app.text()).toContain('QUOTA_EXCEEDED')
+    else {
+      button('Retry original content').element.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      await flushPromises()
+    }
+    const actions = () => host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind.endsWith('_save'))
+    expect(actions()).toEqual([])
+    if (scenario === 'restored') {
+      await check()
+      expect(button('Retry original content').attributes('disabled')).toBeUndefined()
+      expect(button('Cancel original intent').attributes('disabled')).toBeUndefined()
+    }
+    if (unavailable) {
+      await button('Cancel original intent').trigger('click')
+      await vi.waitFor(() => expect(app.text()).not.toContain('Check original result'))
+      expect(actions()).toEqual([{ kind: 'observe_save', operation_id: frozen.operation_id },
+        { kind: 'cancel_save', operation_id: frozen.operation_id }])
+    }
+    expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(later.content)
+    expect(draft).toEqual(later)
+    expect(doc).toEqual(disk)
+  },
+)
+
 it.each(['external edit', 'moved', 'replaced', 'cancelled', 'disk full', 'new session', 'foreign ID',
   'bad hash', 'changed base', 'wrong receipt', 'prepared', 'committed', 'disk rejection', 'lost observation'])(
   'checks a missing existing Canvas save without replay (%s)', async scenario => {
@@ -1950,6 +2023,7 @@ it.each(['pointerup', 'pointercancel', 'lostpointercapture', 'back', 'switch', '
 async function recoverInkBoard(existing?: Handwriting) {
   doc.path = draft.path = 'board.canvas'
   doc.content = board('saved')
+  doc.hash = draft.base_hash = createHash('sha256').update(doc.content).digest('hex')
   const recovered = JSON.parse(board('recovered'))
   if (existing) recovered.nodes[0].opennexusHandwriting = existing
   recovered.nodes.push({ id: 'b', type: 'file', file: 'linked.md', x: 180, y: 0, width: 120, height: 100 })
@@ -2738,6 +2812,7 @@ it.each(['background', 'late comparison', 'original status', 'committed status',
       expect(reads).toBe(0)
       release(); await flushPromises()
       if (scenario === 'committed status') await vi.waitFor(() => expect(wrapper!.text()).not.toContain('Check original result'))
+      await vi.waitFor(() => expect(button('Check local copy').attributes('disabled')).toBeUndefined())
     }
     await button('Check local copy').trigger('click')
     await vi.waitFor(() => expect(reads).toBe(1))
@@ -3277,8 +3352,7 @@ it.each(['retry', 'cancel', 'status', 'persist', 'missing', 'verified', 'copy', 
     expect(button('Check original result').attributes('disabled')).toBeUndefined()
     if (scenario === 'verified') {
       await button('Check original result').trigger('click')
-      await flushPromises()
-      expect(button('Retry original content').attributes('disabled')).toBeUndefined()
+      await vi.waitFor(() => expect(button('Retry original content').attributes('disabled')).toBeUndefined())
       expect(button('Cancel original intent').attributes('disabled')).toBeUndefined()
     }
     if (scenario.startsWith('copy')) {
@@ -5259,6 +5333,7 @@ it('does not let an earlier failed search overwrite the current results', async 
 })
 
 it('keeps a draft until a lost save preparation is found and resolved', async () => {
+  doc.hash = draft.base_hash = await contentHash(doc.content)
   host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
     if (request.kind === 'prepare_save') {
       await api(request)
@@ -5280,7 +5355,8 @@ it('keeps a draft until a lost save preparation is found and resolved', async ()
   expect((button('Save').element as HTMLButtonElement).disabled).toBe(true)
   expect((button('Discard draft').element as HTMLButtonElement).disabled).toBe(true)
 
-  await button('Check original result').trigger('click'); await flushPromises()
+  await button('Check original result').trigger('click')
+  await vi.waitFor(() => expect(button('Check original result').attributes('disabled')).toBeUndefined())
   expect(wrapper!.text()).toContain('original-native-save')
   expect((button('Discard draft').element as HTMLButtonElement).disabled).toBe(true)
   await button('Cancel original intent').trigger('click'); await flushPromises()
@@ -5295,6 +5371,7 @@ it('keeps a draft until a lost save preparation is found and resolved', async ()
 })
 
 it('shows the persisted failure when reopening and checking the original save', async () => {
+  doc.hash = draft.base_hash = await contentHash(doc.content)
   draft = { ...draft, generation: 1, content: 'edited text' }
   pending = {
     operation_id: 'original-native-save', draft_id: draft.id, file_id: draft.file_id,
@@ -5312,7 +5389,8 @@ it('shows the persisted failure when reopening and checking the original save', 
     expect(wrapper!.text()).toContain('original-native-save')
   }
   assertFailure()
-  await button('Check original result').trigger('click'); await flushPromises()
+  await button('Check original result').trigger('click')
+  await vi.waitFor(() => expect(button('Check original result').attributes('disabled')).toBeUndefined())
   assertFailure()
   expect(host.mobileRequest.mock.calls.filter(([request]) => request.kind === 'draft_status')).toHaveLength(1)
   expect(host.mobileRequest.mock.calls.some(([request]) => ['prepare_save', 'apply_save'].includes(request.kind))).toBe(false)
@@ -5320,6 +5398,7 @@ it('shows the persisted failure when reopening and checking the original save', 
 })
 
 it('checks read-only before an explicit retry of the same original save', async () => {
+  doc.hash = draft.base_hash = await contentHash(doc.content)
   let dropped = false
   host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
     if (request.kind === 'apply_save' && !dropped) { dropped = true; throw Error('MOBILE_HOST_INTERRUPTED') }
@@ -5330,7 +5409,8 @@ it('checks read-only before an explicit retry of the same original save', async 
   view.dispatch({ changes: { from: view.state.doc.length, insert: ' changed' } }); await flushPromises()
   await button('Save').trigger('click'); await flushPromises()
   expect(wrapper!.get('.save-status').text()).toBe('Save result needs checking')
-  await button('Check original result').trigger('click'); await flushPromises()
+  await button('Check original result').trigger('click')
+  await vi.waitFor(() => expect(button('Check original result').attributes('disabled')).toBeUndefined())
   expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'apply_save')).toHaveLength(1)
   await button('Retry original content').trigger('click'); await flushPromises()
   expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'apply_save').map(([r]) => r)).toEqual([

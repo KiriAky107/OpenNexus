@@ -83,14 +83,7 @@ const status = computed(() => session.state.composing ? copy.value.input : sessi
   : session.state.persistedGeneration >= session.state.generation ? copy.value.draftKept : copy.value.unkept)
 const total = computed(() => tab.value === 'notes' ? notePage.value.total : tab.value === 'drafts' ? draftPage.value.total : pendingPage.value.total)
 const current = computed(() => session.state.view?.current ?? null)
-const unavailableSaveTarget = computed(() => {
-  const view = session.state.view
-  if (!view?.draft.file_id) return false
-  if (view.current_error === 'FILE_NOT_FOUND' || view.current_error === 'FILE_IDENTITY_CHANGED'
-    || session.state.error === 'FILE_IDENTITY_CHANGED') return true
-  const target = view.current
-  return target !== null && (target.file_id !== view.draft.file_id || target.path !== view.draft.path)
-})
+const unavailableSaveTarget = computed(session.unavailableSaveTarget)
 const documentKey = () => session.state.view ? session.viewEpoch : 0
 const draftKey = () => session.state.view ? `${session.state.view.draft.id}:${session.state.view.draft.edit_session}` : ''
 watch(documentKey, () => { images.bind(); imagePicker.value = undefined; preview.value = false; canvasFieldsPending.value = false })
