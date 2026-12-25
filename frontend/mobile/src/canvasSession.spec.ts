@@ -484,8 +484,10 @@ it.each(['success', 'failure'])('keeps newer feedback on delayed Canvas status %
 
 const committed = { ...original, state: 'committed' as const }
 const savedView = {
-  ...pendingView, pending_save: null,
-  draft: { ...pendingView.draft, saved_generation: 2, base_hash: 'updated' },
+  ...pendingView, pending_save: null, pending_image: null,
+  draft: { ...pendingView.draft, saved_generation: 2, base_hash: firstHash },
+  current: { file_id: original.file_id, path: original.path, content: first, hash: firstHash,
+    revision: 2, deleted: false, is_folder: false },
 }
 
 it('guards Canvas receipt refresh across repeated status failures and a newer draft write failure', async () => {
@@ -682,6 +684,47 @@ it.each([
     expect(calls.some(r => r.kind === 'draft_status')).toBe(false)
   } finally { session.dispose() }
 })
+
+it.each(['direct', 'prepare', 'retry', 'observe', 'cancel'])(
+  'validates the acknowledged Canvas save across multiple bad status reads (%s)', async route => {
+    const recovering = !['direct', 'prepare'].includes(route)
+    const status = structuredClone(savedView)
+    status.draft.base_hash = 'a'.repeat(64)
+    const { session, calls } = await saveCanvasWith({
+      prepare_save: route === 'prepare' ? committed : original,
+      observe_save: route === 'observe' ? committed : original,
+      cancel_save: committed, apply_save: committed, draft_status: status,
+    }, recovering)
+    try {
+      if (!recovering) await session.save()
+      else if (route === 'cancel') await session.cancelOriginal()
+      else await session.retryOriginal()
+      const writes = calls.filter(r => r.kind.endsWith('_save'))
+      expect(session.state).toMatchObject({ savedGeneration: 2, pendingSave: null, unknownSave: false,
+        saveRefreshError: { outcome: 'committed', code: 'MOBILE_EDITOR_CONTENT_CHANGED' } })
+      expect(session.state.view?.draft.base_hash).toBe(initial.draft.base_hash)
+      session.edit(latest)
+      await session.save()
+      await session.retryOriginal()
+      await session.cancelOriginal()
+      status.draft.base_hash = firstHash
+      status.current.content = latest
+      await expect(session.checkResult()).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+      status.current.content = first
+      status.current.file_id = 'foreign'
+      await expect(session.checkResult()).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+      expect(session.state.saveRefreshError?.outcome).toBe('committed')
+      expect(session.state.view?.draft.base_hash).toBe(initial.draft.base_hash)
+      status.current.file_id = original.file_id
+      await session.checkResult()
+      expect(session.state).toMatchObject({ savedGeneration: 2, pendingSave: null, unknownSave: false,
+        content: latest, generation: 3, saveRefreshError: null })
+      expect(session.state.view?.draft.base_hash).toBe(firstHash)
+      expect(calls.filter(r => r.kind.endsWith('_save'))).toEqual(writes)
+      expect(calls.filter(r => r.kind === 'draft_status')).toHaveLength(4)
+    } finally { session.dispose() }
+  },
+)
 
 it('accepts a committed Canvas save from prepare without another apply', async () => {
   const { session, calls } = await saveCanvasWith({ prepare_save: committed, draft_status: savedView })

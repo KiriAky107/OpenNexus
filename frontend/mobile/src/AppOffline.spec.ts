@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { createHash } from 'node:crypto'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { EditorView } from '@codemirror/view'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -37,7 +38,10 @@ async function api(request: MobileRequest): Promise<unknown> {
       return clone(pending)
     case 'observe_save': return clone(pending)
     case 'apply_save': {
-      const frozen = pending!; doc = { ...doc, path: frozen.path, content: frozen.content, hash: 'b'.repeat(64), revision: 2 }; present = true
+      const frozen = pending!
+      const hash = createHash('sha256').update(frozen.content).digest('hex')
+      doc = { ...doc, path: frozen.path, content: frozen.content, hash, revision: 2 }
+      present = true
       draft = { ...draft, file_id: doc.file_id, saved_generation: frozen.generation, base_hash: doc.hash }; pending = null
       return { ...frozen, state: 'committed' }
     }
@@ -670,6 +674,7 @@ it.each(['Retry original content', 'Cancel original intent'])(
     expect(host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind.endsWith('_save'))).toEqual([
       { kind: 'observe_save', operation_id: 'second-save' }, { kind: 'apply_save', operation_id: 'second-save' },
     ])
+    await vi.waitFor(() => expect(wrapper!.get('.save-status').text()).toBe('Saved'))
     expect(doc.content).toBe(board('second-save'))
   },
 )
@@ -718,6 +723,7 @@ it.each(['prepared', 'committed', 'rejected', 'interrupted'])(
       if (outcome === 'interrupted') expect(wrapper!.text()).toContain('MOBILE_HOST_INTERRUPTED')
       expect(button('Retry original content').attributes('disabled')).toBeUndefined()
       await button('Retry original content').trigger('click'); await flushPromises()
+      await vi.waitFor(() => expect(wrapper!.text()).not.toContain('Retry original content'))
       expect(requests().slice(1)).toEqual([
         { kind: 'observe_save', operation_id: 'review-save' },
         ...(outcome === 'rejected' ? [] : [{ kind: 'apply_save', operation_id: 'review-save' }]),
@@ -1323,6 +1329,61 @@ it.each(['canvas', 'md'] as const)(
     expect(doc).toEqual(saved)
     expect(draft.content).toBe(original.content_after)
     expect(image).toEqual({ ...original, state: 'committed' })
+  },
+)
+
+it.each(['Save', 'Retry original content'])(
+  'keeps the confirmed Canvas base through interrupted and conflicting refreshes after %s', async action => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = board('saved')
+    doc.hash = draft.base_hash = await contentHash(doc.content)
+    prepareBoardSave('clicked')
+    if (action === 'Save') pending = null
+    const clicked = draft.content, base = await contentHash(clicked)
+    const external = board('external'), changed = await contentHash(external)
+    let reads = 0
+    host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+      if (r.kind === 'apply_save') {
+        const receipt = await api(r)
+        draft.base_hash = base
+        doc = { ...doc, content: external, hash: changed, revision: 3 }
+        return receipt
+      }
+      if (r.kind === 'draft_status') {
+        if (++reads === 1) throw Error('MOBILE_HOST_INTERRUPTED')
+        const status = snapshot()
+        if (reads === 2) status.draft.base_hash = changed
+        return status
+      }
+      return api(r)
+    })
+    const app = await start()
+    await openBoard()
+    host.mobileRequest.mockClear()
+    await button(action).trigger('click')
+    await vi.waitFor(() => expect(app.text()).toContain('The note was saved'))
+    const disk = clone(doc)
+    await (await selectBoardText()).setValue('later')
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    try { document.dispatchEvent(new Event('visibilitychange')) }
+    finally { visibility.mockRestore() }
+    await vi.waitFor(() => expect(draft.generation).toBe(2))
+    await button('Refresh note status').trigger('click')
+    await vi.waitFor(() => expect(app.text()).toContain('MOBILE_EDITOR_CONTENT_CHANGED'))
+    expect(app.text()).toContain('The note was saved')
+    expect(app.text()).not.toContain('Retry original content')
+    expect(button('Save').attributes('disabled')).toBeDefined()
+    expect(app.find('details.feedback pre').exists()).toBe(false)
+    await button('Refresh note status').trigger('click')
+    await vi.waitFor(() => expect(app.text()).toContain('Your save was confirmed'))
+    expect(app.get('details.feedback pre').text()).toBe(external)
+    expect(app.get<HTMLTextAreaElement>('.canvas-properties textarea').element.value).toBe('later')
+    expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(draft.content)
+    expect(draft).toMatchObject({ saved_generation: 1, generation: 2, base_hash: base })
+    expect(doc).toEqual(disk)
+    expect(reads).toBe(3)
+    expect(host.mobileRequest.mock.calls.map(([r]) => r.kind).filter(k => k.endsWith('_save')))
+      .toEqual([action === 'Save' ? 'prepare_save' : 'observe_save', 'apply_save'])
   },
 )
 
@@ -2480,6 +2541,7 @@ it.each(['wrong operation', 'missing operation', 'prepared', 'committed', 'late 
     expect(canvas.props('modelValue')).toBe(before.content)
     finish()
     await flushPromises()
+    if (scenario === 'late commit') await vi.waitFor(() => expect(wrapper!.get('.save-status').text()).not.toBe('Saving…'))
     await openBoard()
     const reopened = wrapper!.getComponent({ name: 'MobileCanvas' })
     expect(reopened.props('modelValue')).toBe(before.content)
@@ -3682,7 +3744,7 @@ it('wires real editor bytes through draft persistence and the original frozen sa
   const view = EditorView.findFromDOM(wrapper!.get('.cm-editor').element as HTMLElement)!
   view.dispatch({ changes: { from: view.state.doc.length, insert: '\nmore' } }); await flushPromises()
   await button('Save').trigger('click'); await flushPromises()
-  expect(wrapper!.get('.save-status').text()).toBe('Saved')
+  await vi.waitFor(() => expect(wrapper!.get('.save-status').text()).toBe('Saved'))
   expect(doc.content).toBe('original\r\n中文 😀\r\nmore')
   expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'apply_save').map(([r]) => r)).toEqual([{ kind: 'apply_save', operation_id: 'original-native-save' }])
 })
@@ -4725,7 +4787,7 @@ it.each(['committed', 'rejected', 'cancelled', 'interrupted'])(
     expect(wrapper!.text()).not.toContain('Retry original content')
     for (const label of ['Save', 'Discard draft']) expect(button(label).attributes('disabled')).toBeDefined()
     await button('Refresh note status').trigger('click'); await flushPromises()
-    expect(wrapper!.text()).not.toContain('MOBILE_HOST_INTERRUPTED')
+    await vi.waitFor(() => expect(wrapper!.text()).not.toContain('MOBILE_HOST_INTERRUPTED'))
     if (conflict) expect(wrapper!.get('details.feedback pre').text()).toBe(board('external'))
     expect(button('Save').attributes('disabled')).toBeUndefined()
     expect(wrapper!.get<HTMLTextAreaElement>('.canvas-properties textarea').element.value).toBe('later edit')
@@ -4767,8 +4829,8 @@ it('guards the Canvas save boundary until refresh without locking typing or acce
   expect(host.mobileRequest.mock.calls.some(([r]) => ['read_note', 'prepare_mutation', 'prepare_canvas_image'].includes(r.kind))).toBe(false)
   expect(button('Keep as a new note').attributes('disabled')).toBeUndefined()
   fail = false
-  await button('Refresh note status').trigger('click'); await flushPromises()
-  expect(button('Rename').attributes('disabled')).toBeUndefined()
+  await button('Refresh note status').trigger('click')
+  await vi.waitFor(() => expect(button('Rename').attributes('disabled')).toBeUndefined())
   expect(button('Delete').attributes('disabled')).toBeUndefined()
   await field.setValue('new input')
   expect(field.element.value).toBe('new input')
@@ -5046,5 +5108,5 @@ it('checks read-only before an explicit retry of the same original save', async 
   expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'apply_save').map(([r]) => r)).toEqual([
     { kind: 'apply_save', operation_id: 'original-native-save' }, { kind: 'apply_save', operation_id: 'original-native-save' },
   ])
-  expect(wrapper!.get('.save-status').text()).toBe('Saved')
+  await vi.waitFor(() => expect(wrapper!.get('.save-status').text()).toBe('Saved'))
 })

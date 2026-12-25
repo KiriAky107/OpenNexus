@@ -144,18 +144,18 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   let draftFailureFeedback = -1
   // Keep the clicked version until a lost prepare response is reconciled, even after later edits.
   let unconfirmedPrepare: SavePayload | null = null
-  // A new file has no ID in the frozen save intent. A later draft write can
-  // corroborate its identity, but only a status read can install it.
-  let firstCommit: SavePayload | null = null
+  // A commit receipt confirms the click. Keep it across failed status reads
+  // until the editor can verify the saved base and install the updated view.
+  let confirmedSave: SavePayload | null = null
   let firstFileId: string | null = null
-  function resetFirstSave() { firstCommit = null; firstFileId = null }
+  function resetSaveReceipt() { confirmedSave = null; firstFileId = null }
   function confirmSave(frozen: SavePayload) {
     state.firstSaveConflict = false
-    if (frozen.file_id === null) firstCommit = frozen
+    confirmedSave = frozen
     state.savedGeneration = frozen.generation
   }
   async function requireFirstFile(draft: Draft) {
-    const frozen = firstCommit ?? state.pendingSave ?? unconfirmedPrepare
+    const frozen = confirmedSave ?? state.pendingSave ?? unconfirmedPrepare
     if (!frozen || frozen.file_id !== null || frozen.expected !== '' || frozen.generation < 1
       || frozen.generation !== draft.saved_generation
       || frozen.generation > draft.generation || typeof draft.file_id !== 'string' || !draft.file_id.trim()
@@ -232,7 +232,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     resetCopyPaths()
     epoch.value++
     state.firstSaveConflict = false
-    resetFirstSave()
+    resetSaveReceipt()
     unconfirmedPrepare = null
     state.savedVersionChanged = false
     state.view = view; state.content = view.draft.content; state.generation = view.draft.generation
@@ -269,7 +269,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         if (result.file_id !== null) {
           await requireFirstFile(result)
           if (current(c)) firstFileId = result.file_id
-        } else if (firstFileId !== null || firstCommit || result.saved_generation !== 0 || result.base_hash !== '') {
+        } else if (firstFileId !== null || confirmedSave || result.saved_generation !== 0 || result.base_hash !== '') {
           throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
         }
       }
@@ -408,7 +408,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     if (!state.checkingSave || !state.unknownSave || !pending || !belongsToDraft(draft, pending)
       || view.pending_save !== null || view.pending_image !== null || view.pending_mutation !== null
       || draft.saved_generation !== state.savedGeneration || draft.file_id !== state.view?.draft.file_id
-      || draft.base_hash !== state.view?.draft.base_hash || firstFileId !== null || firstCommit) throw Error(invalid)
+      || draft.base_hash !== state.view?.draft.base_hash || firstFileId !== null || confirmedSave) throw Error(invalid)
     // The prepared row can disappear without a commit. Validate the original
     // file separately from the operation, even if its path has been reused.
     state.saveReviewNeedsCheck = true
@@ -463,22 +463,23 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
     }
     let savedVersionChanged = false
-    const pending = state.pendingSave
-    if (source === 'status' && fileId !== null && pending && draft.saved_generation === pending.generation) {
-      // A lost acknowledgement can leave a later edit in the draft and yet
-      // another version on disk. Only the frozen click can establish the base.
-      state.saveReviewNeedsCheck = true
+    const pending = state.pendingSave, receipt = confirmedSave
+    const original = receipt ?? pending
+    if (source === 'status' && fileId !== null && original && (receipt || draft.saved_generation === original.generation)) {
+      // The draft and the file may have changed independently of the saved click.
+      if (pending) state.saveReviewNeedsCheck = true
       result = { ...result, draft: { ...draft }, current: result.current && { ...result.current } }
-      const frozen = { ...pending }
+      const frozen = { ...original }
       if (result.pending_save !== null || result.pending_image !== null || result.pending_mutation !== null
         || frozen.draft_id !== c.id || frozen.path !== c.path || frozen.file_id !== fileId
-        || frozen.expected !== state.view?.draft.base_hash || frozen.generation <= state.savedGeneration
+        || frozen.expected !== state.view?.draft.base_hash || draft.saved_generation !== frozen.generation
+        || (receipt ? frozen.generation !== state.savedGeneration : frozen.generation <= state.savedGeneration)
         || (draft.generation === frozen.generation && draft.content !== frozen.content)
         || draft.base_hash !== await contentHash(frozen.content)) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
       if (!current(c)) return
       await requireExistingFile(result, frozen.content)
       if (!current(c)) return
-      if (pending !== state.pendingSave) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
+      if (pending !== state.pendingSave || receipt !== confirmedSave) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
       savedVersionChanged = result.current !== null && result.current.hash !== result.draft.base_hash
     } else if (!matchesPending(draft, result.pending_save)) {
       if (source !== 'status') throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
@@ -497,8 +498,8 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     if (source === 'status' && fileId === null) {
       result = await firstSaveStatus(result)
       if (!current(c)) return
-      resetFirstSave()
     }
+    if (source === 'status') resetSaveReceipt()
     state.savedVersionChanged = savedVersionChanged
     state.view = result
     rememberDraft(result.draft.generation, result.draft.content)
@@ -684,7 +685,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   function clearView() {
     stopTimer()
     resetCopyPaths()
-    resetFirstSave()
+    resetSaveReceipt()
     unconfirmedPrepare = null
     state.firstSaveConflict = false
     navigation++; epoch.value++; state.loading = false; state.view = null; state.content = ''; persistedContent = ''; clearError()
