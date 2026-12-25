@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest'
 import { createNoteSession } from './noteSession'
+import { contentHash } from './mutationReceipt'
 import type { Draft, DraftView, NativeRequest, MobileRequest } from './types'
 it('keeps an invalid Canvas draft after a definite validation refusal without inventing an unknown save', async () => {
   const view: DraftView = { draft: { id: 'canvas', file_id: null, path: 'a.canvas', content: '{ invalid', edit_session: 'lease', base_hash: '', generation: 1, saved_generation: 0 }, current: null, current_error: null, pending_save: null, pending_mutation: null }
@@ -488,6 +489,88 @@ const savedView = {
   draft: { ...pendingView.draft, saved_generation: 2, base_hash: firstHash },
   current: { file_id: original.file_id, path: original.path, content: first, hash: firstHash,
     revision: 2, deleted: false, is_folder: false },
+}
+
+for (const mode of ['confirmed', 'lost']) {
+  it.each(['later draft', 'wrong base', 'foreign file', 'bad current', 'pending image', 'unknown save',
+    'dirty reload', 'clean reload', 'moved clean', 'false reload', 'draft reload', 'late input',
+    ...(mode === 'lost' ? ['wrong receipt', 'still prepared', 'late observation', 'lost observation'] : [])])(
+    `checks the ${mode} Canvas save on recheckout (%s)`, async scenario => {
+      const calls: MobileRequest[] = []
+      const observation = ['wrong receipt', 'still prepared', 'late observation', 'lost observation'].includes(scenario)
+      const clean = observation || ['clean reload', 'moved clean', 'false reload', 'draft reload'].includes(scenario)
+      const external = '{"nodes":[],"edges":[],"label":"external"}'
+      const hash = await contentHash(external)
+      const next: DraftView = structuredClone(savedView)
+      next.draft.edit_session = 'rotated'
+      next.current = { ...savedView.current, content: external, hash, revision: 3 }
+      if (!clean) Object.assign(next.draft, { generation: 3, content: latest })
+      if (clean || scenario === 'dirty reload') Object.assign(next.draft, { content: external, base_hash: hash })
+      if (scenario === 'wrong base') next.draft.base_hash = hash
+      if (scenario === 'foreign file') next.current.file_id = 'other'
+      if (scenario === 'bad current' || scenario === 'false reload') next.current.content = first
+      if (scenario === 'moved clean') next.current.path = next.draft.path = 'renamed.canvas'
+      if (scenario === 'pending image') Object.assign(next, { pending_image: { operation_id: 'other' } })
+      if (scenario === 'unknown save') next.pending_save = { ...original, operation_id: 'other', generation: 3,
+        content: latest, expected: firstHash }
+      const session = createNoteSession((async (r: MobileRequest) => {
+        calls.push(r)
+        if (calls.length === 1) return initial
+        if (r.kind === 'persist_draft') return { ...initial.draft, generation: r.generation, content: r.content }
+        if (r.kind === 'prepare_save') return original
+        if (r.kind === 'apply_save') {
+          if (mode === 'lost') throw Error('MOBILE_HOST_INTERRUPTED')
+          return committed
+        }
+        if (r.kind === 'draft_status') throw Error('STATUS_INTERRUPTED')
+        if (r.kind === 'observe_save') {
+          if (scenario === 'still prepared') return original
+          if (scenario === 'lost observation') throw Error('MOBILE_HOST_INTERRUPTED')
+          if (scenario === 'late observation') session.edit('still editing')
+          return scenario === 'wrong receipt' ? { ...committed, operation_id: 'other' } : committed
+        }
+        if (r.kind === 'open_draft' || r.kind === 'open_note') return next
+        throw Error('Unexpected ' + r.kind)
+      }) as NativeRequest)
+      try {
+        await session.openDraft('board')
+        session.edit(first)
+        if (mode === 'lost') await expect(session.save()).rejects.toThrow('MOBILE_HOST_INTERRUPTED')
+        else await session.save()
+        if (!clean) session.edit(latest)
+        let edited = false
+        const review = { active() {
+          if (scenario === 'late input' && !edited && calls.at(-1)?.kind === 'open_note') {
+            edited = true
+            queueMicrotask(() => session.edit('still editing'))
+          }
+          return true
+        } }
+        const reopening = scenario === 'draft reload' ? session.openDraft('board') : session.openNote('file-a', review)
+        const allowed = ['later draft', 'clean reload', 'moved clean'].includes(scenario)
+        if (allowed) {
+          await reopening
+          expect(session.state.view?.draft).toEqual(next.draft)
+          expect(session.state).toMatchObject({ savedGeneration: 2, content: clean ? external : latest,
+            pendingSave: null, saveRefreshError: null, savedVersionChanged: !clean })
+        } else {
+          const reason = scenario === 'lost observation' ? 'MOBILE_HOST_INTERRUPTED'
+            : scenario === 'wrong receipt' || scenario === 'still prepared' ? 'MOBILE_SAVE_NOT_CONFIRMED' : 'MOBILE_EDITOR_CONTENT_CHANGED'
+          await expect(reopening).rejects.toThrow(reason)
+          expect(session.state.view?.draft.edit_session).toBe('edit-a')
+          expect(session.state.content).toBe(edited || scenario === 'late observation' ? 'still editing' : clean ? first : latest)
+          if (mode === 'confirmed') expect(session.state.saveRefreshError?.outcome).toBe('committed')
+          else expect(session.state).toMatchObject({ pendingSave: original, saveReviewNeedsCheck: true })
+          await session.retryOriginal()
+          await session.cancelOriginal()
+        }
+        const observed = mode === 'lost' && (observation || ['clean reload', 'moved clean'].includes(scenario))
+        expect(calls.filter(r => r.kind.endsWith('_save')).map(r => r.kind))
+          .toEqual(['prepare_save', 'apply_save', ...(observed ? ['observe_save'] : [])])
+        if (observed) expect(calls.at(-1)).toEqual({ kind: 'observe_save', operation_id: original.operation_id })
+      } finally { session.dispose() }
+    },
+  )
 }
 
 it('guards Canvas receipt refresh across repeated status failures and a newer draft write failure', async () => {

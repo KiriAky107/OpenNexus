@@ -2515,7 +2515,7 @@ it.each(['older draft', 'other content', 'other draft', 'other path', 'other bas
   },
 )
 
-it.each(['wrong operation', 'missing operation', 'prepared', 'committed', 'late commit'])(
+it.each(['wrong operation', 'missing operation', 'prepared', 'committed', 'late commit', 'wrong saved base', 'new external version'])(
   'tracks the original save when reopening a handwriting draft after preview insertion (%s)', async scenario => {
     const { before, canvas, content } = await applyReviewedInk(true)
     let finish!: () => void
@@ -2524,12 +2524,19 @@ it.each(['wrong operation', 'missing operation', 'prepared', 'committed', 'late 
       if (request.kind === 'apply_save') {
         await gate
         if (scenario === 'late commit') return api(request)
-        if (scenario === 'committed') await api(request)
+        if (scenario === 'committed' || scenario === 'wrong saved base' || scenario === 'new external version') {
+          await api(request)
+          if (scenario !== 'committed') {
+            const external = board('external')
+            doc = { ...doc, content: external, hash: createHash('sha256').update(external).digest('hex'), revision: 3 }
+          }
+        }
         throw Error('MOBILE_HOST_INTERRUPTED')
       }
       if (request.kind !== 'open_note') return api(request)
       const view = snapshot()
       view.draft.edit_session = 'reopened-lease'
+      if (scenario === 'wrong saved base') view.draft.base_hash = doc.hash
       if (scenario === 'wrong operation') view.pending_save!.operation_id = 'other-save'
       if (scenario === 'missing operation') view.pending_save = null
       return view
@@ -2543,14 +2550,25 @@ it.each(['wrong operation', 'missing operation', 'prepared', 'committed', 'late 
     await flushPromises()
     if (scenario === 'late commit') await vi.waitFor(() => expect(wrapper!.get('.save-status').text()).not.toBe('Saving…'))
     await openBoard()
+    if (scenario === 'wrong saved base') {
+      await vi.waitFor(() => expect(wrapper!.text()).toContain('MOBILE_EDITOR_CONTENT_CHANGED'))
+    } else if (scenario === 'committed' || scenario === 'new external version') {
+      await vi.waitFor(() => expect(wrapper!.getComponent({ name: 'MobileCanvas' }).element).not.toBe(canvas.element))
+    }
     const reopened = wrapper!.getComponent({ name: 'MobileCanvas' })
     expect(reopened.props('modelValue')).toBe(before.content)
     expect(draft).toMatchObject({ generation: 4, content: before.content, file_id: before.file_id })
-    if (scenario === 'wrong operation' || scenario === 'missing operation') {
+    if (scenario === 'wrong operation' || scenario === 'missing operation' || scenario === 'wrong saved base') {
       expect(reopened.element === canvas.element).toBe(true)
-      expect(wrapper!.text()).toContain('MOBILE_SAVE_NOT_CONFIRMED')
+      if (scenario !== 'wrong saved base') expect(wrapper!.text()).toContain('MOBILE_SAVE_NOT_CONFIRMED')
+      expect(button('Retry original content').attributes('disabled')).toBeDefined()
     } else expect(reopened.element === canvas.element).toBe(false)
-    if (scenario === 'committed' || scenario === 'late commit') {
+    if (scenario === 'wrong saved base' || scenario === 'new external version') {
+      expect(doc.content).toBe(board('external'))
+      expect(draft.base_hash).toBe(await contentHash(content))
+      if (scenario === 'new external version') expect(wrapper!.get('details.feedback pre').text()).toBe(doc.content)
+      else expect(wrapper!.text()).toContain('original-native-save')
+    } else if (scenario === 'committed' || scenario === 'late commit') {
       expect(doc.content).toBe(content)
       expect(wrapper!.get('.save-status').text()).toBe('Draft kept on this device')
     } else {

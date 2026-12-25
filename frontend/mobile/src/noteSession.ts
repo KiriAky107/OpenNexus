@@ -306,10 +306,46 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       await persist(c, owner)
     })
   }
-  function requireReopenedDraft(previous: Capture | null, view: DraftView) {
+  async function verifyReopenedSave(previous: Capture, response: DraftView, target: Checkout, active: () => boolean) {
+    const invalid = 'MOBILE_EDITOR_CONTENT_CHANGED'
+    const receipt = confirmedSave, pending = state.pendingSave
+    const original = receipt ?? pending
+    const next = { ...response.draft }, doc = response.current && { ...response.current }
+    const view = { ...response, draft: next, current: doc }
+    if (!original || original.file_id === null || original.draft_id !== previous.id || original.path !== previous.path
+      || original.expected !== state.view?.draft.base_hash || next.id !== previous.id || next.file_id !== original.file_id
+      || next.saved_generation !== original.generation || next.generation < previous.generation
+      || view.pending_save !== null || view.pending_image !== null || view.pending_mutation !== null) throw Error(invalid)
+
+    // open_note can reload the disk version after a clean save, including a move.
+    // open_draft only rotates the lease. Neither may replace a later draft edit.
+    const reload = target.kind === 'open_note' && previous.generation === original.generation
+      && next.generation === original.generation && (next.content !== original.content || next.path !== original.path)
+    if (reload) {
+      if (!doc || doc.path !== next.path || doc.content !== next.content || doc.hash !== next.base_hash) throw Error(invalid)
+      await requireExistingFile(view)
+      // A newer file alone cannot confirm that the original save succeeded.
+      if (!receipt && pending) {
+        if (!active()) return
+        requireUnchanged(previous)
+        const observed = await rpc<SaveIntent>({ kind: 'observe_save', operation_id: pending.operation_id })
+        requireSaveReceipt(observed, pending, ['committed'], pending.operation_id)
+      }
+    } else {
+      if (next.path !== previous.path || (next.generation === previous.generation && next.content !== previous.content)
+        || next.base_hash !== await contentHash(original.content)) throw Error(invalid)
+      await requireExistingFile(view, original.content)
+    }
+    if (receipt !== confirmedSave || pending !== state.pendingSave) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
+    return view
+  }
+  function requireReopenedDraft(previous: Capture | null, view: DraftView, target: Checkout, currentRequest: () => boolean) {
     const active = state.view?.draft, next = view.draft
     if (!previous || !active || active.file_id === null
       || (next.id !== previous.id && next.file_id !== active.file_id)) return
+    if (confirmedSave || (state.pendingSave && next.saved_generation === state.pendingSave.generation)) {
+      return verifyReopenedSave(previous, view, target, currentRequest)
+    }
     // A clean note can legitimately reload newer disk content at the same generation.
     // A dirty checkout must retain the draft that flush just acknowledged.
     if (previous.generation === state.savedGeneration && !state.pendingSave && !state.unknownSave) return
@@ -362,8 +398,14 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         requireUnchanged(previous)
         review?.validate?.(view)
         requireCheckout(target, view, previous)
-        if (target.kind !== 'create_draft') requireReopenedDraft(previous, view)
-        applyView(view)
+        const verification = target.kind !== 'create_draft' && requireReopenedDraft(previous, view, target, currentRequest)
+        if (verification) {
+          const verified = await verification
+          if (!verified || !currentRequest()) return
+          requireUnchanged(previous)
+          applyView(verified)
+          state.savedVersionChanged = verified.current !== null && verified.current.hash !== verified.draft.base_hash
+        } else applyView(view)
       } else rememberCopy('unknown')
     } catch (error) {
       // A native draft may exist even if its receipt was lost or failed validation.
