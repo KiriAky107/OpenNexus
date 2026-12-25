@@ -401,6 +401,43 @@ describe('mobile editor persistence and request ownership', () => {
     },
   )
 
+  it.each(['mutated response', 'stale selection'])(
+    'checks a listed existing Canvas save across a %s', async scenario => {
+      const opened = fileView('file-a', 'later input')
+      opened.draft.path = 'board.canvas'
+      opened.draft.generation = 3
+      opened.draft.saved_generation = 1
+      opened.pending_image = null
+      opened.current = { file_id: 'file-a', path: 'board.canvas', hash: await contentHash('external'),
+        content: 'external', revision: 3, deleted: false, is_folder: false }
+      const validate = await reviewListedSave({ ...intent(opened.draft, 'clicked'), state: 'rejected', error: 'REVISION_CONFLICT' })
+      const { s, rpc } = session(async () => opened)
+      let active = true
+      await s.openDraft('file-a', {
+        active: () => active,
+        validate(view) {
+          const result = validate(view)
+          queueMicrotask(() => {
+            if (scenario === 'stale selection') active = false
+            else {
+              opened.current!.content = 'not verified'
+              opened.draft.content = 'not reviewed'
+            }
+          })
+          return result
+        },
+      })
+      expect(rpc).toHaveBeenCalledTimes(1)
+      if (scenario === 'stale selection') {
+        expect(s.state.view).toBeNull()
+        expect(s.state.error).toBe('')
+      } else {
+        expect(s.state.view?.current?.content).toBe('external')
+        expect(s.state).toMatchObject({ content: 'later input', savedVersionChanged: true, error: 'REVISION_CONFLICT' })
+      }
+    },
+  )
+
   it.each(['clicked base', 'external base', 'later draft base', 'newer save'])(
     'checks an existing listed commitment against the saved generation (%s)', async scenario => {
       const opened = fileView('file-a', 'clicked')

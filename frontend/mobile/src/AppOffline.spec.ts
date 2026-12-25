@@ -4110,6 +4110,82 @@ it.each(['commit during checkout', 'failed refresh', 'later ink', 'later removal
   },
 )
 
+function addLaterBoardInput() {
+  const edited = JSON.parse(board('later'))
+  const ink = emptyHandwriting()
+  ink.strokes.push({ id: 'keep', color: '#123456', width: 3, points: [{ x: 9, y: 8, pressure: .7 }] })
+  edited.nodes[0].opennexusHandwriting = ink
+  draft.content = JSON.stringify(edited)
+  draft.content = pendingBoardImage('later').content_after
+  draft.generation++
+}
+
+it.each(['conflict', 'cancelled', 'stored error', 'external', 'moved', 'deleted', 'identity change',
+  'replacement', 'wrong draft file', 'different base', 'saved click', 'bad digest', 'missing current',
+  'read error', 'both versions', 'unknown image', 'bad cancellation', 'quota rejection', 'missing reason'])(
+  'checks a listed existing Canvas save after %s', async scenario => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = board('disk')
+    doc.hash = draft.base_hash = await contentHash(doc.content)
+    prepareBoardSave('original')
+    const original = clone(pending!)
+    pending = null
+    addLaterBoardInput()
+    const later = clone(draft)
+    const row = { operation_id: original.operation_id, kind: 'save', draft_id: draft.id, path: draft.path,
+      destination: '', state: 'prepared', error: scenario === 'stored error' ? 'FILESYSTEM_ERROR' : null }
+    const cancelled = ['cancelled', 'stored error', 'bad cancellation', 'external'].includes(scenario)
+    const error = cancelled ? scenario === 'stored error' || scenario === 'bad cancellation' ? 'FILESYSTEM_ERROR' : null
+      : scenario === 'quota rejection' ? 'QUOTA_EXCEEDED' : scenario === 'missing reason' ? null
+        : scenario === 'identity change' ? 'FILE_IDENTITY_CHANGED' : 'REVISION_CONFLICT'
+    if (scenario === 'moved') doc.path = 'elsewhere.canvas'
+    if (scenario === 'external') {
+      doc.content = board('changed on disk')
+      doc.hash = await contentHash(doc.content)
+    }
+    if (scenario === 'deleted') present = false
+    const disk = clone(doc)
+    host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+      if (r.kind === 'list_pending') return { items: [row], total: 1 }
+      if (r.kind === 'observe_save') return { ...original, state: cancelled ? 'cancelled' : 'rejected', error }
+      if (r.kind === 'read_image') return { content_base64: 'iVBORw0KGgpw' }
+      if (r.kind !== 'open_draft') return api(r)
+      const view = snapshot()
+      if (scenario === 'replacement') view.current!.file_id = 'same-name'
+      if (scenario === 'wrong draft file') view.draft.file_id = 'other'
+      if (scenario === 'different base') view.draft.base_hash = 'f'.repeat(64)
+      if (scenario === 'saved click') view.draft.saved_generation = original.generation
+      if (scenario === 'bad digest') view.current!.content = board('unverified')
+      if (scenario === 'missing current') view.current = null
+      if (scenario === 'read error') { view.current = null; view.current_error = 'FILESYSTEM_ERROR' }
+      if (scenario === 'both versions') view.current_error = 'FILE_NOT_FOUND'
+      if (scenario === 'unknown image') delete view.pending_image
+      return view
+    })
+    const app = await start()
+    await app.get('button[title="Check operations"]').trigger('click'); await flushPromises()
+    host.mobileRequest.mockClear()
+    await pendingButtons()[0].trigger('click'); await flushPromises()
+    const blocked = ['moved', 'deleted', 'identity change'].includes(scenario)
+    if (blocked || ['conflict', 'cancelled', 'stored error', 'external'].includes(scenario)) {
+      await vi.waitFor(() => expect(app.find('.editor-page').exists()).toBe(true))
+      expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(later.content)
+      expect(app.find('.save-target-feedback').exists()).toBe(blocked)
+      expect(button('Save').attributes('disabled') !== undefined).toBe(blocked)
+      if (scenario === 'conflict') expect(app.text()).toContain('REVISION_CONFLICT')
+      if (scenario === 'external') expect(app.get('details.feedback pre').text()).toBe(disk.content)
+      if (cancelled) expect(app.text()).not.toContain('FILESYSTEM_ERROR')
+    } else {
+      await vi.waitFor(() => expect(app.text()).toContain('Could not confirm'))
+      expect(app.find('.editor-page').exists()).toBe(false)
+    }
+    expect(draft).toEqual(later)
+    expect(doc).toEqual(disk)
+    expect(host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind.endsWith('_save') || r.kind === 'persist_draft'))
+      .toEqual([{ kind: 'observe_save', operation_id: original.operation_id }])
+  },
+)
+
 it.each(['conflict', 'unsafe', 'cancelled', 'stored error', 'foreign file', 'bad cancellation', 'disk rejection', 'no reason',
   'old payload', 'other pending', 'unknown image', 'missing file id'])(
   'settles an unfiled Canvas on checkout from a pending row (%s)', async scenario => {
@@ -4117,13 +4193,7 @@ it.each(['conflict', 'unsafe', 'cancelled', 'stored error', 'foreign file', 'bad
     prepareBoardSave('first-save')
     const original = clone(pending!)
     pending = null
-    const edited = JSON.parse(board('later'))
-    const ink = emptyHandwriting()
-    ink.strokes.push({ id: 'keep', color: '#123456', width: 3, points: [{ x: 9, y: 8, pressure: .7 }] })
-    edited.nodes[0].opennexusHandwriting = ink
-    draft.content = JSON.stringify(edited)
-    draft.content = pendingBoardImage('later').content_after
-    draft.generation++
+    addLaterBoardInput()
     const row = { operation_id: original.operation_id, kind: 'save', draft_id: draft.id, path: draft.path,
       destination: '', state: 'prepared', error: scenario === 'stored error' ? 'QUOTA_EXCEEDED' : null }
     const cancelled = ['cancelled', 'stored error', 'bad cancellation'].includes(scenario)
