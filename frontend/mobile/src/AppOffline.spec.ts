@@ -1648,6 +1648,50 @@ it.each(['external edit', 'moved', 'replaced', 'cancelled', 'disk full', 'new se
   },
 )
 
+it.each(['changed base', 'false saved version', 'committed click'])(
+  'checks the bound Canvas draft on background after a lost save (%s)', async scenario => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = board('saved')
+    doc.hash = draft.base_hash = await contentHash(doc.content)
+    draft.content = board('clicked')
+    draft.generation = 3
+    draft.saved_generation = 2
+    host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+      if (r.kind === 'apply_save') {
+        if (scenario === 'committed click') await api(r)
+        throw Error('MOBILE_HOST_INTERRUPTED')
+      }
+      if (r.kind === 'persist_draft' && r.generation === 4) {
+        await api(r)
+        if (scenario === 'changed base') return { ...draft, base_hash: 'f'.repeat(64) }
+        if (scenario === 'false saved version') return { ...draft, saved_generation: 4 }
+        return clone(draft)
+      }
+      return api(r)
+    })
+    const app = await start()
+    await openBoard()
+    await button('Save').trigger('click')
+    await vi.waitFor(() => expect(app.text()).toContain('MOBILE_HOST_INTERRUPTED'))
+    const disk = clone(doc)
+    host.mobileRequest.mockClear()
+    await (await selectBoardText()).setValue('later')
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    try { document.dispatchEvent(new Event('visibilitychange')) }
+    finally { visibility.mockRestore() }
+    await vi.waitFor(() => expect(button('Cancel original intent').attributes('disabled')).toBeDefined())
+    expect(button('Retry original content').attributes('disabled')).toBeDefined()
+    if (scenario !== 'committed click') expect(app.text()).toContain('MOBILE_EDITOR_CONTENT_CHANGED')
+    await button('Check original result').trigger('click')
+    if (scenario === 'committed click') await vi.waitFor(() => expect(app.text()).not.toContain('Check original result'))
+    else await vi.waitFor(() => expect(button('Retry original content').attributes('disabled')).toBeUndefined())
+    expect(JSON.parse(draft.content).nodes[0].text).toBe('later')
+    expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(draft.content)
+    expect(doc).toEqual(disk)
+    expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind.endsWith('_save'))).toEqual([])
+  },
+)
+
 it.each(['Retry original content', 'Cancel original intent'])(
   'guards manual Canvas recovery after an invalid result from %s', async label => {
     doc.path = draft.path = 'board.canvas'

@@ -404,6 +404,9 @@ async function editingCanvas(openOther?: () => Promise<DraftView>) {
 it.each([
   { field: 'id', value: 'other' }, { field: 'edit_session', value: 'edit-b' },
   { field: 'path', value: 'b.canvas' }, { field: 'generation', value: 1 },
+  { field: 'base_hash', value: firstHash }, { field: 'base_hash', value: null },
+  { field: 'saved_generation', value: 0 }, { field: 'saved_generation', value: 2 },
+  { field: 'saved_generation', value: true }, { field: 'saved_generation', value: undefined },
   { field: 'generation', value: 3 }, { field: 'content', value: first + '\n' },
 ])('refuses a mismatched Canvas draft receipt ($field=$value) before switching files', async ({ field, value }) => {
   const { session, calls, writing, resolve, receipt } = await editingCanvas()
@@ -775,6 +778,89 @@ const savedView = {
 }
 
 for (const mode of ['confirmed', 'lost']) {
+  it.each(['clicked base', 'old base', 'changed hash', 'newer text hash', 'future save', 'regression', 'different session'])(
+    `checks the bound Canvas draft after a ${mode} save (%s)`, async scenario => {
+      const calls: MobileRequest[] = []
+      const later = { ...savedView.draft, generation: 3, content: latest }
+      const result = { ...later }
+      if (scenario === 'old base') Object.assign(result, { base_hash: original.expected, saved_generation: 1 })
+      if (scenario === 'changed hash') result.base_hash = original.expected
+      if (scenario === 'newer text hash') result.base_hash = await contentHash(latest)
+      if (scenario === 'future save') result.saved_generation = 3
+      if (scenario === 'regression') result.saved_generation = 0
+      if (scenario === 'different session') result.edit_session = 'other'
+      const session = createNoteSession((async (r: MobileRequest) => {
+        calls.push(r)
+        if (r.kind === 'open_draft') return pendingView
+        if (r.kind === 'observe_save') return committed
+        if (r.kind === 'draft_status') throw Error('STATUS_INTERRUPTED')
+        if (r.kind === 'persist_draft') {
+          session.edit(latest + ' ')
+          return result
+        }
+        throw Error('Unexpected ' + r.kind)
+      }) as NativeRequest)
+      try {
+        await session.openDraft('board')
+        if (mode === 'confirmed') await session.retryOriginal()
+        session.edit(latest)
+        const valid = scenario === 'clicked base' || (mode === 'lost' && scenario === 'old base')
+        if (valid) await session.flush()
+        else await expect(session.flush()).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+        expect(session.state).toMatchObject({ content: latest + ' ', generation: 4, persistedGeneration: valid ? 3 : 2,
+          savedGeneration: mode === 'lost' ? 1 : 2, pendingSave: mode === 'lost' ? original : null,
+          saveRefreshError: mode === 'lost' ? null : { outcome: 'committed', code: 'STATUS_INTERRUPTED' } })
+        if (mode === 'lost') expect(session.state.saveReviewNeedsCheck).toBe(scenario !== 'old base')
+        expect(calls.map(r => r.kind)).toEqual(['open_draft',
+          ...(mode === 'confirmed' ? ['observe_save', 'draft_status'] : []), 'persist_draft'])
+      } finally { session.dispose() }
+    },
+  )
+}
+
+it.each(['flush', 'reopen', 'pending status', 'missing status', 'review clicks'])(
+  'keeps a bound Canvas draft from reverting to a pre-save base during %s', async scenario => {
+    const calls: MobileRequest[] = []
+    const advanced = { ...savedView.draft, generation: 3, content: latest }
+    const stale = { ...pendingView, draft: { ...pendingView.draft, generation: 3, content: latest } }
+    let correct = false
+    const session = createNoteSession((async (r: MobileRequest) => {
+      calls.push(r)
+      if (calls.length === 1) return pendingView
+      if (r.kind === 'persist_draft') return r.generation === 3 ? advanced
+        : { ...stale.draft, generation: r.generation, content: r.content }
+      if (r.kind === 'open_draft') return { ...stale, draft: { ...stale.draft, edit_session: 'other' } }
+      if (r.kind === 'draft_status') return correct ? { ...savedView, draft: advanced }
+        : scenario === 'missing status' ? { ...stale, pending_save: null } : stale
+      throw Error('Unexpected ' + r.kind)
+    }) as NativeRequest)
+    try {
+      await session.openDraft('board')
+      session.edit(latest)
+      await session.flush()
+      if (scenario === 'flush') {
+        session.edit(latest + ' ')
+        await expect(session.flush()).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+      } else if (scenario === 'reopen') {
+        await expect(session.openDraft('board')).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+      } else if (scenario !== 'review clicks') {
+        await expect(session.checkResult()).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+      }
+      await session.retryOriginal()
+      await session.cancelOriginal()
+      expect(session.state).toMatchObject({ pendingSave: original, savedGeneration: 1, persistedGeneration: 3,
+        saveReviewNeedsCheck: true, content: scenario === 'flush' ? latest + ' ' : latest })
+      expect(calls.filter(r => r.kind.endsWith('_save'))).toEqual([])
+      if (scenario === 'reopen') return
+      correct = true
+      await session.checkResult()
+      expect(session.state).toMatchObject({ savedGeneration: 2, persistedGeneration: 3, pendingSave: null,
+        saveReviewNeedsCheck: false, content: scenario === 'flush' ? latest + ' ' : latest })
+    } finally { session.dispose() }
+  },
+)
+
+for (const mode of ['confirmed', 'lost']) {
   it.each(['later draft', 'wrong base', 'foreign file', 'bad current', 'pending image', 'unknown save',
     'dirty reload', 'clean reload', 'moved clean', 'false reload', 'draft reload', 'late input',
     ...(mode === 'lost' ? ['wrong receipt', 'still prepared', 'late observation', 'lost observation'] : [])])(
@@ -799,7 +885,11 @@ for (const mode of ['confirmed', 'lost']) {
       const session = createNoteSession((async (r: MobileRequest) => {
         calls.push(r)
         if (calls.length === 1) return initial
-        if (r.kind === 'persist_draft') return { ...initial.draft, generation: r.generation, content: r.content }
+        if (r.kind === 'persist_draft') {
+          // Once apply succeeds the host returns the clicked base even if status was lost.
+          const stored = mode === 'confirmed' && r.generation > original.generation ? savedView.draft : initial.draft
+          return { ...stored, generation: r.generation, content: r.content }
+        }
         if (r.kind === 'prepare_save') return original
         if (r.kind === 'apply_save') {
           if (mode === 'lost') throw Error('MOBILE_HOST_INTERRUPTED')

@@ -179,7 +179,10 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   // leases on the same draft. A stale prepared row cannot reopen the action.
   let unwrittenSaveId: string | null = null
   let firstFileId: string | null = null
-  function resetSaveReceipt() { confirmedSave = null; firstFileId = null }
+  // A draft write can see the saved base before the original save response
+  // arrives. Do not settle that operation or accept its old base again.
+  let pendingBaseAdvanced = false
+  function resetSaveReceipt() { confirmedSave = null; firstFileId = null; pendingBaseAdvanced = false }
   function confirmSave(frozen: SavePayload) {
     state.firstSaveConflict = false
     confirmedSave = frozen
@@ -284,12 +287,28 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       state.saveReviewNeedsCheck = true
     }
   }
+  async function checkPersistedBase(c: Capture, draft: Draft, result: Draft) {
+    const invalid = 'MOBILE_EDITOR_CONTENT_CHANGED'
+    if (!confirmedSave && !pendingBaseAdvanced && result.saved_generation === state.savedGeneration) {
+      if (result.base_hash !== draft.base_hash) throw Error(invalid)
+      return
+    }
+    const original = confirmedSave ?? state.pendingSave
+    if (!original || original.file_id !== draft.file_id || original.draft_id !== c.id || original.path !== c.path
+      || original.expected !== draft.base_hash || original.generation !== result.saved_generation
+      || original.generation > c.generation || (original.generation === c.generation && original.content !== c.content)
+      || result.base_hash !== await contentHash(original.content)) throw Error(invalid)
+    if (current(c) && !confirmedSave) {
+      pendingBaseAdvanced = true
+      state.saveReviewNeedsCheck = true
+    }
+  }
   async function persist(c: Capture, owner: number) {
     if (!current(c)) throw new Error('DRAFT_SESSION_CHANGED')
     // Applying an image already wrote this generation. A background flush must
     // never replace the independent status check with a second draft write.
     if (imageAwaitingStatus && c.generation === imageAwaitingStatus.generation) throw new Error(imageAwaitingStatus.reason)
-    const fileId = state.view!.draft.file_id
+    const draft = state.view!.draft, fileId = draft.file_id
     state.persisting = true
     try {
       const result = { ...await rpc<Draft>({
@@ -307,7 +326,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         } else if (firstFileId !== null || confirmedSave || result.saved_generation !== 0 || result.base_hash !== '') {
           throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
         }
-      }
+      } else await checkPersistedBase(c, draft, result)
       if (current(c)) {
         if (c.generation >= state.persistedGeneration) rememberDraft(c.generation, c.content)
         if (state.error && (feedback === owner || feedback === draftFailureFeedback)) clearError()
@@ -474,7 +493,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       return verifyReopenedFirstSave(previous, view, currentRequest)
     }
     if (next.id !== previous.id && next.file_id !== active.file_id) return
-    if (confirmedSave || (state.pendingSave && next.saved_generation === state.pendingSave.generation)) {
+    if (confirmedSave || pendingBaseAdvanced || (state.pendingSave && next.saved_generation === state.pendingSave.generation)) {
       return verifyReopenedSave(previous, view, target, currentRequest)
     }
     // A clean note can legitimately reload newer disk content at the same generation.
@@ -636,6 +655,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     if (draft.id !== c.id || draft.path !== c.path || (fileId !== null && draft.file_id !== fileId)
       || !matchesText || (source === 'image' && draft.generation !== c.generation)
       || !Number.isSafeInteger(draft.saved_generation)
+      || (pendingBaseAdvanced && draft.saved_generation !== state.pendingSave?.generation)
       || (draft.saved_generation !== state.savedGeneration && draft.saved_generation !== state.pendingSave?.generation)
       || draft.saved_generation < state.savedGeneration || draft.saved_generation > draft.generation) {
       throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
