@@ -199,8 +199,11 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     const draft = { ...result.draft }
     if (draft.saved_generation === 0) {
       if (firstFileId !== null || draft.file_id !== null || draft.base_hash !== ''
-        || result.current !== null || result.current_error !== null) throw Error(invalid)
-      return result
+        || result.current !== null || result.current_error !== null
+        || (unwrittenSaveId !== null && (result.pending_image !== null || result.pending_mutation !== null))) throw Error(invalid)
+      // A later edit can still belong to a newly prepared action. Keep the
+      // validated draft and its operation independent of the RPC response.
+      return { ...result, draft, pending_save: result.pending_save && { ...result.pending_save } }
     }
     // The saved base belongs to the click. The file on disk can already
     // have a newer revision, and live input may have advanced again.
@@ -394,7 +397,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       const observed = await rpc<SaveIntent>({ kind: 'observe_save', operation_id: frozen.operation_id })
       requireSaveReceipt(observed, frozen, ['rejected', 'cancelled'], frozen.operation_id)
       if (pending !== state.pendingSave || confirmedSave || firstFileId !== null) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
-      return { view, saveRejection: unwrittenSaveReason(observed, frozen.error) }
+      return { view, saveRejection: unwrittenSaveReason(observed, frozen.error), unwrittenId: frozen.operation_id }
     }
     if ((!receipt && !pending) || view.pending_save !== null) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
     const text = await requireFirstFile(next)
@@ -463,7 +466,8 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     const active = state.view?.draft, next = view.draft
     if (!previous || !active) return
     if (active.file_id === null) {
-      if (!confirmedSave && !state.pendingSave && !unconfirmedPrepare && !state.firstSaveConflict && !state.saveRefreshError) return
+      if (!confirmedSave && !state.pendingSave && !unconfirmedPrepare && unwrittenSaveId === null
+        && !state.firstSaveConflict && !state.saveRefreshError) return
       if (next.id !== previous.id && next.path !== previous.path
         && (firstFileId === null || next.file_id !== firstFileId)) return
       if (state.pendingSave) state.saveReviewNeedsCheck = true
@@ -532,15 +536,16 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
           ? verifyListedFile(view, listed)
           : target.kind !== 'create_draft' && requireReopenedDraft(previous, view, target, currentRequest)
         if (verification) {
-          const verified = await verification
+          const verified: { view: DraftView; saveRejection: string | null; unwrittenId?: string } | undefined = await verification
           if (!verified || !currentRequest()) return
           requireUnchanged(previous)
           applyView(verified.view)
+          if (verified.unwrittenId) unwrittenSaveId = verified.unwrittenId
           rejection = verified.saveRejection
           const { current, draft } = verified.view
           state.savedVersionChanged = current !== null && current.hash !== draft.base_hash
         } else applyView(view)
-        if (listed && state.view?.draft.file_id) unwrittenSaveId = listed.unwrittenId
+        if (listed) unwrittenSaveId = listed.unwrittenId
         if (rejection) {
           recordSaveConflict(rejection)
           reportError(rejection)
@@ -608,7 +613,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     requireSaveReceipt(receipt, frozen, ['rejected', 'cancelled'], frozen.operation_id)
     if (pending !== state.pendingSave) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
     const reason = unwrittenSaveReason(receipt, frozen.error)
-    if (draft.file_id !== null) unwrittenSaveId = frozen.operation_id
+    unwrittenSaveId = frozen.operation_id
     if (reason) {
       recordSaveConflict(reason)
       if (feedback === owner || !state.error) reportError(reason)
@@ -731,7 +736,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     if (!c || saveBusy() || state.saveRefreshError) return
     if (state.pendingSave || state.unknownSave) throw new Error('PENDING_SAVE_REQUIRES_REVIEW')
     if (unavailableSaveTarget() || (state.generation === state.savedGeneration && state.view?.draft.file_id)) return
-    stopTimer(); state.saving = true; state.firstSaveConflict = false; clearError()
+    stopTimer(); state.saving = true; clearError()
     const owner = feedback
     return enqueue(async () => {
       let phase: 'persist' | 'prepare' | 'apply' = 'persist'
@@ -748,6 +753,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         if (!current(c)) return
         if (intent.operation_id === unwrittenSaveId) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
         unwrittenSaveId = null
+        state.firstSaveConflict = false
         unconfirmedPrepare = null
         if (intent.state === 'prepared') {
           const id = intent.operation_id
@@ -855,7 +861,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         state.pendingSave = null
         state.unknownSave = false
         if (result.state === 'committed') confirmSave(frozen)
-        else if (frozen.file_id !== null) unwrittenSaveId = id
+        else unwrittenSaveId = id
         if (result.state === 'rejected') {
           const reason = result.error ?? 'SAVE_REQUIRES_REVIEW'
           recordSaveConflict(reason)

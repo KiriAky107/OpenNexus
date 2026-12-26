@@ -217,6 +217,89 @@ it.each(['lost prepare', 'still prepared', 'foreign prepare', 'rejected', 'unsaf
   },
 )
 
+for (const outcome of ['cancelled', 'rejected'] as const) {
+  it.each(['reopen', 'listed', 'missing', 'settled on checkout', 'interrupted', 'same id', 'false commit',
+    'lost prepare', 'new prepare', 'new checkout', 'new status', 'invalid base', 'stale lease', 'later typing'])(
+    'keeps a settled first Canvas save closed after ' + outcome + ' (%s)', async scenario => {
+      const calls: MobileRequest[] = []
+      const draft = { ...initial.draft, file_id: null, base_hash: '', saved_generation: 0, content: first }
+      const intent: SaveIntent = { ...original, operation_id: 'old', file_id: null, expected: '', generation: 1 }
+      const conflict = outcome === 'rejected'
+      const receipt = { ...intent, state: outcome, error: conflict ? 'REVISION_CONFLICT' : null }
+      const stored: DraftView = { ...initial, draft, pending_image: null }
+      let status: DraftView = stored
+      let prepare = intent, lease = 0, reads = 0
+      const session = createNoteSession((async (r: MobileRequest) => {
+        calls.push(r)
+        if (r.kind === 'open_draft') {
+          if (!lease++) return { ...stored, pending_save: scenario === 'listed' ? null : intent }
+          return { ...status, draft: { ...status.draft, edit_session: scenario === 'stale lease' ? draft.edit_session : 'lease-' + lease } }
+        }
+        if (r.kind === 'observe_save') return receipt
+        if (r.kind === 'draft_status') {
+          if (++reads === 1 && scenario === 'interrupted') throw Error('STATUS_INTERRUPTED')
+          return status
+        }
+        if (r.kind === 'persist_draft') return { ...draft, edit_session: r.edit_session, generation: r.generation, content: r.content }
+        if (r.kind === 'prepare_save') {
+          if (['lost prepare', 'new checkout', 'new status'].includes(scenario)) throw Error('MOBILE_HOST_INTERRUPTED')
+          return scenario === 'false commit' ? { ...prepare, state: 'committed' } : prepare
+        }
+        if (r.kind === 'apply_save') throw Error('MOBILE_HOST_INTERRUPTED')
+        throw Error('Unexpected ' + r.kind)
+      }) as NativeRequest)
+      try {
+        const reopen = () => session.openDraft('board')
+        if (scenario === 'listed') {
+          await session.openDraft('board', { active: () => true, validate: await reviewListedSave(receipt) })
+        } else {
+          await reopen()
+          if (scenario === 'settled on checkout') await reopen()
+          else if (scenario === 'missing') await session.checkResult()
+          else if (scenario === 'interrupted') {
+            await expect(session.cancelOriginal()).rejects.toThrow('STATUS_INTERRUPTED')
+            await session.checkResult()
+          } else await session.cancelOriginal()
+        }
+        expect(session.state).toMatchObject({ firstSaveConflict: conflict, pendingSave: null, savedGeneration: 0 })
+        if (scenario.startsWith('new ')) prepare = { ...intent, operation_id: 'fresh' }
+        if (scenario === 'same id' || scenario === 'false commit') {
+          await expect(session.save()).rejects.toThrow('MOBILE_SAVE_NOT_CONFIRMED')
+        } else if (scenario.startsWith('new ') || scenario === 'lost prepare') {
+          await expect(session.save()).rejects.toThrow('MOBILE_HOST_INTERRUPTED')
+        }
+        session.edit(latest)
+        status = { ...stored, draft: { ...draft, generation: 2, content: latest }, pending_save: prepare }
+        if (scenario === 'new status' || scenario === 'lost prepare') {
+          await session.flush()
+          if (scenario === 'lost prepare') await expect(session.checkResult()).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+          status.pending_save = { ...intent, operation_id: 'fresh' }
+          await session.checkResult()
+          status.pending_save.operation_id = 'mutated after read'
+        } else if (scenario === 'new checkout') await reopen()
+        else if (scenario === 'invalid base' || scenario === 'stale lease' || scenario === 'later typing') {
+          status.pending_save = null
+          if (scenario === 'invalid base') status.draft.base_hash = firstHash
+          if (scenario === 'later typing') status.draft.content = first
+          await expect(reopen()).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+        } else if (scenario !== 'new prepare') await expect(reopen()).rejects.toThrow('MOBILE_SAVE_NOT_CONFIRMED')
+        if (scenario.startsWith('new ') || scenario === 'lost prepare') {
+          expect(session.state.pendingSave?.operation_id).toBe('fresh')
+          expect(session.state.firstSaveConflict).toBe(false)
+        } else {
+          await session.retryOriginal()
+          await session.cancelOriginal()
+          expect(session.state.pendingSave).toBeNull()
+          expect(session.state.firstSaveConflict).toBe(conflict)
+        }
+        expect(session.state).toMatchObject({ content: latest, generation: 2, savedGeneration: 0 })
+        expect(calls.filter(r => r.kind === 'apply_save' || r.kind === 'cancel_save')).toEqual(
+          scenario === 'new prepare' ? [{ kind: 'apply_save', operation_id: 'fresh' }] : [])
+      } finally { session.dispose() }
+    },
+  )
+}
+
 it.each([true, false])('binds the first Canvas save to the original version after newer typing (lost apply: %s)', async lost => {
   const { session, calls, saved, status, current } = await firstSaveRecovery(lost)
   try {

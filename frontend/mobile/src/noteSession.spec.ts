@@ -329,7 +329,7 @@ describe('mobile editor persistence and request ownership', () => {
   it.each(['retryOriginal', 'cancelOriginal'] as const)(
     'keeps later input and never sends %s for an original rejected by an external edit',
     async action => {
-      const initial = view('a', 'frozen before the external edit')
+      const initial = { ...view('a', 'frozen before the external edit'), pending_image: null }
       const frozen = intent(initial.draft, initial.draft.content, initial.draft.generation)
       const pending = { ...initial, pending_save: frozen }
       const { s, rpc } = session(async request => {
@@ -611,7 +611,7 @@ describe('mobile editor persistence and request ownership', () => {
       if (request.kind === 'open_draft') return a
       if (request.kind === 'observe_save') return observed.promise
       if (request.kind === 'cancel_save') return { ...first, state: 'cancelled' }
-      if (request.kind === 'draft_status') return { ...a, pending_save: null }
+      if (request.kind === 'draft_status') return { ...a, pending_save: null, pending_image: null }
       if (request.kind === 'open_note') return b
       throw Error('Unexpected request')
     })

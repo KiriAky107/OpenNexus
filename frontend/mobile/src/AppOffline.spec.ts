@@ -1689,6 +1689,53 @@ it.each(['QUOTA_EXCEEDED', 'FILESYSTEM_ERROR', 'different error'])(
   },
 )
 
+it.each(['stale save', 'pending image', 'pending mutation'])(
+  'keeps an unfiled Canvas editable after cancellation and a conflicting refresh (%s)', async scenario => {
+    draft = { ...draft, path: 'copy.canvas', file_id: null, base_hash: '' }
+    prepareBoardSave('old-save')
+    const old = clone(pending!)
+    addLaterBoardInput()
+    const before = clone(draft), disk = clone(doc)
+    let reads = 0
+    host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+      if (r.kind === 'read_image') return { content_base64: 'iVBORw0KGgpw' }
+      if (r.kind === 'cancel_save') {
+        pending = null
+        return { ...old, state: 'cancelled' }
+      }
+      if (r.kind !== 'draft_status') return api(r)
+      if (++reads === 1) throw Error('MOBILE_HOST_INTERRUPTED')
+      const view = snapshot()
+      if (reads === 2) {
+        if (scenario === 'stale save') view.pending_save = old
+        if (scenario === 'pending image') view.pending_image = pendingBoardImage('other')
+        if (scenario === 'pending mutation') view.pending_mutation = { operation_id: 'other', kind: 'delete',
+          file_id: doc.file_id, path: draft.path, expected: doc.hash, destination: '', state: 'prepared', error: null }
+      }
+      return view
+    })
+    const app = await start()
+    await app.get('button[title="Recover drafts"]').trigger('click'); await flushPromises()
+    await app.get('.notes-page .note-row').trigger('click'); await flushPromises()
+    host.mobileRequest.mockClear()
+    await button('Cancel original intent').trigger('click')
+    await vi.waitFor(() => expect(app.text()).toContain('MOBILE_HOST_INTERRUPTED'))
+    await button('Refresh note status').trigger('click')
+    await vi.waitFor(() => expect(app.text()).toContain('MOBILE_EDITOR_CONTENT_CHANGED'))
+    expect(button('Save').attributes('disabled')).toBeDefined()
+    expect(app.text()).not.toContain('Retry original content')
+    await button('Refresh note status').trigger('click')
+    await vi.waitFor(() => expect(button('Save').attributes('disabled')).toBeUndefined())
+    expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(before.content)
+    expect(draft).toEqual(before)
+    expect(doc).toEqual(disk)
+    expect(reads).toBe(3)
+    expect(host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind.endsWith('_save'))).toEqual([
+      { kind: 'observe_save', operation_id: old.operation_id }, { kind: 'cancel_save', operation_id: old.operation_id },
+    ])
+  },
+)
+
 it.each(['rejected', 'lost rejection', 'lost commit'])(
   'keeps newer handwriting and images when the first recovered Canvas save is %s', async outcome => {
     const edited = JSON.parse(board('original'))
