@@ -315,6 +315,69 @@ it.each(['drag', 'resize'])('drops a pending node preview (%s) when an edge take
   } finally { wrapper.unmount() }
 })
 
+it.each(['undo', 'redo', 'delete and restore', 'edge', 'back'])(
+  'keeps the current Canvas pointer after retiring a drag via %s', async action => {
+    const wrapper = linkedCanvas()
+    const viewport = '.canvas-viewport'
+    try {
+      if (action === 'undo' || action === 'redo') {
+        await previewGesture(wrapper, '[data-node="b"]')
+        await pointer(wrapper, viewport, 'pointerup', { pointerId: 1 })
+        if (action === 'redo') wrapper.vm.undo()
+      }
+      await previewGesture(wrapper, '[data-node="a"]')
+      if (action === 'undo') wrapper.vm.undo()
+      if (action === 'redo') wrapper.vm.redo()
+      if (action === 'delete and restore') {
+        await deleteSelected(wrapper)
+        wrapper.vm.undo()
+      }
+      if (action === 'edge') await wrapper.get('[data-edge="ab"]').trigger('click')
+      if (action === 'back') expect(wrapper.vm.handleBack()).toBe(true)
+      await nextTick()
+      const source = wrapper.vm.source()
+      const before = wrapper.emitted('update:modelValue')?.length ?? 0
+      await pointer(wrapper, '[data-node="a"]', 'pointerdown', { pointerId: 2, button: 0, clientX: 25, clientY: 35 })
+      await pointer(wrapper, viewport, 'pointermove', { pointerId: 2, clientX: 75, clientY: 35 })
+      await wrapper.setProps({ language: 'zh-CN' })
+      for (const event of ['pointercancel', 'lostpointercapture', 'pointerup']) {
+        await pointer(wrapper, viewport, event, { pointerId: 1 })
+      }
+      expect(wrapper.vm.source()).toBe(source)
+      await pointer(wrapper, viewport, 'pointerup', { pointerId: 2 })
+      const expected = JSON.parse(source)
+      expected.nodes[0].x += 50
+      expect(JSON.parse(wrapper.vm.source())).toEqual(expected)
+      expect(wrapper.emitted('update:modelValue')).toHaveLength(before + 1)
+      wrapper.vm.undo()
+      expect(wrapper.vm.source()).toBe(source)
+    } finally { wrapper.unmount() }
+  },
+)
+
+it.each(['transfer', 'lost', 'cancel', 'foreign cancel'])(
+  'checks the current Canvas pointer during resize (%s)', async action => {
+    const wrapper = setup()
+    try {
+      await select(wrapper)
+      const viewport = wrapper.get('.canvas-viewport').element
+      Object.assign(viewport, { hasPointerCapture: (id: number) => id === 1 && action !== 'lost' })
+      await previewGesture(wrapper, '[data-resize]')
+      if (action === 'transfer' || action === 'lost') {
+        await pointer(wrapper, action === 'transfer' ? '[data-resize]' : '.canvas-viewport', 'lostpointercapture', { pointerId: 1 })
+      } else await pointer(wrapper, '.canvas-viewport', 'pointercancel', { pointerId: action === 'cancel' ? 1 : 2 })
+      await pointer(wrapper, '.canvas-viewport', 'pointerup', { pointerId: 1 })
+      if (action === 'transfer' || action === 'foreign cancel') {
+        expect(JSON.parse(wrapper.vm.source()).nodes[0]).toMatchObject({ width: 350, height: 240 })
+        expect(wrapper.emitted('update:modelValue')).toHaveLength(1)
+      } else {
+        expect(wrapper.vm.source()).toBe(original)
+        expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+      }
+    } finally { wrapper.unmount() }
+  },
+)
+
 it('previews a drag, then emits one document update only when the finger finishes', async () => {
   const wrapper = setup()
   await pointer(wrapper, '[data-node="a"]', 'pointerdown', { pointerId: 1, button: 0, clientX: 25, clientY: 35 })
@@ -346,7 +409,7 @@ it('a second finger on another node owns zoom and cancels the pending node mutat
   expect(wrapper.emitted('update:modelValue')).toBeUndefined(); expect(wrapper.vm.source()).toBe(original)
   wrapper.unmount()
 })
-it.each(['completed', 'pointercancel', 'lostpointercapture', 'pinch', 'background', 'moved'] as const)(
+it.each(['completed', 'pointercancel', 'lostpointercapture', 'pinch', 'background', 'moved', 'foreign cancel'] as const)(
   'only connects after an uninterrupted endpoint tap (%s)', async (outcome) => {
     const contents = JSON.parse(original)
     contents.nodes.push({ id: 'b', type: 'text', x: 290, y: 170, width: 100, height: 80, text: 'Destination' })
@@ -365,7 +428,9 @@ it.each(['completed', 'pointercancel', 'lostpointercapture', 'pinch', 'backgroun
       expect(wrapper.vm.source()).toBe(source)
       expect(wrapper.emitted('update:modelValue')).toBeUndefined()
 
-      if (outcome === 'pointercancel' || outcome === 'lostpointercapture') {
+      if (outcome === 'foreign cancel') {
+        await pointer(wrapper, viewport, 'pointercancel', { pointerId: 2 })
+      } else if (outcome === 'pointercancel' || outcome === 'lostpointercapture') {
         await pointer(wrapper, viewport, outcome, { pointerId: 1 })
       } else if (outcome === 'pinch') {
         const view = wrapper.get('.canvas-world').attributes('style')
@@ -382,7 +447,7 @@ it.each(['completed', 'pointercancel', 'lostpointercapture', 'pinch', 'backgroun
         await pointer(wrapper, viewport, 'pointermove', { pointerId: 1, clientX: 300, clientY: 180 })
       }
       await release(300, 180)
-      if (outcome !== 'completed') {
+      if (outcome !== 'completed' && outcome !== 'foreign cancel') {
         expect(wrapper.vm.source()).toBe(source)
         expect(wrapper.emitted('update:modelValue')).toBeUndefined()
         await press('b', 300, 180)

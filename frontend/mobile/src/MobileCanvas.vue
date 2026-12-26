@@ -359,7 +359,13 @@ function cancel() {
   gestures?.cancel()
   revision.value++
 }
-function lost(event: PointerEvent) { if (gestures?.pointers.has(event.pointerId)) cancel() }
+function interruptPointer(event: PointerEvent) {
+  if (!gestures?.pointers.has(event.pointerId)) return
+  // A child losing implicit capture can bubble this event to the viewport
+  // just as the viewport takes over the same pointer.
+  if (event.type === 'lostpointercapture' && host.value?.hasPointerCapture?.(event.pointerId)) return
+  cancel()
+}
 function fit() {
   if (!gestures) return
   closeToolbar()
@@ -617,7 +623,7 @@ defineExpose({ undo, redo, cancel, canInsertImage, source: () => model?.source ?
       <p class="canvas-hint" role="status">{{ connecting ? copy.connectHelp : copy.hint }} <span v-if="hasSelection">{{ copy.selected }}: {{ selected.length || 1 }}</span></p>
       <p v-if="feedback" role="alert">{{ feedback }} <button v-if="invalidFields.size" :key="discardRevision" :data-review="discardRevision" class="quiet" :disabled="readOnly || composing" @click="discardFields">{{ copy.discardFields }}</button></p>
       <CanvasScene ref="scene" :inert="!!handwriting" :nodes="visibleNodes" :node-lookup="sceneNodeLookup" :node-count="nodes.length" :edges="edges" :order="sceneOrder" :pan="{x:view.x,y:view.y}" :zoom="view.zoom" :selected="selected" :selected-edge="edgeId" :previews="scenePreviews" :read-only="Boolean(readOnly)" :label="copy.canvas" :empty-label="copy.empty" touch
-        @edit-handwriting="openHandwriting" @pointerdown="down" @pointermove="move" @pointerup="up" @pointercancel="cancel" @lostpointercapture="lost" @node-pointer="down" @resize-pointer="down" @edge-pointer="down" @locate="keyboardSelect" @open="requestOpen" @select-edge="selectEdge" @image-error="imageError" />
+        @edit-handwriting="openHandwriting" @pointerdown="down" @pointermove="move" @pointerup="up" @pointercancel="interruptPointer" @lostpointercapture="interruptPointer" @node-pointer="down" @resize-pointer="down" @edge-pointer="down" @locate="keyboardSelect" @open="requestOpen" @select-edge="selectEdge" @image-error="imageError" />
       <MobileHandwritingAi v-if="handwriting" :key="handwriting.key" ref="handwritingPanel" :ink="handwriting.ink" :text="handwriting.text"
         :language="language" :read-only="readOnly || composing" v-on="handwriting.events" />
       <CanvasInspector v-if="panel" :inert="!!handwriting" class="canvas-properties" :nodes="nodes" :edges="model?.document.edges ?? []" :selected="selected" :blocked="propertyEditPending || !!addType" :language="language" touch @close="closeProperties" @locate="locateNode" @select-edge="selectEdge">

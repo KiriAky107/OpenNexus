@@ -588,6 +588,42 @@ async function startBoardSwitch(review: 'image' | 'save' | null) {
   return { switchToOther, finish }
 }
 
+it.each(['pointercancel', 'lostpointercapture', 'pointerup'])(
+  'keeps the current Canvas pointer when the old document receives a late %s', async event => {
+    const { switchToOther, finish } = await startBoardSwitch(null)
+    const old = wrapper!.get('.canvas-viewport')
+    const first = { button: 0, pointerId: 1, clientX: 10, clientY: 10 }
+    await wrapper!.get('[data-node="a"]').trigger('pointerdown', first)
+    await old.trigger('pointermove', { ...first, clientX: 95 })
+    await switchToOther()
+    finish(true)
+    await flushPromises()
+    const viewport = wrapper!.get('.canvas-viewport')
+    expect(viewport.element).not.toBe(old.element)
+    expect(draft.content).toBe(board('second'))
+    host.mobileRequest.mockClear()
+    const second = { ...first, pointerId: 2 }
+    await wrapper!.get('[data-node="a"]').trigger('pointerdown', second)
+    await viewport.trigger('pointermove', { ...second, clientX: 40 })
+    await old.trigger(event, first)
+    await viewport.trigger(event, first)
+    await viewport.trigger('pointerup', { ...second, clientX: 40 })
+    const expected = JSON.parse(board('second'))
+    expected.nodes[0].x = 30
+    const canvas = wrapper!.getComponent({ name: 'MobileCanvas' })
+    expect(JSON.parse(canvas.props('modelValue'))).toEqual(expected)
+    expect(canvas.emitted('update:modelValue')).toHaveLength(1)
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    try { document.dispatchEvent(new Event('visibilitychange')); await flushPromises() }
+    finally { visibility.mockRestore() }
+    expect(host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind === 'persist_draft')).toEqual([
+      { kind: 'persist_draft', draft_id: 'draft-b', edit_session: 'lease-b', generation: 1, content: draft.content },
+    ])
+    expect(JSON.parse(draft.content)).toEqual(expected)
+    expect(doc.content).toBe(board('second'))
+  },
+)
+
 it('retains confirmed input and undo after a failed repeated Canvas switch', async () => {
   const { switchToOther, finish } = await startBoardSwitch(null)
   const field = await selectBoardText()
