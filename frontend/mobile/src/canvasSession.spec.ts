@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { createNoteSession } from './noteSession'
+import { createNoteSession, reviewListedSave } from './noteSession'
 import { contentHash } from './mutationReceipt'
 import type { Draft, DraftView, NativeRequest, MobileRequest, SaveIntent } from './types'
 it('keeps an invalid Canvas draft after a definite validation refusal without inventing an unknown save', async () => {
@@ -967,6 +967,146 @@ it.each([
     expect(calls.some(r => r.kind === 'draft_status')).toBe(false)
   } finally { session.dispose() }
 })
+
+it.each(['listed', 'missing', 'same id', 'lost prepare', 'new id', 'lost new id', 'switch'])(
+  'protects an unwritten Canvas save on a subsequent action (%s)', async scenario => {
+    const calls: MobileRequest[] = []
+    const ended: SaveIntent = { ...original, state: 'cancelled' }
+    const status = { ...pendingView, pending_save: null }
+    const next = structuredClone(pendingView)
+    next.draft.edit_session = 'next'
+    const fresh = { ...original, operation_id: 'new' }
+    if (scenario === 'lost new id') next.pending_save = fresh
+    if (scenario === 'switch') {
+      next.draft.id = next.pending_save!.draft_id = 'different'
+      next.draft.file_id = next.pending_save!.file_id = next.current!.file_id = 'file-b'
+      next.draft.path = next.pending_save!.path = next.current!.path = 'other.canvas'
+      next.pending_save!.operation_id = 'second'
+    }
+    const session = createNoteSession((async (r: MobileRequest) => {
+      calls.push(r)
+      if (calls.length === 1) return scenario === 'listed' ? status : pendingView
+      if (r.kind === 'persist_draft') return status.draft
+      if (r.kind === 'observe_save') return ended
+      if (r.kind === 'draft_status') return status
+      if (r.kind === 'open_note') return next
+      if (r.kind === 'prepare_save') {
+        if (scenario.startsWith('lost ')) throw Error('MOBILE_HOST_INTERRUPTED')
+        return scenario === 'new id' ? fresh : original
+      }
+      if (r.kind === 'apply_save') throw Error('MOBILE_HOST_INTERRUPTED')
+      throw Error('Unexpected ' + r.kind)
+    }) as NativeRequest)
+    try {
+      const review = scenario === 'listed' ? { active: () => true, validate: await reviewListedSave(ended) } : undefined
+      await session.openDraft('board', review)
+      if (scenario === 'missing') await session.checkResult()
+      else if (!review) await session.retryOriginal()
+      if (scenario === 'lost new id') {
+        await expect(session.save()).rejects.toThrow('MOBILE_HOST_INTERRUPTED')
+        await session.openNote('file-a')
+        expect(session.state.pendingSave).toEqual(fresh)
+        expect(calls.some(r => r.kind === 'apply_save')).toBe(false)
+        return
+      }
+      if (scenario === 'new id') {
+        await expect(session.save()).rejects.toThrow('MOBILE_HOST_INTERRUPTED')
+        expect(session.state.pendingSave).toEqual(fresh)
+        expect(calls.at(-1)).toEqual({ kind: 'apply_save', operation_id: fresh.operation_id })
+        return
+      }
+      if (scenario === 'switch') {
+        await session.openNote('file-b')
+        expect(session.state.pendingSave).toEqual(next.pending_save)
+        return
+      }
+      if (scenario === 'same id') await expect(session.save()).rejects.toThrow('MOBILE_SAVE_NOT_CONFIRMED')
+      if (scenario === 'lost prepare') await expect(session.save()).rejects.toThrow('MOBILE_HOST_INTERRUPTED')
+      await expect(session.openNote('file-a')).rejects.toThrow('MOBILE_SAVE_NOT_CONFIRMED')
+      await session.retryOriginal()
+      expect(session.state.pendingSave).toBeNull()
+      expect(calls.some(r => r.kind === 'apply_save')).toBe(false)
+    } finally { session.dispose() }
+  },
+)
+
+for (const target of ['open_note', 'open_draft'] as const) {
+  it.each(['stale prepared', 'foreign current', 'corrupt current', 'missing error', 'wrong base', 'new generation',
+    'same session', 'pending image', 'pending mutation', 'moved', 'missing', 'external', 'late input', 'repeat'])(
+    'protects an unwritten Canvas save on ' + target + ' (%s)', async scenario => {
+      const calls: MobileRequest[] = []
+      const rejected = target === 'open_note'
+      const next = structuredClone(pendingView)
+      next.pending_save = null
+      Object.assign(next.draft, { generation: 3, content: latest, edit_session: 'next' })
+      if (scenario === 'stale prepared') next.pending_save = { ...original }
+      if (scenario === 'foreign current') next.current!.file_id = 'replacement'
+      if (scenario === 'corrupt current') next.current!.content = first
+      if (scenario === 'missing error') next.current = null
+      if (scenario === 'wrong base') next.draft.base_hash = firstHash
+      if (scenario === 'new generation') Object.assign(next.draft, { generation: 4, content: 'other input' })
+      if (scenario === 'same session') next.draft.edit_session = initial.draft.edit_session
+      if (scenario === 'pending image') delete next.pending_image
+      if (scenario === 'pending mutation') Object.assign(next, { pending_mutation: { operation_id: 'foreign' } })
+      if (scenario === 'moved') next.current!.path = 'moved.canvas'
+      if (scenario === 'missing') { next.current = null; next.current_error = 'FILE_NOT_FOUND' }
+      if (scenario === 'external') next.current = { ...next.current!, content: first, hash: firstHash, revision: 2 }
+      const session = createNoteSession((async (r: MobileRequest) => {
+        calls.push(r)
+        if (calls.length === 1) return pendingView
+        if (r.kind === 'observe_save') return rejected ? { ...original, state: 'rejected', error: 'REVISION_CONFLICT' } : original
+        if (r.kind === 'cancel_save') return { ...original, state: 'cancelled' }
+        if (r.kind === 'draft_status') {
+          if (rejected) throw Error('STATUS_INTERRUPTED')
+          return { ...pendingView, pending_save: null }
+        }
+        if (r.kind === 'persist_draft') return { ...initial.draft, content: r.content, generation: r.generation }
+        if (r.kind === target) return next
+        throw Error('Unexpected ' + r.kind)
+      }) as NativeRequest)
+      try {
+        await session.openDraft('board')
+        if (rejected) await expect(session.retryOriginal()).rejects.toThrow('STATUS_INTERRUPTED')
+        else await session.cancelOriginal()
+        session.edit(latest)
+        let edited = false
+        const review = { active() {
+          if (scenario === 'late input' && !edited && calls.at(-1)?.kind === target && calls.length > 1) {
+            edited = true
+            session.edit('later input')
+          }
+          return true
+        } }
+        const reopen = () => target === 'open_note' ? session.openNote('file-a', review) : session.openDraft('board', review)
+        if (['moved', 'missing', 'external', 'repeat'].includes(scenario)) {
+          await reopen()
+          expect(session.state).toMatchObject({ content: latest, savedGeneration: 1, pendingSave: null, unknownSave: false,
+            saveRefreshError: null, savedVersionChanged: scenario === 'external' })
+          expect(session.unavailableSaveTarget()).toBe(scenario === 'missing' || scenario === 'moved')
+          if (rejected) expect(session.state.error).toBe('REVISION_CONFLICT')
+          if (scenario === 'repeat') {
+            next.draft.edit_session = 'again'
+            next.pending_save = { ...original }
+            await expect(reopen()).rejects.toThrow('MOBILE_SAVE_NOT_CONFIRMED')
+          }
+          if (next.current) next.current.content = 'changed afterwards'
+          expect(session.state.view?.current?.content).not.toBe('changed afterwards')
+        } else {
+          const reason = scenario === 'stale prepared' ? 'MOBILE_SAVE_NOT_CONFIRMED' : 'MOBILE_EDITOR_CONTENT_CHANGED'
+          await expect(reopen()).rejects.toThrow(reason)
+          expect(session.state.view?.draft.edit_session).toBe(initial.draft.edit_session)
+          expect(session.state.saveRefreshError?.outcome).toBe(rejected ? 'rejected' : undefined)
+          expect(session.state.content).toBe(edited ? 'later input' : latest)
+        }
+        await session.retryOriginal()
+        await session.cancelOriginal()
+        expect(calls.filter(r => r.kind.endsWith('_save')).map(r => r.kind))
+          .toEqual(rejected ? ['observe_save'] : ['observe_save', 'cancel_save'])
+        expect(calls.filter(r => r.kind === 'persist_draft')).toHaveLength(1)
+      } finally { session.dispose() }
+    },
+  )
+}
 
 for (const outcome of ['rejected', 'cancelled'] as const) {
   it.each(['changed base', 'foreign file', 'corrupt file', 'missing error', 'ambiguous target', 'new image',
