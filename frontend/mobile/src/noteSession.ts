@@ -848,22 +848,23 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         let result = await rpc<SaveIntent>({ kind: 'observe_save', operation_id: id })
         requireSaveReceipt(result, frozen, ['prepared', 'committed', 'cancelled', 'rejected'], id)
         if (!current(c)) return
-        if (result.state === 'prepared' || result.state === 'committed') {
-          const persisted = { ...draft, generation: state.persistedGeneration, content: persistedContent }
-          if (!matchesPending(persisted, frozen)) throw new Error('MOBILE_SAVE_NOT_CONFIRMED')
-        }
+        const persisted = { ...draft, generation: state.persistedGeneration, content: persistedContent }
+        if (!matchesPending(persisted, frozen)) throw new Error('MOBILE_SAVE_NOT_CONFIRMED')
         if (result.state === 'prepared') {
+          // Review a changed failure before retrying or cancelling the original write.
+          if (result.error !== frozen.error) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
           result = await rpc<SaveIntent>({ kind: action, operation_id: id })
           requireSaveReceipt(result, frozen, action === 'apply_save' ? ['committed'] : ['cancelled', 'committed', 'rejected'], id)
           if (!current(c)) return
         }
+        if (result.state === 'cancelled' && result.error !== frozen.error) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
+        const reason = result.state === 'committed' ? null : unwrittenSaveReason(result, frozen.error)
         receivedResult = true
         state.pendingSave = null
         state.unknownSave = false
         if (result.state === 'committed') confirmSave(frozen)
         else unwrittenSaveId = id
-        if (result.state === 'rejected') {
-          const reason = result.error ?? 'SAVE_REQUIRES_REVIEW'
+        if (reason) {
           recordSaveConflict(reason)
           await refreshAfterSave(c, 'rejected', reason)
           if (current(c) && (feedback === owner || !state.error)) reportError(reason)
@@ -873,11 +874,15 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       } catch (error) {
         if (!receivedResult) {
           if (feedback === owner || !state.error) fail(c, error)
-          const rejected = knownRejection.has(errorCode(error))
-          if (current(c)) state.unknownSave = !rejected
+          const code = errorCode(error)
+          const rejected = knownRejection.has(code)
+          if (current(c)) {
+            state.unknownSave = !rejected
+            if (code === 'MOBILE_SAVE_NOT_CONFIRMED') state.saveReviewNeedsCheck = true
+          }
           if (current(c) && rejected) {
-            recordSaveConflict(errorCode(error))
-            await refreshAfterSave(c, 'unconfirmed', errorCode(error))
+            recordSaveConflict(code)
+            await refreshAfterSave(c, 'unconfirmed', code)
           }
         }
         throw error

@@ -1023,6 +1023,92 @@ it.each([
   } finally { session.dispose() }
 })
 
+it.each(['retryOriginal', 'cancelOriginal'] as const)(
+  'guards manual Canvas recovery from a file identity rejection before first save on %s', async action => {
+    const { session, intent, observed, calls } = await firstSaveRecovery(true)
+    try {
+      session.edit(latest)
+      Object.assign(observed, { state: 'rejected', error: 'FILE_IDENTITY_CHANGED' })
+      await expect(session[action]()).rejects.toThrow('MOBILE_SAVE_NOT_CONFIRMED')
+      expect(session.state).toMatchObject({ pendingSave: intent, unknownSave: true, saveReviewNeedsCheck: true,
+        savedGeneration: 0, content: latest })
+      expect(calls.at(-1)).toEqual({ kind: 'observe_save', operation_id: intent.operation_id })
+    } finally { session.dispose() }
+  },
+)
+
+it.each<['retryOriginal' | 'cancelOriginal', 'observe_save' | 'cancel_save', SaveIntent['state'], string | null]>([
+  ['retryOriginal', 'observe_save', 'rejected', null],
+  ['retryOriginal', 'observe_save', 'rejected', 'PRIVATE_DETAIL'],
+  ['cancelOriginal', 'observe_save', 'rejected', 'QUOTA_EXCEEDED'],
+  ['cancelOriginal', 'observe_save', 'cancelled', 'FILESYSTEM_ERROR'],
+  ['retryOriginal', 'observe_save', 'prepared', 'QUOTA_EXCEEDED'],
+  ['cancelOriginal', 'observe_save', 'prepared', 'PRIVATE_DETAIL'],
+  ['cancelOriginal', 'cancel_save', 'cancelled', 'QUOTA_EXCEEDED'],
+  ['cancelOriginal', 'cancel_save', 'rejected', 'FILESYSTEM_ERROR'],
+  ['cancelOriginal', 'cancel_save', 'rejected', null],
+  ['cancelOriginal', 'cancel_save', 'rejected', 'PRIVATE_DETAIL'],
+])('guards manual Canvas recovery against inconsistent %s %s %s %s', async (action, rpc, state, error) => {
+  const { session, calls } = await saveCanvasWith({
+    observe_save: rpc === 'observe_save' ? { ...original, state, error } : original,
+    cancel_save: { ...original, state, error }, draft_status: pendingView,
+  }, true)
+  try {
+    await expect(session[action]()).rejects.toThrow('MOBILE_SAVE_NOT_CONFIRMED')
+    expect(session.state).toMatchObject({ error: 'MOBILE_SAVE_NOT_CONFIRMED', pendingSave: original,
+      unknownSave: true, saveReviewNeedsCheck: true, savedGeneration: 1, content: latest })
+    await session.retryOriginal()
+    await session.cancelOriginal()
+    expect(calls.map(r => r.kind)).toEqual(['open_draft', 'observe_save', ...(rpc === 'cancel_save' ? [rpc] : [])])
+    await session.checkResult()
+    expect(session.state).toMatchObject({ pendingSave: original, saveReviewNeedsCheck: false, content: latest })
+  } finally { session.dispose() }
+})
+
+it.each<['observe_save' | 'cancel_save', string | null, string | null, boolean]>([
+  ['observe_save', 'QUOTA_EXCEEDED', 'FILESYSTEM_ERROR', false],
+  ['cancel_save', 'FILESYSTEM_ERROR', null, false],
+  ['cancel_save', 'QUOTA_EXCEEDED', 'FILESYSTEM_ERROR', false],
+  ['cancel_save', 'QUOTA_EXCEEDED', 'QUOTA_EXCEEDED', true],
+  ['observe_save', 'FILESYSTEM_ERROR', 'FILESYSTEM_ERROR', true],
+  ['cancel_save', null, null, true],
+])('guards manual Canvas recovery on %s cancellation from %s to %s', async (rpc, prior, error, valid) => {
+  const pending = { ...original, error: prior }
+  const calls: MobileRequest[] = []
+  const session = createNoteSession((async (r: MobileRequest) => {
+    calls.push(r)
+    if (r.kind === 'open_draft') return { ...pendingView, pending_save: pending }
+    if (r.kind === rpc) return { ...pending, state: 'cancelled', error }
+    if (r.kind === 'observe_save') return pending
+    if (r.kind === 'draft_status') return { ...pendingView, pending_save: null }
+    throw Error('Unexpected ' + r.kind)
+  }) as NativeRequest)
+  try {
+    await session.openDraft('board')
+    session.edit(latest)
+    if (valid) await session.cancelOriginal()
+    else await expect(session.cancelOriginal()).rejects.toThrow('MOBILE_SAVE_NOT_CONFIRMED')
+    expect(session.state).toMatchObject({ pendingSave: valid ? null : pending, unknownSave: !valid,
+      saveReviewNeedsCheck: !valid, savedGeneration: 1, content: latest })
+    expect(calls.map(r => r.kind)).toEqual(['open_draft', 'observe_save',
+      ...(rpc === 'cancel_save' ? [rpc] : []), ...(valid ? ['draft_status'] : [])])
+  } finally { session.dispose() }
+})
+
+it.each(['FILE_IDENTITY_CHANGED', 'INVALID_OPERATION', 'REVISION_CONFLICT', 'UNSAFE_PATH'])(
+  'guards manual Canvas recovery while accepting a native rejection %s', async error => {
+    const { session, calls } = await saveCanvasWith({
+      observe_save: original, cancel_save: { ...original, state: 'rejected', error },
+      draft_status: { ...pendingView, pending_save: null },
+    }, true)
+    try {
+      await session.cancelOriginal()
+      expect(session.state).toMatchObject({ pendingSave: null, unknownSave: false, savedGeneration: 1, content: latest, error })
+      expect(calls.map(r => r.kind)).toEqual(['open_draft', 'observe_save', 'cancel_save', 'draft_status'])
+    } finally { session.dispose() }
+  },
+)
+
 it.each(['retryOriginal', 'cancelOriginal'] as const)('checks the original Canvas save before %s', async action => {
   const { session, calls } = await saveCanvasWith({
     observe_save: { ...original, operation_id: 'save-b' }, apply_save: committed,

@@ -1648,6 +1648,38 @@ it.each(['external edit', 'moved', 'replaced', 'cancelled', 'disk full', 'new se
   },
 )
 
+it.each(['Retry original content', 'Cancel original intent'])(
+  'guards manual Canvas recovery after an invalid result from %s', async label => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = board('saved')
+    doc.hash = draft.base_hash = await contentHash(doc.content)
+    prepareBoardSave('original')
+    addLaterBoardInput()
+    const before = clone(draft), disk = clone(doc)
+    const invalid = label === 'Retry original content' ? 'observe_save' : 'cancel_save'
+    host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+      if (r.kind === 'read_image') return { content_base64: 'iVBORw0KGgpw' }
+      if (r.kind === invalid) return { ...pending, state: 'rejected', error: 'PRIVATE_DETAIL' }
+      return api(r)
+    })
+    const app = await start()
+    await openBoard()
+    host.mobileRequest.mockClear()
+    await button(label).trigger('click')
+    await vi.waitFor(() => expect(app.text()).toContain('MOBILE_SAVE_NOT_CONFIRMED'))
+    expect(app.text()).not.toContain('PRIVATE_DETAIL')
+    expect(button('Retry original content').attributes('disabled')).toBeDefined()
+    expect(button('Cancel original intent').attributes('disabled')).toBeDefined()
+    await button('Check original result').trigger('click')
+    await vi.waitFor(() => expect(button('Retry original content').attributes('disabled')).toBeUndefined())
+    expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(before.content)
+    expect(draft).toEqual(before)
+    expect(doc).toEqual(disk)
+    expect(host.mobileRequest.mock.calls.map(([r]) => r.kind).filter(k => k.endsWith('_save') || k === 'draft_status'))
+      .toEqual(['observe_save', ...(invalid === 'cancel_save' ? [invalid] : []), 'draft_status'])
+  },
+)
+
 it.each(['QUOTA_EXCEEDED', 'FILESYSTEM_ERROR', 'different error'])(
   'checks a missing existing Canvas save after a lost cancellation with %s', async scenario => {
     doc.path = draft.path = 'board.canvas'
