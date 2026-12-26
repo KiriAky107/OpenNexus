@@ -624,6 +624,35 @@ it.each(['pointercancel', 'lostpointercapture', 'pointerup'])(
   },
 )
 
+it('persists only the next completed Canvas drag after pointer capture is denied', async () => {
+  doc.path = draft.path = 'board.canvas'
+  doc.content = draft.content = board('first')
+  const before = clone(draft)
+  await start()
+  await openBoard()
+  host.mobileRequest.mockClear()
+  const viewport = wrapper!.get('.canvas-viewport')
+  Object.assign(viewport.element, { setPointerCapture() {}, hasPointerCapture: (id: number) => id !== 1 })
+  const first = { button: 0, pointerId: 1, clientX: 10, clientY: 10 }
+  const second = { ...first, pointerId: 2 }
+  await wrapper!.get('[data-node="a"]').trigger('pointerdown', first)
+  await viewport.trigger('pointermove', { ...first, clientX: 95 })
+  await wrapper!.get('[data-node="a"]').trigger('pointerdown', second)
+  await viewport.trigger('pointermove', { ...second, clientX: 40 })
+  await viewport.trigger('pointerup', second)
+  await viewport.trigger('pointerup', first)
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+  try { document.dispatchEvent(new Event('visibilitychange')); await flushPromises() }
+  finally { visibility.mockRestore() }
+  const expected = JSON.parse(before.content)
+  expected.nodes[0].x = 30
+  expect(JSON.parse(draft.content)).toEqual(expected)
+  expect(host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind === 'persist_draft')).toEqual([
+    { kind: 'persist_draft', draft_id: before.id, edit_session: before.edit_session, generation: before.generation + 1, content: draft.content },
+  ])
+  expect(doc.content).toBe(before.content)
+})
+
 it('retains confirmed input and undo after a failed repeated Canvas switch', async () => {
   const { switchToOther, finish } = await startBoardSwitch(null)
   const field = await selectBoardText()

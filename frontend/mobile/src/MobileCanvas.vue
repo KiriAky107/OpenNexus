@@ -285,6 +285,20 @@ function guarded(action: () => unknown, operation?: 'field' | 'handwriting' | Ca
   catch { localError.value = copy.value.invalidValue; return false }
 }
 function point(event: PointerEvent) { const box = host.value!.getBoundingClientRect(); return { x: event.clientX - box.left, y: event.clientY - box.top } }
+function capturePointer(event: PointerEvent) {
+  event.preventDefault()
+  const viewport = host.value
+  if (!viewport) return cancel()
+  // A pointer may already be gone, or the WebView may silently decline capture.
+  // Don't leave a partial pinch or drag waiting for an up that may never arrive.
+  try {
+    if (typeof viewport.setPointerCapture === 'function') {
+      viewport.setPointerCapture(event.pointerId)
+      if (viewport.hasPointerCapture?.(event.pointerId) === false) return cancel()
+    }
+  } catch { return cancel() }
+  revision.value++
+}
 function down(event: PointerEvent) {
   if (disposed || !gestures || !host.value || event.button > 0 || propertyEditPending.value || addType.value) return
   // The scene can still show a deleted item until Vue patches the DOM. A stale
@@ -298,9 +312,7 @@ function down(event: PointerEvent) {
   if (gestures.pointers.size) {
     if (gestures.down(event.pointerId, point(event), { kind: 'pan' })) {
       connectionTap = undefined
-      event.preventDefault()
-      host.value.setPointerCapture?.(event.pointerId)
-      revision.value++
+      capturePointer(event)
     }
     return
   }
@@ -316,9 +328,7 @@ function down(event: PointerEvent) {
     if (!props.readOnly && nodeId && connecting.value) {
       connectionTap = { pointerId: event.pointerId, nodeId, clientX: event.clientX, clientY: event.clientY }
     }
-    event.preventDefault()
-    host.value.setPointerCapture?.(event.pointerId)
-    revision.value++
+    capturePointer(event)
   }
 }
 function withinConnectionTap(event: PointerEvent) {
@@ -339,7 +349,8 @@ function up(event: PointerEvent) {
   const endpoint = withinConnectionTap(event) ? connectionTap?.nodeId : undefined
   connectionTap = undefined
   try { if (gestures.up(event.pointerId)) rawFields.value = Object.create(null) } catch { localError.value = copy.value.invalidValue }
-  host.value?.releasePointerCapture?.(event.pointerId)
+  try { host.value?.releasePointerCapture?.(event.pointerId) }
+  catch { /* An implicit release must not interrupt a completed edit or endpoint tap. */ }
   revision.value++
   if (endpoint && connecting.value && !props.readOnly && !composing.value && !invalidFields.value.size) {
     if (!connectFrom.value) {
@@ -363,7 +374,10 @@ function interruptPointer(event: PointerEvent) {
   if (!gestures?.pointers.has(event.pointerId)) return
   // A child losing implicit capture can bubble this event to the viewport
   // just as the viewport takes over the same pointer.
-  if (event.type === 'lostpointercapture' && host.value?.hasPointerCapture?.(event.pointerId)) return
+  if (event.type === 'lostpointercapture') {
+    try { if (host.value?.hasPointerCapture?.(event.pointerId)) return }
+    catch { /* Treat an unavailable capture owner as lost. */ }
+  }
   cancel()
 }
 function fit() {

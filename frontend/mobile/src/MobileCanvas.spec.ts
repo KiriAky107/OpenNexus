@@ -378,6 +378,86 @@ it.each(['transfer', 'lost', 'cancel', 'foreign cancel'])(
   },
 )
 
+function captureCanvas() {
+  const errors: unknown[] = []
+  const wrapper = mount(MobileCanvas, {
+    props: { modelValue: linked, language: 'en' },
+    global: { config: { errorHandler: error => { errors.push(error) } } },
+  })
+  return { wrapper, errors }
+}
+
+it.each(['throw', 'denied', 'second finger', 'lost query', 'pinch cancel'])(
+  'recovers from pointer capture failure without waiting for a late release (%s)', async failure => {
+    const { wrapper, errors } = captureCanvas()
+    const viewport = '.canvas-viewport'
+    const node = '[data-node="a"]'
+    let lost = false
+    Object.assign(wrapper.get(viewport).element, {
+      setPointerCapture(id: number) {
+        if ((failure === 'throw' && id === 1) || (failure === 'second finger' && id === 2)) {
+          throw new DOMException('Pointer ended', 'NotFoundError')
+        }
+      },
+      hasPointerCapture(id: number) {
+        if (lost && id === 1) throw new DOMException('Detached', 'InvalidStateError')
+        return failure !== 'denied' || id !== 1
+      },
+    })
+    try {
+      await previewGesture(wrapper, node)
+      if (failure === 'second finger' || failure === 'pinch cancel') {
+        await pointer(wrapper, viewport, 'pointerdown', { pointerId: 2, button: 0, clientX: 180, clientY: 35 })
+        if (failure === 'pinch cancel') await pointer(wrapper, viewport, 'pointercancel', { pointerId: 2 })
+      }
+      if (failure === 'lost query') {
+        lost = true
+        await pointer(wrapper, viewport, 'lostpointercapture', { pointerId: 1 })
+      }
+      expect(wrapper.get(node).attributes('style')).toContain('left: 20px')
+      await pointer(wrapper, node, 'pointerdown', { pointerId: 3, button: 0, clientX: 25, clientY: 35 })
+      await pointer(wrapper, viewport, 'pointermove', { pointerId: 3, clientX: 55, clientY: 35 })
+      for (const pointerId of [1, 2]) await pointer(wrapper, viewport, 'pointerup', { pointerId })
+      expect(wrapper.vm.source()).toBe(linked)
+      await pointer(wrapper, viewport, 'pointerup', { pointerId: 3 })
+      expect(JSON.parse(wrapper.vm.source()).nodes[0]).toMatchObject({ x: 50, y: 30 })
+      expect(wrapper.emitted('update:modelValue')).toHaveLength(1)
+      wrapper.vm.undo()
+      expect(wrapper.vm.source()).toBe(linked)
+      expect(errors).toEqual([])
+    } finally { wrapper.unmount() }
+  },
+)
+
+it('keeps a finished drag and connection when pointer capture release throws', async () => {
+  const { wrapper, errors } = captureCanvas()
+  const viewport = '.canvas-viewport'
+  Object.assign(wrapper.get(viewport).element, {
+    setPointerCapture() {},
+    releasePointerCapture() { throw new DOMException('Already released', 'NotFoundError') },
+  })
+  try {
+    await previewGesture(wrapper, '[data-node="a"]')
+    await pointer(wrapper, viewport, 'pointerup', { pointerId: 1 })
+    const moved = wrapper.vm.source()
+    expect(JSON.parse(moved).nodes[0]).toMatchObject({ x: 70, y: 90 })
+    await button(wrapper, 'Connect nodes').trigger('click')
+    for (const [id, clientX, clientY] of [['b', 225, 35], ['a', 75, 95]] as const) {
+      const tap = { pointerId: 2, button: 0, clientX, clientY }
+      await pointer(wrapper, `[data-node="${id}"]`, 'pointerdown', tap)
+      await pointer(wrapper, viewport, 'pointerup', tap)
+      await pointer(wrapper, viewport, 'pointerup', tap)
+    }
+    expect(JSON.parse(wrapper.vm.source()).edges[1]).toMatchObject({ fromNode: 'b', toNode: 'a' })
+    expect(wrapper.emitted('update:modelValue')).toHaveLength(2)
+    wrapper.vm.undo()
+    expect(wrapper.vm.source()).toBe(moved)
+    wrapper.vm.undo()
+    expect(wrapper.vm.source()).toBe(linked)
+    expect(errors).toEqual([])
+  } finally { wrapper.unmount() }
+})
+
 it('previews a drag, then emits one document update only when the finger finishes', async () => {
   const wrapper = setup()
   await pointer(wrapper, '[data-node="a"]', 'pointerdown', { pointerId: 1, button: 0, clientX: 25, clientY: 35 })
