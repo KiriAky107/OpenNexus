@@ -16,7 +16,7 @@ function fileView(id: string, content?: string) {
 function savedView(initial: DraftView, frozen: SaveIntent, hash: string): DraftView {
   const file_id = 'native-file'
   const { path, generation, content } = frozen
-  return { ...initial, draft: { ...initial.draft, file_id, content, generation, saved_generation: generation, base_hash: hash },
+  return { ...initial, pending_image: null, draft: { ...initial.draft, file_id, content, generation, saved_generation: generation, base_hash: hash },
     current: { file_id, path, hash, content, revision: 1, deleted: false, is_folder: false } }
 }
 function intent(draft: Draft, content: string, generation = 2): SaveIntent {
@@ -309,7 +309,7 @@ describe('mobile editor persistence and request ownership', () => {
       }
       if (request.kind === 'draft_status') return committed
         ? savedView(initial, frozen, 'd67e2e944994496c8d8ec76eed0cf9f09679448d584b532bebf941852a37f5ed')
-        : { ...initial, draft: { ...initial.draft, content: 'changed', generation: 2 }, pending_save: frozen }
+        : { ...initial, draft: { ...initial.draft, content: 'changed', generation: 2 }, pending_save: frozen, pending_image: null }
       throw Error(`Unexpected ${request.kind}`)
     })
     await s.openDraft('a'); s.edit('changed')

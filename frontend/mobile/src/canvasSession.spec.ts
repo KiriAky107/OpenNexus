@@ -330,6 +330,134 @@ it.each([true, false])('binds the first Canvas save to the original version afte
   } finally { session.dispose() }
 })
 
+it.each(['retryOriginal', 'cancelOriginal'] as const)(
+  'guards a first Canvas file assignment against queued and later %s', async action => {
+    const { session, calls, intent, observed, saved, status } = await firstSaveRecovery(true)
+    try {
+      session.edit(latest)
+      observed.state = 'prepared'
+      const writing = session.flush()
+      const decision = session[action]()
+      await writing
+      await decision
+      await session[action]()
+      expect(session.state).toMatchObject({ content: latest, persistedGeneration: 2, savedGeneration: 0,
+        pendingSave: intent, unknownSave: true, saveReviewNeedsCheck: true })
+      expect(session.state.view?.draft.file_id).toBeNull()
+      const later = { ...saved, generation: 2, content: latest }
+      const current = status.current
+      Object.assign(status, { draft: { ...later, file_id: null, base_hash: '', saved_generation: 0 },
+        current: null, pending_save: intent })
+      await expect(session.checkResult()).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+      await session[action]()
+      expect(session.state.saveReviewNeedsCheck).toBe(true)
+      Object.assign(status, { draft: later, current, pending_save: null })
+      await session.checkResult()
+      expect(session.state).toMatchObject({ content: latest, savedGeneration: 1, pendingSave: null,
+        saveReviewNeedsCheck: false, view: { draft: later } })
+      expect(calls.filter(r => r.kind.endsWith('_save')).map(r => r.kind)).toEqual(['prepare_save', 'apply_save'])
+    } finally { session.dispose() }
+  },
+)
+
+it.each(['image', 'mutation', 'missing field', 'valid'])(
+  'guards a first Canvas file assignment while still prepared (%s)', async scenario => {
+    const { session, calls, intent, status } = await firstSaveRecovery(true)
+    try {
+      session.edit(latest)
+      Object.assign(status.draft, { base_hash: '', file_id: null, saved_generation: 0 })
+      status.pending_save = intent
+      status.current = null
+      if (scenario === 'image') Object.assign(status, { pending_image: { operation_id: 'other' } })
+      if (scenario === 'mutation') Object.assign(status, { pending_mutation: { operation_id: 'other' } })
+      if (scenario === 'missing field') delete status.pending_image
+      if (scenario !== 'valid') {
+        await expect(session.checkResult()).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+        expect(session.state.saveReviewNeedsCheck).toBe(true)
+        Object.assign(status, { pending_mutation: null, pending_image: null })
+      }
+      await session.checkResult()
+      expect(session.state).toMatchObject({ pendingSave: intent, unknownSave: true, saveReviewNeedsCheck: false,
+        savedGeneration: 0, persistedGeneration: 1, content: latest })
+      expect(calls.filter(r => r.kind.endsWith('_save')).map(r => r.kind)).toEqual(['prepare_save', 'apply_save'])
+    } finally { session.dispose() }
+  },
+)
+
+it.each(['lost', 'invalid', 'recovered', 'missing'])(
+  'guards a first Canvas file assignment after prepare alone (%s)', async scenario => {
+    const calls: MobileRequest[] = []
+    const draft = { ...initial.draft, file_id: null, base_hash: '', saved_generation: 0, content: first }
+    const intent: SaveIntent = { operation_id: 'first-intent', draft_id: draft.id, path: draft.path,
+      file_id: null, expected: '', generation: 1, content: first, state: 'prepared', error: null }
+    const later = { ...draft, generation: 2, content: latest }
+    const assigned = { ...later, file_id: 'new-file', base_hash: firstHash, saved_generation: 1 }
+    let correct = false
+    const session = createNoteSession((async (r: MobileRequest) => {
+      calls.push(r)
+      if (r.kind === 'open_draft') return { ...initial, draft }
+      if (r.kind === 'prepare_save') {
+        if (scenario === 'invalid') return { ...intent, operation_id: '' }
+        throw Error('MOBILE_HOST_INTERRUPTED')
+      }
+      if (r.kind === 'persist_draft') return r.generation === 1 ? draft : correct ? later : assigned
+      if (r.kind === 'draft_status') return { ...initial, pending_image: null, draft: correct ? later : assigned,
+        pending_save: correct && scenario === 'recovered' ? intent : null }
+      throw Error('Unexpected ' + r.kind)
+    }) as NativeRequest)
+    try {
+      await session.openDraft('board')
+      await expect(session.save()).rejects.toThrow(scenario === 'invalid' ? 'MOBILE_SAVE_NOT_CONFIRMED' : 'MOBILE_HOST_INTERRUPTED')
+      session.edit(latest)
+      if (scenario !== 'missing') await expect(session.flush()).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+      await expect(session.checkResult()).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+      expect(session.state).toMatchObject({ content: latest, persistedGeneration: 1, savedGeneration: 0,
+        pendingSave: null, unknownSave: true, view: { draft } })
+      correct = true
+      await session.flush()
+      await session.checkResult()
+      expect(session.state).toMatchObject({ content: latest, persistedGeneration: 2, savedGeneration: 0,
+        pendingSave: scenario === 'recovered' ? intent : null, unknownSave: scenario === 'recovered' })
+      expect(calls.filter(r => r.kind.endsWith('_save')).map(r => r.kind)).toEqual(['prepare_save'])
+    } finally { session.dispose() }
+  },
+)
+
+for (const lost of [false, true]) {
+  it.each(['pending image', 'missing image field', 'pending mutation', 'unreadable', 'external edit', 'deleted'])(
+    `guards a first Canvas file assignment on status (lost apply: ${lost}, %s)`, async scenario => {
+      const { session, calls, saved, status, intent, current } = await firstSaveRecovery(lost)
+      try {
+        session.edit(latest)
+        await session.flush()
+        status.draft = { ...saved, generation: 2, content: latest }
+        if (scenario === 'pending image') Object.assign(status, { pending_image: { operation_id: 'other' } })
+        if (scenario === 'missing image field') delete status.pending_image
+        if (scenario === 'pending mutation') Object.assign(status, { pending_mutation: { operation_id: 'other' } })
+        if (scenario === 'unreadable' || scenario === 'deleted') {
+          status.current = null
+          status.current_error = scenario === 'deleted' ? 'FILE_NOT_FOUND' : 'FILESYSTEM_ERROR'
+        }
+        if (scenario === 'external edit') {
+          status.current = { ...current, content: 'external', hash: await contentHash('external'), revision: 2 }
+        }
+        if (scenario !== 'external edit' && scenario !== 'deleted') {
+          await expect(session.checkResult()).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+          expect(session.state).toMatchObject({ content: latest, savedGeneration: lost ? 0 : 1,
+            pendingSave: lost ? intent : null, view: { draft: { file_id: null } } })
+          if (!lost) expect(session.state.saveRefreshError?.outcome).toBe('committed')
+          Object.assign(status, { pending_image: null, pending_mutation: null, current, current_error: null })
+        }
+        await session.checkResult()
+        expect(session.state).toMatchObject({ pendingSave: null, savedGeneration: 1, content: latest,
+          savedVersionChanged: scenario === 'external edit', view: { draft: status.draft } })
+        expect(session.unavailableSaveTarget()).toBe(scenario === 'deleted')
+        expect(calls.filter(r => r.kind.endsWith('_save')).map(r => r.kind)).toEqual(['prepare_save', 'apply_save'])
+      } finally { session.dispose() }
+    },
+  )
+}
+
 it.each(['other-file', null])('rejects a changed file ID after the first Canvas save (%s)', async fileId => {
   const { session, saved, calls } = await firstSaveRecovery(false)
   try {

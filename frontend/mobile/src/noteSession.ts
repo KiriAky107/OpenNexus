@@ -189,8 +189,11 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     state.savedGeneration = frozen.generation
   }
   async function requireFirstFile(draft: Draft) {
-    const frozen = confirmedSave ?? state.pendingSave ?? unconfirmedPrepare
+    // A lost prepare alone cannot establish a file or its saved revision.
+    const frozen = confirmedSave ?? state.pendingSave
     if (!frozen || frozen.file_id !== null || frozen.expected !== '' || frozen.generation < 1
+      || frozen.draft_id !== draft.id || frozen.path !== draft.path
+      || (frozen.generation === draft.generation && frozen.content !== draft.content)
       || frozen.generation !== draft.saved_generation
       || frozen.generation > draft.generation || typeof draft.file_id !== 'string' || !draft.file_id.trim()
       || (firstFileId !== null && firstFileId !== draft.file_id)
@@ -200,10 +203,11 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   async function firstSaveStatus(result: DraftView) {
     const invalid = 'MOBILE_EDITOR_CONTENT_CHANGED'
     const draft = { ...result.draft }
+    if ((draft.saved_generation > 0 || state.pendingSave || unconfirmedPrepare || unwrittenSaveId !== null)
+      && (result.pending_image !== null || result.pending_mutation !== null)) throw Error(invalid)
     if (draft.saved_generation === 0) {
       if (firstFileId !== null || draft.file_id !== null || draft.base_hash !== ''
-        || result.current !== null || result.current_error !== null
-        || (unwrittenSaveId !== null && (result.pending_image !== null || result.pending_mutation !== null))) throw Error(invalid)
+        || result.current !== null || result.current_error !== null) throw Error(invalid)
       // A later edit can still belong to a newly prepared action. Keep the
       // validated draft and its operation independent of the RPC response.
       return { ...result, draft, pending_save: result.pending_save && { ...result.pending_save } }
@@ -211,17 +215,9 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     // The saved base belongs to the click. The file on disk can already
     // have a newer revision, and live input may have advanced again.
     const snapshot = { ...result, draft, current: result.current && { ...result.current } }
-    const doc = snapshot.current
+    if (snapshot.pending_save !== null || (snapshot.current && snapshot.current.path !== draft.path)) throw Error(invalid)
     const text = await requireFirstFile(draft)
-    if (doc === null) {
-      if (typeof snapshot.current_error !== 'string' || !snapshot.current_error.trim()) throw Error(invalid)
-    } else {
-      requireLinkTarget(doc, draft.path)
-      if (snapshot.current_error !== null || doc.file_id !== draft.file_id) throw Error(invalid)
-      if (doc.hash === draft.base_hash ? doc.content !== text : doc.hash !== await contentHash(doc.content)) {
-        throw Error(invalid)
-      }
-    }
+    await requireExistingFile(snapshot, text)
     return snapshot
   }
   // The last acknowledged draft can differ from both the open view and live input.
@@ -322,7 +318,11 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       if (fileId === null) {
         if (result.file_id !== null) {
           await requireFirstFile(result)
-          if (current(c)) firstFileId = result.file_id
+          if (current(c)) {
+            firstFileId = result.file_id
+            // A draft receipt binds the new file but cannot settle a lost apply.
+            if (state.pendingSave) state.saveReviewNeedsCheck = true
+          }
         } else if (firstFileId !== null || confirmedSave || result.saved_generation !== 0 || result.base_hash !== '') {
           throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
         }
@@ -711,6 +711,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     if (source === 'status' && fileId === null) {
       result = await firstSaveStatus(result)
       if (!current(c)) return
+      savedVersionChanged = result.current !== null && result.current.hash !== result.draft.base_hash
     }
     if (source === 'status') {
       resetSaveReceipt()

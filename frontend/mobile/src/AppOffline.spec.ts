@@ -2044,6 +2044,58 @@ it.each(['width', 'composition'])('keeps unfinished %s input if a Canvas picker 
   }
 })
 
+it.each(['valid', 'stale', 'foreign mutation'])(
+  'guards a first Canvas file assignment during background recovery (%s)', async scenario => {
+    draft = { ...draft, file_id: null, path: 'board.canvas', base_hash: '', generation: 1, saved_generation: 0,
+      content: board('first') }
+    let frozen: SaveIntent
+    let reads = 0
+    host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+      if (r.kind === 'apply_save') {
+        frozen = clone(pending!)
+        await api(r)
+        throw Error('MOBILE_HOST_INTERRUPTED')
+      }
+      if (r.kind === 'draft_status' && ++reads === 1) {
+        const view = snapshot()
+        if (scenario === 'stale') {
+          Object.assign(view.draft, { file_id: null, base_hash: '', saved_generation: 0 })
+          view.current = null
+          view.pending_save = frozen
+        }
+        if (scenario === 'foreign mutation') Object.assign(view, { pending_mutation: { operation_id: 'other' } })
+        return view
+      }
+      return api(r)
+    })
+    const app = await start()
+    await app.get('button[title="Recover drafts"]').trigger('click'); await flushPromises()
+    await app.get('.notes-page .note-row').trigger('click'); await flushPromises()
+    await button('Save').trigger('click')
+    await vi.waitFor(() => expect(app.text()).toContain('MOBILE_HOST_INTERRUPTED'))
+    const disk = clone(doc)
+    host.mobileRequest.mockClear()
+    await (await selectBoardText()).setValue('later')
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    try { document.dispatchEvent(new Event('visibilitychange')) }
+    finally { visibility.mockRestore() }
+    await vi.waitFor(() => expect(button('Retry original content').attributes('disabled')).toBeDefined())
+    expect(button('Cancel original intent').attributes('disabled')).toBeDefined()
+    await button('Check original result').trigger('click')
+    if (scenario !== 'valid') {
+      await vi.waitFor(() => expect(app.text()).toContain('MOBILE_EDITOR_CONTENT_CHANGED'))
+      expect(button('Retry original content').attributes('disabled')).toBeDefined()
+      await button('Check original result').trigger('click')
+    }
+    await vi.waitFor(() => expect(app.text()).not.toContain('Check original result'))
+    expect(JSON.parse(draft.content).nodes[0].text).toBe('later')
+    expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(draft.content)
+    expect(doc).toEqual(disk)
+    expect(draft.saved_generation).toBe(1)
+    expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind.endsWith('_save'))).toEqual([])
+  },
+)
+
 it.each(['pointerup', 'pointercancel', 'lostpointercapture', 'back', 'switch', 'background'])(
   'preserves pen input across a late first save status and %s', async action => {
     const first = board('first')
