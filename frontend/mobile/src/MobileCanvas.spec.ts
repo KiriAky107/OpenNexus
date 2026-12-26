@@ -673,6 +673,31 @@ it.each(['width', 'composition', 'reference'])('rejects a late Canvas image whil
   } finally { wrapper.unmount() }
 })
 
+it.each(['unchanged', 'malformed', 'stale owner', 'unmounted'])(
+  'rejects a Canvas image acknowledgement without retiring newer input (%s)', async reason => {
+    const wrapper = setup()
+    const result = JSON.parse(original)
+    result.nodes.push({ id: 'image-1', type: 'file', file: 'attachments/photo.png', x: 10, y: 20, width: 320, height: 240 })
+    const after = reason === 'unchanged' ? original : reason === 'malformed' ? '{' : JSON.stringify(result)
+    const editor = wrapper.vm
+    if (reason === 'unmounted') wrapper.unmount()
+    try {
+      if (reason === 'stale owner') await wrapper.setProps({ modelValue: linked })
+      if (reason === 'unchanged' || reason === 'malformed') await previewGesture(wrapper, '[data-node="a"]')
+      expect(editor.acceptImage(original, after)).toBe(false)
+      expect(editor.source()).toBe(original)
+      expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+      if (reason === 'unchanged' || reason === 'malformed') {
+        await pointer(wrapper, '.canvas-viewport', 'pointerup', { pointerId: 1 })
+        expect(JSON.parse(editor.source()).nodes[0]).toMatchObject({ x: 70, y: 90 })
+        expect(wrapper.emitted('update:modelValue')).toHaveLength(1)
+        editor.undo()
+        expect(editor.source()).toBe(original)
+      }
+    } finally { if (reason !== 'unmounted') wrapper.unmount() }
+  },
+)
+
 it('accepts only the frozen original image result and keeps one undo back to exact original JSON', async () => {
   const wrapper = setup(), document = JSON.parse(original)
   document.nodes.push({ id: 'original-image-node', type: 'file', x: 0, y: 0, width: 320, height: 240, file: 'attachments/original.png' })

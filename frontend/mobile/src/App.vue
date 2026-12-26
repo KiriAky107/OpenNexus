@@ -52,6 +52,11 @@ const editorMode=ref<'source'|'wysiwyg'>('source')
 const preview = ref(false), fileActions = ref<HTMLDetailsElement>()
 const imageReview = ref<HTMLElement>()
 const imageReviewBusy = computed(() => session.state.loading || images.state.busy)
+const imageInEditor = computed(() => {
+  const intent = images.state.pending
+  return intent?.state === 'committed' && session.state.generation === intent.generation + 1
+    && session.state.content === intent.content_after
+})
 const imageBlocked = computed(() => images.state.busy || Boolean(images.state.pending) || images.state.unknown)
 const canvasNavigationBlocked = computed(() => isCanvas.value && (canvasFieldsPending.value || session.state.composing || session.state.loading || images.state.busy))
 interface ImagePicker {
@@ -1015,7 +1020,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
         <p v-if="images.state.busy" role="status">{{ copy.importingImage }}</p>
         <p v-if="images.state.error" role="alert">{{ displayError(images.state.error) }} <small>{{ images.state.error }}</small></p>
         <template v-if="images.state.pending || images.state.unknown">
-          <p v-if="images.state.pending?.state === 'committed'">{{ copy.imageCommitted }}</p>
+          <p v-if="imageInEditor">{{ copy.imageCommitted }}</p>
           <p v-else-if="images.state.pending?.state === 'cancelled'">{{ copy.imageCancelled }}</p>
           <p v-else>{{ copy.imagePending }}</p>
           <details v-if="images.state.pending"><summary>{{ copy.details }}</summary><code>{{ images.state.pending.operation_id }}</code><p>{{ images.state.pending.reference }}</p><code>{{ images.state.pending.hash }}</code><pre>{{ images.state.pending.content_after }}</pre></details>

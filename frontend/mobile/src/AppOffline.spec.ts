@@ -1947,6 +1947,57 @@ it.each(['rejected', 'lost rejection', 'lost commit'])(
   },
 )
 
+it.each(['too long', 'committed invalid', 'unchanged', 'at limit'])(
+  'checks a reopened Canvas image against the editor before reporting success (%s)', async variant => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = draft.content = board('keep')
+    const before = clone(draft)
+    const id = 'a'.repeat(variant === 'at limit' ? 122 : 123)
+    image = pendingBoardImage(id)
+    const committed = variant === 'committed invalid' || variant === 'unchanged'
+    if (variant === 'unchanged') image.content_after = image.content_before
+    const original = clone(image)
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'read_image') return { content_base64: 'iVBORw0KGgoA' }
+      if (request.kind === 'observe_image' && committed) return { ...original, state: 'committed' }
+      return api(request)
+    })
+    await start(); await openBoard()
+    const canvas = wrapper!.getComponent({ name: 'MobileCanvas' })
+    host.mobileRequest.mockClear()
+    const writes = () => host.mobileRequest.mock.calls.map(([r]) => r).filter(r => /^(apply|cancel|persist|prepare)_/.test(r.kind))
+    await button('Retry original content').trigger('click'); await flushPromises()
+    if (variant === 'at limit') {
+      expect(writes()).toEqual([{ kind: 'apply_image', operation_id: id }])
+      expect(canvas.props('modelValue')).toBe(original.content_after)
+      expect(canvas.emitted('update:modelValue')).toHaveLength(1)
+      expect(canvas.props('readOnly')).toBe(false)
+    } else {
+      expect(writes()).toEqual([])
+      expect(wrapper!.text()).not.toContain('Image imported')
+      expect(wrapper!.text()).toContain('MOBILE_IMAGE_NOT_CONFIRMED')
+      expect(canvas.props('readOnly')).toBe(true)
+      if (committed) {
+        expect(wrapper!.text()).not.toContain('Retry original content')
+        expect(wrapper!.text()).not.toContain('Cancel original intent')
+        await switchCanvasLanguage('zh-CN')
+        expect(wrapper!.text()).not.toContain('图片已导入')
+        await switchCanvasLanguage('en')
+        await button('Check original result').trigger('click'); await flushPromises()
+        expect(writes()).toEqual([])
+      } else {
+        await button('Cancel original intent').trigger('click'); await flushPromises()
+        expect(writes()).toEqual([{ kind: 'cancel_image', operation_id: id }])
+        expect(canvas.props('readOnly')).toBe(false)
+      }
+      expect(canvas.props('modelValue')).toBe(before.content)
+      expect(canvas.emitted('update:modelValue')).toBeUndefined()
+      expect(draft).toEqual(before)
+    }
+    expect(doc.content).toBe(before.content)
+  },
+)
+
 it('applies one reviewed Canvas image after reopening with no unfinished fields', async () => {
   doc.path = draft.path = 'board.canvas'
   doc.content = draft.content = '{"nodes":[],"edges":[]}'

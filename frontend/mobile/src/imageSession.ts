@@ -1,4 +1,5 @@
 import { reactive } from 'vue'
+import { validateCanvasContent } from '../../src/services/workspaceDocuments'
 import { mobileRequest } from './native'
 import { errorCode, type createNoteSession } from './noteSession'
 import type { Draft, DraftView, ImageIntent, NativeRequest } from './types'
@@ -54,7 +55,12 @@ function matchesCanvasInsertion(intent: ImageIntent, point?: { x: number; y: num
 }
 
 function requireInsertion(intent: ImageIntent) {
-  if (/\.canvas$/i.test(intent.path) && !matchesCanvasInsertion(intent)) throw Error(invalidReceipt)
+  if (!/\.canvas$/i.test(intent.path)) return
+  // Check the editor's document limits before applying an otherwise exact
+  // insertion. A prepared operation must still be available for cancellation.
+  try { validateCanvasContent(intent.content_after) }
+  catch { throw Error(invalidReceipt) }
+  if (!matchesCanvasInsertion(intent)) throw Error(invalidReceipt)
 }
 
 function matchesSelection(intent: ImageIntent, selected: SelectedImage) {

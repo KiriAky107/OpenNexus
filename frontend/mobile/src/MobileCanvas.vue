@@ -608,7 +608,16 @@ defineExpose({ undo, redo, cancel, canInsertImage, source: () => model?.source ?
     return false
   },
   imagePosition() { if (!gestures || props.readOnly || !canInsertImage()) return null; cancel(); const point = gestures.world({ x: dimensions.value.width / 2 - 100, y: dimensions.value.height / 2 - 80 }); return { x: Math.round(point.x), y: Math.round(point.y) } },
-  acceptImage(before: string, after: string) { if (!model || !canInsertImage() || model.source !== before) return false; try { cancel(); model.acceptSource(after); notify(); return true } catch { return false } },
+  acceptImage(before: string, after: string) {
+    if (!model || !canInsertImage() || model.source !== before || props.modelValue !== before) return false
+    // A rejected result must leave the active preview and undo history intact.
+    try {
+      if (!model.acceptSource(after)) return false
+    } catch { return false }
+    cancel()
+    notify()
+    return true
+  },
 })
 </script>
 
