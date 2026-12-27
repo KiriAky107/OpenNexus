@@ -986,6 +986,7 @@ it.each(['confirmed', 'lost apply', 'lost draft', 'disk full'])(
       expect(doc.content).toBe(committed ? clicked : original)
       expect(draft).toMatchObject({ saved_generation: committed ? 1 : 0, content: original })
       expect(canvas.props('modelValue')).toBe(original)
+      expect(wrapper!.text().includes('The last Save stopped before writing the file.')).toBe(!committed)
       if (outcome === 'lost apply') {
         expect(wrapper!.text()).toContain('original-native-save')
         await button('Check original result').trigger('click')
@@ -994,6 +995,58 @@ it.each(['confirmed', 'lost apply', 'lost draft', 'disk full'])(
         expect(canvas.props('modelValue')).toBe(original)
       }
     } finally { release() }
+  },
+)
+
+it.each(['DISK_FULL', 'MOBILE_HOST_INTERRUPTED'])(
+  'keeps a stopped Canvas Save visible when a later draft succeeds (%s)', async code => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = draft.content = board('original')
+    doc.hash = draft.base_hash = await contentHash(doc.content)
+    const app = await start()
+    await openBoard()
+    const field = await selectBoardText()
+    const writes: MobileRequest[] = []
+    host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+      if (r.kind === 'persist_draft' || r.kind.endsWith('_save')) writes.push(r)
+      if (r.kind === 'persist_draft' && writes.length === 1) {
+        if (code === 'MOBILE_HOST_INTERRUPTED') await api(r)
+        throw Error(code)
+      }
+      return api(r)
+    })
+    const stopped = 'The last Save stopped before writing the file.'
+    await field.setValue('first')
+    await button('Save').trigger('click'); await flushPromises()
+    expect(app.text()).toContain(stopped)
+    expect(app.text()).toContain(code)
+    expect(app.text()).not.toContain('Check the original operation first')
+    expect(app.text()).toContain(code === 'DISK_FULL' ? 'Storage is full' : 'Could not confirm the draft on this device.')
+    await button('Keep draft again').trigger('click'); await flushPromises()
+    expect(app.text()).not.toContain(code)
+    expect(app.text()).toContain(stopped)
+    await field.setValue('current')
+    const hidden = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    try { document.dispatchEvent(new Event('visibilitychange')); await flushPromises() }
+    finally { hidden.mockRestore() }
+    expect(app.text()).toContain('Draft kept on this device')
+    expect(app.text()).toContain(stopped)
+    expect(doc.content).toBe(board('original'))
+    expect(draft.saved_generation).toBe(0)
+    expect(JSON.parse(draft.content).nodes[0].text).toBe('current')
+    expect(writes.map(r => r.kind)).toEqual(['persist_draft', 'persist_draft', 'persist_draft'])
+    await switchCanvasLanguage('zh-CN')
+    expect(app.text()).toContain('上次保存未写入文件')
+    await switchCanvasLanguage('en')
+    await button('Save').trigger('click')
+    await vi.waitFor(() => expect(draft.saved_generation).toBe(2))
+    await vi.waitFor(() => expect(app.get('.save-status').text()).toBe('Saved'))
+    expect(app.text()).not.toContain(stopped)
+    expect(doc.content).toBe(draft.content)
+    expect(writes.filter(r => r.kind.endsWith('_save'))).toEqual([
+      { kind: 'prepare_save', draft_id: 'draft-a', edit_session: 'lease-a', generation: 2 },
+      { kind: 'apply_save', operation_id: 'original-native-save' },
+    ])
   },
 )
 

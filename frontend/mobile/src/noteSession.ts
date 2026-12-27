@@ -154,6 +154,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   const state = reactive({
     view: null as DraftView | null, content: '', generation: 0, persistedGeneration: 0, savedGeneration: 0,
     loading: false, saving: false, checkingSave: false, persisting: false, composing: false, error: '',
+    errorFromDraft: false, saveStoppedBeforeWrite: false,
     savedVersionChanged: false, pendingSave: null as SaveIntent | null, firstSaveConflict: false, saveReviewNeedsCheck: false, unknownSave: false, saveRefreshError: null as SaveRefreshFailure | null,
   })
   // A new checkout owns a fresh editor even if the host reuses its draft keys.
@@ -167,9 +168,6 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   }
   let navigation = 0, disposed = false
   let feedback = 0
-  // A queued write can start after an earlier write reported its failure.
-  // Only draft failures may be superseded without owning the original feedback.
-  let draftFailureFeedback = -1
   // Keep the clicked version until a lost prepare response is reconciled, even after later edits.
   let unconfirmedPrepare: SavePayload | null = null
   // A commit receipt confirms the click. Keep it across failed status reads
@@ -250,8 +248,8 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
     }
   }
-  function clearError() { state.error = ''; feedback++ }
-  function reportError(code: string) { state.error = code; feedback++ }
+  function clearError() { reportError('') }
+  function reportError(code: string) { state.errorFromDraft = false; state.error = code; feedback++ }
   function recordSaveConflict(code: string) {
     // A successful draft write cannot resolve a collision at the file path.
     if (code === 'REVISION_CONFLICT' && state.view?.draft.file_id === null && state.savedGeneration === 0) {
@@ -264,6 +262,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     const view = { ...response, draft: { ...response.draft }, pending_save: response.pending_save && { ...response.pending_save } }
     resetCopyPaths()
     epoch.value++
+    state.saveStoppedBeforeWrite = false
     state.firstSaveConflict = false
     resetSaveReceipt()
     unconfirmedPrepare = null
@@ -329,13 +328,14 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       } else await checkPersistedBase(c, draft, result)
       if (current(c)) {
         if (c.generation >= state.persistedGeneration) rememberDraft(c.generation, c.content)
-        if (state.error && (feedback === owner || feedback === draftFailureFeedback)) clearError()
+        // A later draft receipt can clear a draft error, but cannot finish a stopped Save.
+        if (state.error && (feedback === owner || state.errorFromDraft)) clearError()
       }
     } catch (error) {
       checkSaveOwnership(c, error)
-      if (current(c) && (feedback === owner || feedback === draftFailureFeedback || !state.error)) {
+      if (current(c) && (feedback === owner || state.errorFromDraft || !state.error)) {
         reportError(errorCode(error))
-        draftFailureFeedback = feedback
+        state.errorFromDraft = true
       }
       throw error
     } finally { if (current(c)) state.persisting = false }
@@ -778,7 +778,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     if (!c || saveBusy() || state.saveRefreshError) return
     if (state.pendingSave || state.unknownSave) throw new Error('PENDING_SAVE_REQUIRES_REVIEW')
     if (unavailableSaveTarget() || (state.generation === state.savedGeneration && state.view?.draft.file_id)) return
-    stopTimer(); state.saving = true; clearError()
+    stopTimer(); state.saving = true; state.saveStoppedBeforeWrite = false; clearError()
     const owner = feedback
     // Reserve both queue positions before yielding. Share an in-flight write
     // for the clicked edit, never a no-op flush of an already kept draft.
@@ -813,7 +813,8 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         confirmSave(frozen); state.pendingSave = null; state.unknownSave = false
         await refreshAfterSave(c, 'committed')
       } catch (error) {
-        if (current(c) && phase !== 'persist') {
+        if (current(c) && phase === 'persist') state.saveStoppedBeforeWrite = true
+        else if (current(c)) {
           const code = errorCode(error)
           if (feedback === owner || !state.error) reportError(code)
           state.unknownSave = !knownRejection.has(code)
@@ -950,6 +951,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     unwrittenSaveId = null
     unconfirmedPrepare = null
     state.firstSaveConflict = false
+    state.saveStoppedBeforeWrite = false
     navigation++; epoch.value++; state.loading = false; state.view = null; state.content = ''; persistedContent = ''; clearError()
   }
   function reviewDiscard() {

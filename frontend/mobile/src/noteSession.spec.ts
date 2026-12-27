@@ -200,6 +200,40 @@ describe('mobile editor persistence and request ownership', () => {
     expect(rpc.mock.calls.map(([r]) => r.kind)).toEqual(['open_draft', 'persist_draft', 'prepare_save', 'apply_save'])
   })
 
+  it.each(['close', 'reopen'])('scopes a stopped Save to its checkout through later feedback and %s', async action => {
+    const a = view(), gate = deferred<Draft>()
+    let retry = false
+    const { s } = session(async r => {
+      if (r.kind === 'open_draft') return a
+      if (r.kind === 'persist_draft') {
+        if (!retry) return gate.promise
+        return { ...a.draft, content: r.content, generation: r.generation }
+      }
+      throw Error('Unexpected request')
+    })
+    await s.openDraft('a')
+    s.edit('clicked')
+    const saving = s.save()
+    await tick()
+    s.edit('latest')
+    const queued = s.flush()
+    s.reportError('CANVAS_EDITOR_CONTENT_CHANGED')
+    retry = true
+    gate.reject(Error('DISK_FULL'))
+    await expect(saving).rejects.toThrow('DISK_FULL')
+    await queued
+    expect(s.state).toMatchObject({ content: 'latest', error: 'CANVAS_EDITOR_CONTENT_CHANGED',
+      saveStoppedBeforeWrite: true, savedGeneration: 0, persistedGeneration: 3 })
+    s.clearError()
+    expect(s.state.saveStoppedBeforeWrite).toBe(true)
+    if (action === 'close') await s.close()
+    else {
+      a.draft = { ...a.draft, content: 'latest', generation: 3 }
+      await s.openDraft('a')
+    }
+    expect(s.state.saveStoppedBeforeWrite).toBe(false)
+  })
+
   it('clears a recovered draft error but cannot clear newer feedback with an older acknowledgement', async () => {
     const a = view(), acknowledgement = deferred<Draft>(); let failing = true, delayed = false
     const { s } = session(async request => {
