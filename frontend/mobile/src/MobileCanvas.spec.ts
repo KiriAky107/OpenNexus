@@ -664,6 +664,62 @@ it.each(['locked', 'hidden', 'locked while composing', 'hidden while composing']
   },
 )
 
+it.each(['change', 'blur', 'compositionend'])(
+  'settles a pending Canvas reference once on %s and ignores obsolete events', async first => {
+    const wrapper = setup()
+    try {
+      await button(wrapper, 'Note / image').trigger('click')
+      const input = () => wrapper.get<HTMLInputElement>('.canvas-dialog input')
+      const old = input()
+      await old.setValue('first.md')
+      await old.trigger('compositionstart')
+      await old.trigger('compositionstart')
+      expect(wrapper.emitted('compositionStart')).toHaveLength(1)
+      old.element.value = '新文件.md'
+      await old.trigger('input')
+      await wrapper.get('.canvas-dialog form').trigger('submit')
+      expect(wrapper.vm.source()).toBe(original)
+      await old.trigger(first)
+      expect(wrapper.emitted('compositionEnd')).toHaveLength(1)
+      const confirmed = first === 'blur' ? 'first.md' : '新文件.md'
+      expect(input().element.value).toBe(confirmed)
+      for (const event of ['change', 'compositionend', 'blur']) await old.trigger(event)
+      expect(wrapper.emitted('compositionEnd')).toHaveLength(1)
+      const current = input()
+      await current.trigger('compositionstart')
+      current.element.value = '再编辑.md'
+      await current.trigger('input')
+      if (first !== 'compositionend') {
+        old.element.value = 'late.md'
+        for (const event of ['compositionend', 'change', 'input', 'blur']) await old.trigger(event)
+      }
+      expect(wrapper.emitted('compositionEnd')).toHaveLength(1)
+      expect(wrapper.get('.canvas-dialog button[type="button"]').attributes('disabled')).toBeDefined()
+      await current.trigger('compositionend')
+      expect(wrapper.emitted('compositionEnd')).toHaveLength(2)
+      expect(wrapper.vm.source()).toBe(original)
+      await wrapper.get('.canvas-dialog form').trigger('submit')
+      expect(JSON.parse(wrapper.vm.source()).nodes.at(-1).file).toBe('再编辑.md')
+    } finally { wrapper.unmount() }
+  },
+)
+
+it('ignores unmatched Canvas reference composition events without losing the confirmed path', async () => {
+  const wrapper = setup()
+  try {
+    await button(wrapper, 'Note / image').trigger('click')
+    const input = wrapper.get<HTMLInputElement>('.canvas-dialog input')
+    await input.setValue('confirmed.md')
+    input.element.value = 'preview.md'
+    input.element.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true }))
+    await input.trigger('compositionend')
+    expect(input.element.value).toBe('confirmed.md')
+    expect(wrapper.emitted('compositionEnd')).toBeUndefined()
+    await wrapper.get('.canvas-dialog form').trigger('submit')
+    expect(JSON.parse(wrapper.vm.source()).nodes.at(-1).file).toBe('confirmed.md')
+  } finally { wrapper.unmount() }
+})
+
 it('clears an invalid Canvas reference warning only on explicit cancellation', async () => {
   const wrapper = setup()
   try {

@@ -406,9 +406,19 @@ function addReference(type: 'file' | 'link') {
 }
 // Stop events from a detached form before v-model or the composition handlers see them.
 function guardReferenceEvent(event: Event) {
-  if (!disposed && !props.readOnly && addType.value && event.currentTarget === referenceForm.value) return
+  if (!disposed && !props.readOnly && addType.value && event.currentTarget === referenceForm.value) {
+    if (composing.value || !(event instanceof InputEvent) || !event.isComposing) return
+    // An orphaned preview must not reach v-model as an ordinary edit.
+    if (event.target instanceof HTMLInputElement) event.target.value = addValue.value
+  }
   event.preventDefault()
   event.stopImmediatePropagation()
+}
+function settleReferenceInput() {
+  // Vue commits v-model on change when compositionend is missing. Blur
+  // alone leaves the last confirmed value intact. Retire either control
+  // so a delayed compositionend cannot finish the next edit.
+  if (composing.value) interruptReference()
 }
 function interruptReference() {
   if (!addType.value) return
@@ -707,11 +717,13 @@ defineExpose({ undo, redo, cancel, canInsertImage, source: () => model?.source ?
       </CanvasInspector>
       <div v-if="addType" class="canvas-dialog" role="dialog" aria-modal="true" :aria-label="addType === 'file' ? copy.file : copy.link">
         <form :key="referenceSequence" ref="referenceForm" @submit.prevent="confirmReference"
-          @input.capture="guardReferenceEvent" @change.capture="guardReferenceEvent"
+          @input.capture="guardReferenceEvent" @change.capture="guardReferenceEvent" @blur.capture="guardReferenceEvent"
           @compositionstart.capture="guardReferenceEvent" @compositionend.capture="guardReferenceEvent"
           @click.capture="guardReferenceEvent" @submit.capture="guardReferenceEvent">
           <label>{{ addType === 'file' ? copy.fileValue : copy.urlValue }}
-            <input v-model="addValue" autofocus :disabled="readOnly" @compositionstart="startComposition" @compositionend="finishComposition" />
+            <input v-model="addValue" autofocus :disabled="readOnly"
+              @compositionstart="!composing && startComposition()" @compositionend="composing && finishComposition()"
+              @change="settleReferenceInput" @blur="settleReferenceInput" />
           </label>
           <p v-if="addType === 'file'">{{ copy.fileHelp }}</p>
           <p v-if="localError" role="alert">{{ feedback }}</p>

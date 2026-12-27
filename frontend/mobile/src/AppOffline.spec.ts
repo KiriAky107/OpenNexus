@@ -829,6 +829,46 @@ it.each(['edited', 'unchanged'])('saves only the confirmed Canvas behind a suspe
   } finally { visibility.mockRestore() }
 })
 
+it.each(['change', 'blur'])('resumes Canvas draft writes after a URL reference %s without compositionend', async event => {
+  doc.path = draft.path = 'board.canvas'
+  doc.content = draft.content = board('original')
+  await start(); await openBoard()
+  const field = await selectBoardText()
+  const canvas = wrapper!.getComponent({ name: 'MobileCanvas' })
+  host.mobileRequest.mockClear()
+  const writes = () => host.mobileRequest.mock.calls.map(([r]) => r).filter(r => /^(persist|prepare|apply|discard)_/.test(r.kind))
+  const receipt = (generation: number, content: string) => ({
+    kind: 'persist_draft', draft_id: 'draft-a', edit_session: 'lease-a', generation, content,
+  })
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    await field.setValue('confirmed')
+    const accepted = canvas.props('modelValue')
+    await button('URL').trigger('click')
+    const old = wrapper!.get<HTMLInputElement>('.canvas-dialog input')
+    const url = 'https://example.org/start'
+    await old.setValue(url)
+    await old.trigger('compositionstart')
+    old.element.value = url + '/new'
+    await old.trigger('input')
+    await vi.advanceTimersByTimeAsync(350)
+    expect(writes()).toEqual([])
+    await old.trigger(event)
+    await vi.advanceTimersByTimeAsync(350)
+    expect(writes()).toEqual([receipt(1, accepted)])
+    expect(draft.content).toBe(accepted)
+    const expected = event === 'change' ? url + '/new' : url
+    expect(wrapper!.get<HTMLInputElement>('.canvas-dialog input').element.value).toBe(expected)
+    expect(canvas.props('modelValue')).toBe(accepted)
+    await wrapper!.get('.canvas-dialog form').trigger('submit')
+    const added = canvas.props('modelValue')
+    expect(JSON.parse(added).nodes.at(-1)).toMatchObject({ type: 'link', url: expected })
+    await vi.advanceTimersByTimeAsync(350)
+    expect(writes()).toEqual([receipt(1, accepted), receipt(2, added)])
+    expect(doc.content).toBe(board('original'))
+  } finally { vi.useRealTimers() }
+})
+
 it('retains confirmed input and undo after a failed repeated Canvas switch', async () => {
   const { switchToOther, finish } = await startBoardSwitch(null)
   const field = await selectBoardText()
