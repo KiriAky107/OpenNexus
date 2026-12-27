@@ -572,6 +572,12 @@ function applyRepair() {
 function visibility() {
   if (document.visibilityState !== 'hidden') return
   interruptRepair()
+  if (composingControls.size) {
+    // Block late IME events before the DOM updates. Keep confirmed values
+    // and invalid fields, but never persist an unfinished composition.
+    retireProperties()
+    cancelPropertyCompositions()
+  }
   cancel()
   closeToolbar()
 }
@@ -611,7 +617,7 @@ watch(host, (element, _, onCleanup) => {
   onCleanup(() => observer.disconnect())
 }, { flush: 'post' })
 onMounted(() => {
-  // End an interrupted repair before App flushes the last confirmed text.
+  // End interrupted compositions before App flushes the last confirmed text.
   document.addEventListener('visibilitychange', visibility, true)
   window.addEventListener('pointerdown', toolbarOutside)
 })

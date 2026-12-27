@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { mount } from '@vue/test-utils'
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import MobileCanvas from './MobileCanvas.vue'
 
 const document = {
@@ -302,6 +302,48 @@ it('retains an independent label edit while node content is composing', async ()
     wrapper.vm.undo()
     expect(wrapper.vm.source()).toBe(source)
   } finally { wrapper.unmount() }
+})
+
+it.each(['content', 'label', 'neither'])('keeps suspended Canvas fields when %s finished before hiding', async finished => {
+  const { wrapper, open, field, node } = multilineCanvas('text')
+  const page = globalThis.document
+  const visibility = vi.spyOn(page, 'visibilityState', 'get').mockReturnValue('visible')
+  try {
+    await open()
+    const content = field()
+    const label = wrapper.get<HTMLInputElement>('input[aria-label="Label"]')
+    const width = () => wrapper.get<HTMLInputElement>('input[aria-label="width"]')
+    await width().setValue('')
+    await content.trigger('compositionstart')
+    await content.setValue('正文')
+    await content.trigger('blur')
+    await label.trigger('compositionstart')
+    await label.setValue('标签')
+    if (finished === 'content') await content.trigger('compositionend')
+    if (finished === 'label') await label.trigger('compositionend')
+    const expected = { ...node, text: finished === 'content' ? '正文' : multiline, label: finished === 'label' ? '标签' : undefined }
+    expect(wrapper.emitted('compositionEnd')).toBeUndefined()
+    visibility.mockReturnValue('hidden')
+    page.dispatchEvent(new Event('visibilitychange'))
+    page.dispatchEvent(new Event('visibilitychange'))
+    await wrapper.vm.$nextTick()
+    visibility.mockReturnValue('visible')
+    await wrapper.setProps({ language: 'zh-CN' })
+    await wrapper.setProps({ language: 'en' })
+    for (const stale of [content, label]) {
+      await stale.trigger('compositionend')
+      await stale.setValue('late')
+    }
+    expect(wrapper.emitted('compositionEnd')).toHaveLength(1)
+    expect(JSON.parse(wrapper.vm.source()).nodes[0]).toEqual(expected)
+    expect(width().element.value).toBe('')
+    expect(wrapper.vm.canInsertImage()).toBe(false)
+    await width().setValue('270')
+    expect(wrapper.vm.canInsertImage()).toBe(true)
+    expect(JSON.parse(wrapper.vm.source()).nodes[0]).toEqual({ ...expected, width: 270 })
+    wrapper.vm.undo()
+    expect(JSON.parse(wrapper.vm.source()).nodes[0]).toEqual(expected)
+  } finally { visibility.mockRestore(); wrapper.unmount() }
 })
 
 it('drops pending previews across a lock without losing committed or invalid fields', async () => {

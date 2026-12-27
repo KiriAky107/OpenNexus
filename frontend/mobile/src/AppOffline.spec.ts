@@ -709,6 +709,84 @@ it.each(['confirmed', 'no edit', 'storage full'])('flushes only confirmed Canvas
   } finally { visibility.mockRestore() }
 })
 
+it.each(['node', 'edge', 'two fields', 'no edit', 'storage full'])(
+  'persists only confirmed suspended Canvas properties and accepts the next edit (%s)', async mode => {
+    doc.path = draft.path = 'board.canvas'
+    const original = JSON.parse(board('original'))
+    const edge = mode === 'edge'
+    if (edge) {
+      original.nodes.push({ ...original.nodes[0], id: 'b', x: 210 })
+      original.edges.push({ id: 'ab', fromNode: 'a', toNode: 'b', label: 'original', vendor: true })
+    }
+    doc.content = draft.content = JSON.stringify(original)
+    const before = clone(draft)
+    await start(); await openBoard()
+    await selectBoardText()
+    if (edge) await wrapper!.findAll('.canvas-node-list button').find(item => item.text() === 'original' && !item.attributes('data-list-node-id'))!.trigger('click')
+    const control = () => wrapper!.get<HTMLInputElement | HTMLTextAreaElement>(
+      edge ? 'input[aria-label="Connection label"]' : '.canvas-properties textarea',
+    )
+    const old = control()
+    const canvas = wrapper!.getComponent({ name: 'MobileCanvas' })
+    host.mobileRequest.mockClear()
+    const writes = () => host.mobileRequest.mock.calls.map(([r]) => r).filter(r => /^(persist|prepare|apply|discard)_/.test(r.kind))
+    const generation = mode === 'no edit' ? 0 : 1
+    if (generation) await old.setValue('confirmed')
+    const accepted = canvas.props('modelValue')
+    await old.trigger('compositionstart')
+    await old.setValue('未确认')
+    await old.trigger('blur')
+    if (mode === 'two fields') {
+      const label = wrapper!.get('input[aria-label="Label"]')
+      await label.trigger('compositionstart')
+      await label.setValue('未确认标签')
+    }
+    expect(canvas.emitted('compositionEnd')).toBeUndefined()
+    if (mode === 'storage full') host.mobileRequest.mockRejectedValueOnce(Error('QUOTA_EXCEEDED'))
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    try {
+      document.dispatchEvent(new Event('visibilitychange'))
+      old.element.value = 'late'
+      for (const type of ['compositionend', 'input']) old.element.dispatchEvent(new Event(type, { bubbles: true }))
+      await flushPromises()
+      const receipt = (generation: number, content: string) => ({
+        kind: 'persist_draft', draft_id: before.id, edit_session: before.edit_session, generation, content,
+      })
+      const expected = generation ? [receipt(generation, accepted)] : []
+      expect(writes()).toEqual(expected)
+      expect(canvas.props('modelValue')).toBe(accepted)
+      expect(canvas.emitted('compositionEnd')).toHaveLength(1)
+      visibility.mockReturnValue('visible')
+      document.dispatchEvent(new Event('visibilitychange'))
+      await flushPromises()
+      if (mode === 'storage full') {
+        expect(draft).toEqual(before)
+        expect(writes()).toEqual(expected)
+        await button('Keep draft again').trigger('click'); await flushPromises()
+        expected.push(receipt(generation, accepted))
+      }
+      expect(draft.content).toBe(accepted)
+      const current = control()
+      expect(current.element.value).toBe(generation ? 'confirmed' : 'original')
+      await current.trigger('compositionstart')
+      await current.setValue('新内容')
+      await old.trigger('compositionend')
+      expect(canvas.props('modelValue')).toBe(accepted)
+      await current.trigger('compositionend')
+      const result = canvas.props('modelValue')
+      if (edge) original.edges[0].label = '新内容'
+      else original.nodes[0].text = '新内容'
+      expect(JSON.parse(result)).toEqual(original)
+      visibility.mockReturnValue('hidden')
+      document.dispatchEvent(new Event('visibilitychange'))
+      await flushPromises()
+      expect(writes()).toEqual([...expected, receipt(generation + 1, result)])
+      expect(draft.content).toBe(result)
+      expect(doc.content).toBe(before.content)
+    } finally { visibility.mockRestore() }
+  },
+)
+
 it('retains confirmed input and undo after a failed repeated Canvas switch', async () => {
   const { switchToOther, finish } = await startBoardSwitch(null)
   const field = await selectBoardText()
