@@ -125,6 +125,81 @@ describe('mobile editor persistence and request ownership', () => {
     expect(s.state.view?.draft.id).toBe('b')
   })
 
+  for (const order of ['flush first', 'save first']) {
+    it.each(['disk full', 'lost receipt', 'wrong lease'])(
+      'stops overlapping Save and flush on a failed draft receipt (' + order + ', %s)', async failure => {
+        const a = view(), gate = deferred<Draft>()
+        const { s, rpc } = session(async r => {
+          if (r.kind === 'open_draft') return a
+          if (r.kind === 'persist_draft') return gate.promise
+          throw Error('Unexpected request')
+        })
+        await s.openDraft('a')
+        s.edit('clicked')
+        const first = order === 'flush first' ? s.flush() : s.save()
+        await tick()
+        const second = order === 'flush first' ? s.save() : s.flush()
+        const code = failure === 'disk full' ? 'DISK_FULL'
+          : failure === 'lost receipt' ? 'MOBILE_HOST_INTERRUPTED' : 'MOBILE_EDITOR_CONTENT_CHANGED'
+        const rejected = Promise.all([first, second].map(p => expect(p).rejects.toThrow(code)))
+        if (failure === 'wrong lease') gate.resolve({ ...a.draft, content: 'clicked', generation: 2, edit_session: 'foreign' })
+        else gate.reject(Error(code))
+        await rejected
+        expect(rpc.mock.calls.map(([r]) => r.kind)).toEqual(['open_draft', 'persist_draft'])
+        expect(s.state).toMatchObject({ content: 'clicked', error: code, saving: false, persistedGeneration: 1,
+          savedGeneration: 0, unknownSave: false, pendingSave: null })
+      },
+    )
+  }
+
+  it.each(['already kept', 'older generation'])('requires a fresh Save receipt after a different flush (%s)', async mode => {
+    const a = view()
+    const { s, rpc } = session(async r => {
+      if (r.kind === 'open_draft') return a
+      if (r.kind === 'persist_draft') {
+        if (r.content === 'older') return { ...a.draft, content: r.content, generation: r.generation }
+        throw Error('DRAFT_SESSION_CHANGED')
+      }
+      throw Error('Unexpected request')
+    })
+    await s.openDraft('a')
+    if (mode === 'older generation') s.edit('older')
+    const writing = s.flush()
+    if (mode === 'older generation') s.edit('clicked')
+    const saving = s.save()
+    await writing
+    await expect(saving).rejects.toThrow('DRAFT_SESSION_CHANGED')
+    const edits = rpc.mock.calls.flatMap(([r]) => r.kind === 'persist_draft' ? [r.content] : [])
+    expect(edits).toEqual(mode === 'already kept' ? ['base'] : ['older', 'clicked'])
+    expect(rpc.mock.calls.some(([r]) => r.kind === 'prepare_save')).toBe(false)
+  })
+
+  it('keeps draft confirmation separate from a lost Save response during a shared write', async () => {
+    const a = view(), gate = deferred<Draft>(), apply = deferred<SaveIntent>()
+    const frozen = intent(a.draft, 'clicked')
+    const { s, rpc } = session(async r => {
+      if (r.kind === 'open_draft') return a
+      if (r.kind === 'persist_draft') return gate.promise
+      if (r.kind === 'prepare_save') return frozen
+      if (r.kind === 'apply_save') return apply.promise
+      throw Error('Unexpected request')
+    })
+    await s.openDraft('a')
+    s.edit('clicked')
+    const initial = s.flush(), save = s.save()
+    let complete = false
+    const following = s.flush().then(() => { complete = true })
+    gate.resolve({ ...a.draft, generation: 2, content: 'clicked' })
+    await initial; await tick()
+    expect(complete).toBe(false)
+    expect(s.state.pendingSave).toEqual(frozen)
+    apply.reject(Error('MOBILE_HOST_INTERRUPTED'))
+    await expect(save).rejects.toThrow('MOBILE_HOST_INTERRUPTED')
+    await following
+    expect(s.state).toMatchObject({ unknownSave: true, pendingSave: frozen, persistedGeneration: 2, savedGeneration: 0 })
+    expect(rpc.mock.calls.map(([r]) => r.kind)).toEqual(['open_draft', 'persist_draft', 'prepare_save', 'apply_save'])
+  })
+
   it('clears a recovered draft error but cannot clear newer feedback with an older acknowledgement', async () => {
     const a = view(), acknowledgement = deferred<Draft>(); let failing = true, delayed = false
     const { s } = session(async request => {

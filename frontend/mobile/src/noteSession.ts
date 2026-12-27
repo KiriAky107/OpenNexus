@@ -350,25 +350,36 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     state.content = content; state.generation++; clearError(); schedule()
   }
   let pendingFlush: { capture: Capture; result: Promise<void>; tail: Promise<unknown> } | undefined
+  function matchingFlush(c: Capture) {
+    const pending = pendingFlush
+    if (pending && pending.tail === tail && current(pending.capture)
+      && pending.capture.path === c.path && pending.capture.generation === c.generation
+      && pending.capture.content === c.content) return pending
+  }
+  async function trackFlush(capture: Capture, result: Promise<void>, completion = result) {
+    const pending = { capture, result, tail }
+    pendingFlush = pending
+    try { await completion }
+    finally { if (pendingFlush === pending) pendingFlush = undefined }
+  }
   async function flush() {
     stopTimer()
     if (state.composing) throw new Error('INPUT_COMPOSITION_ACTIVE')
     const c = capture()
     if (!c) return
-    // Overlapping background and navigation flushes must observe the same
-    // failure. A second queued attempt could restore an edit already undone.
-    const pending = pendingFlush
-    if (pending && pending.tail === tail && current(pending.capture)
-      && pending.capture.path === c.path && pending.capture.generation === c.generation
-      && pending.capture.content === c.content) return pending.result
+    const pending = matchingFlush(c)
+    if (pending) {
+      // Stay behind any Save already queued, but report only the draft receipt.
+      await pending.tail
+      if (!current(c)) throw Error('DRAFT_SESSION_CHANGED')
+      return pending.result
+    }
     const owner = feedback
     const result = enqueue(async () => {
       if (current(c) && c.generation <= state.persistedGeneration) return
       await persist(c, owner)
     })
-    pendingFlush = { capture: c, result, tail }
-    try { await result }
-    finally { if (pendingFlush?.result === result) pendingFlush = undefined }
+    return trackFlush(c, result)
   }
   async function verifyListedFile(response: DraftView, listed: ListedSave) {
     const draft = { ...response.draft }, doc = response.current && { ...response.current }
@@ -769,10 +780,14 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     if (unavailableSaveTarget() || (state.generation === state.savedGeneration && state.view?.draft.file_id)) return
     stopTimer(); state.saving = true; clearError()
     const owner = feedback
-    return enqueue(async () => {
+    // Reserve both queue positions before yielding. Share an in-flight write
+    // for the clicked edit, never a no-op flush of an already kept draft.
+    const pending = c.generation > state.persistedGeneration ? matchingFlush(c) : undefined
+    const writing = pending?.result ?? enqueue(() => persist(c, owner))
+    const saving = enqueue(async () => {
       let phase: 'persist' | 'prepare' | 'apply' = 'persist'
       try {
-        await persist(c, owner)
+        await writing
         const draft = state.view?.draft
         if (!draft || !current(c)) throw new Error('DRAFT_SESSION_CHANGED')
         const frozen = { draft_id: c.id, file_id: draft.file_id, path: c.path, expected: draft.base_hash,
@@ -811,6 +826,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         throw error
       } finally { if (current(c)) state.saving = false }
     })
+    return trackFlush(c, writing, saving)
   }
   async function checkResult() {
     const c = capture(); if (!c || saveBusy()) return

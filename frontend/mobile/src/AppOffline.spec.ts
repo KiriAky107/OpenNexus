@@ -933,6 +933,70 @@ it.each(['disk full', 'lost receipt', 'late success'])(
   },
 )
 
+it.each(['confirmed', 'lost apply', 'lost draft', 'disk full'])(
+  'freezes a Canvas Save during background persistence and keeps the later undo (%s)', async outcome => {
+    doc.path = draft.path = 'board.canvas'
+    const original = board('original')
+    doc.content = draft.content = original
+    doc.hash = draft.base_hash = await contentHash(original)
+    await start(); await openBoard()
+    const canvas = wrapper!.getComponent({ name: 'MobileCanvas' })
+    const writes: MobileRequest[] = []
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+      if (r.kind === 'persist_draft' || r.kind.endsWith('_save')) writes.push(r)
+      if (r.kind === 'persist_draft' && writes.length === 1) {
+        await gate
+        if (outcome === 'disk full') throw Error('DISK_FULL')
+        if (outcome === 'lost draft') { await api(r); throw Error('MOBILE_HOST_INTERRUPTED') }
+      }
+      if (r.kind === 'apply_save' && outcome === 'lost apply') {
+        await api(r)
+        throw Error('MOBILE_HOST_INTERRUPTED')
+      }
+      return api(r)
+    })
+    const suspend = () => {
+      const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+      try { document.dispatchEvent(new Event('visibilitychange')) } finally { visibility.mockRestore() }
+    }
+    try {
+      await (await selectBoardText()).setValue('clicked')
+      const clicked = canvas.props('modelValue')
+      suspend(); await flushPromises()
+      await button('Save').trigger('click')
+      await button('Undo').trigger('click')
+      expect(canvas.props('modelValue')).toBe(original)
+      suspend(); await flushPromises()
+      expect(writes).toHaveLength(1)
+      release()
+      await vi.waitFor(() => expect(draft.generation).toBe(2))
+      await flushPromises()
+      const owner = { draft_id: 'draft-a', edit_session: 'lease-a' }
+      const committed = outcome === 'confirmed' || outcome === 'lost apply'
+      expect(writes).toEqual([
+        { kind: 'persist_draft', ...owner, generation: 1, content: clicked },
+        ...(committed ? [
+          { kind: 'prepare_save', ...owner, generation: 1 },
+          { kind: 'apply_save', operation_id: 'original-native-save' },
+        ] : []),
+        { kind: 'persist_draft', ...owner, generation: 2, content: original },
+      ])
+      expect(doc.content).toBe(committed ? clicked : original)
+      expect(draft).toMatchObject({ saved_generation: committed ? 1 : 0, content: original })
+      expect(canvas.props('modelValue')).toBe(original)
+      if (outcome === 'lost apply') {
+        expect(wrapper!.text()).toContain('original-native-save')
+        await button('Check original result').trigger('click')
+        await vi.waitFor(() => expect(wrapper!.text()).not.toContain('Check original result'))
+        expect(writes.filter(r => r.kind === 'apply_save')).toHaveLength(1)
+        expect(canvas.props('modelValue')).toBe(original)
+      }
+    } finally { release() }
+  },
+)
+
 it('retains confirmed input and undo after a failed repeated Canvas switch', async () => {
   const { switchToOther, finish } = await startBoardSwitch(null)
   const field = await selectBoardText()
