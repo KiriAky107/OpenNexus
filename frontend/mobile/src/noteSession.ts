@@ -349,16 +349,26 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     if (!state.view || disposed || content === state.content) return
     state.content = content; state.generation++; clearError(); schedule()
   }
+  let pendingFlush: { capture: Capture; result: Promise<void>; tail: Promise<unknown> } | undefined
   async function flush() {
     stopTimer()
     if (state.composing) throw new Error('INPUT_COMPOSITION_ACTIVE')
     const c = capture()
     if (!c) return
+    // Overlapping background and navigation flushes must observe the same
+    // failure. A second queued attempt could restore an edit already undone.
+    const pending = pendingFlush
+    if (pending && pending.tail === tail && current(pending.capture)
+      && pending.capture.path === c.path && pending.capture.generation === c.generation
+      && pending.capture.content === c.content) return pending.result
     const owner = feedback
-    await enqueue(async () => {
+    const result = enqueue(async () => {
       if (current(c) && c.generation <= state.persistedGeneration) return
       await persist(c, owner)
     })
+    pendingFlush = { capture: c, result, tail }
+    try { await result }
+    finally { if (pendingFlush?.result === result) pendingFlush = undefined }
   }
   async function verifyListedFile(response: DraftView, listed: ListedSave) {
     const draft = { ...response.draft }, doc = response.current && { ...response.current }

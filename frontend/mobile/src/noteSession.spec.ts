@@ -71,6 +71,60 @@ describe('mobile editor persistence and request ownership', () => {
     expect(calls.filter(r=>r.kind==='create_draft')).toHaveLength(1)
   })
 
+  it.each(['same tick', 'in flight'])('shares a failed draft write until explicit retry (%s)', async timing => {
+    const initial = view(), first = deferred<Draft>()
+    const writes: MobileRequest[] = []
+    const { s } = session(async request => {
+      if (request.kind === 'open_draft') return initial
+      if (request.kind !== 'persist_draft') throw Error('Unexpected request')
+      writes.push(request)
+      if (writes.length === 1) return first.promise
+      return { ...initial.draft, generation: request.generation, content: request.content }
+    })
+    await s.openDraft('a')
+    s.edit('confirmed')
+    const pending = s.flush()
+    if (timing === 'in flight') await tick()
+    const results = Promise.allSettled([pending, s.flush()])
+    await tick()
+    const failure = Error('DISK_FULL')
+    first.reject(failure)
+    expect(await results).toEqual(Array(2).fill({ status: 'rejected', reason: failure }))
+    expect(writes).toHaveLength(1)
+    expect(s.state.persistedGeneration).toBe(1)
+    expect(s.state.error).toBe('DISK_FULL')
+    await s.flush()
+    expect(writes).toEqual([writes[0], writes[0]])
+    expect(s.state.persistedGeneration).toBe(2)
+    expect(s.state.error).toBe('')
+  })
+
+  it('blocks checkout on the shared background draft failure until navigation is retried', async () => {
+    const original = view(), first = deferred<Draft>()
+    let recovered = false
+    const { s, rpc } = session(async r => {
+      if (r.kind === 'open_draft') return r.draft_id === 'a' ? original : view('b')
+      if (r.kind === 'persist_draft') return recovered
+        ? { ...original.draft, generation: r.generation, content: r.content } : first.promise
+      throw Error('Unexpected request')
+    })
+    await s.openDraft('a')
+    s.edit('local edits')
+    const writing = s.flush()
+    await tick()
+    const switching = s.openDraft('b')
+    const failures = Promise.all([writing, switching].map(p => expect(p).rejects.toThrow('DISK_FULL')))
+    first.reject(Error('DISK_FULL'))
+    await failures
+    expect(rpc.mock.calls.map(([r]) => r.kind)).toEqual(['open_draft', 'persist_draft'])
+    expect(s.state.content).toBe('local edits')
+    expect(s.state.loading).toBe(false)
+    recovered = true
+    await s.openDraft('b')
+    expect(rpc.mock.calls.map(([r]) => r.kind)).toEqual(['open_draft', 'persist_draft', 'persist_draft', 'open_draft'])
+    expect(s.state.view?.draft.id).toBe('b')
+  })
+
   it('clears a recovered draft error but cannot clear newer feedback with an older acknowledgement', async () => {
     const a = view(), acknowledgement = deferred<Draft>(); let failing = true, delayed = false
     const { s } = session(async request => {

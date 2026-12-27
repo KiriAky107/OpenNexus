@@ -869,6 +869,70 @@ it.each(['change', 'blur'])('resumes Canvas draft writes after a URL reference %
   } finally { vi.useRealTimers() }
 })
 
+it.each(['disk full', 'lost receipt', 'late success'])(
+  'never replays an undone Canvas reference after overlapping draft writes (%s)', async scenario => {
+    doc.path = draft.path = 'board.canvas'
+    const original = board('original')
+    doc.content = draft.content = original
+    await start(); await openBoard()
+    const canvas = () => wrapper!.getComponent({ name: 'MobileCanvas' })
+    const writes: MobileRequest[] = []
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let recovered = false
+    host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+      if (r.kind === 'open_note') draft = { ...draft, edit_session: 'lease-reopened' }
+      if (r.kind === 'persist_draft') {
+        writes.push(r)
+        if (writes.length === 1) {
+          const stored = scenario === 'disk full' ? null : await api(r)
+          await gate
+          if (scenario === 'late success') return stored
+          throw Error(scenario === 'disk full' ? 'DISK_FULL' : 'MOBILE_HOST_INTERRUPTED')
+        }
+        if (r.generation === 2 && !recovered) throw Error('DISK_FULL')
+      }
+      return api(r)
+    })
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    const suspend = () => document.dispatchEvent(new Event('visibilitychange'))
+    try {
+      await button('URL').trigger('click')
+      await wrapper!.get('.canvas-dialog input').setValue('https://example.org/added')
+      await wrapper!.get('.canvas-dialog form').trigger('submit')
+      const added = canvas().props('modelValue')
+      expect(JSON.parse(added).nodes.at(-1).url).toBe('https://example.org/added')
+      suspend(); await flushPromises()
+      suspend()
+      await button('Undo').trigger('click')
+      suspend(); await flushPromises()
+      expect(writes).toHaveLength(1)
+      release(); await flushPromises()
+      const owner = { kind: 'persist_draft', draft_id: 'draft-a', edit_session: 'lease-a' }
+      const first = { ...owner, generation: 1, content: added }
+      const undo = { ...owner, generation: 2, content: original }
+      expect(writes).toEqual([first, undo])
+      expect(draft.content).toBe(scenario === 'disk full' ? original : added)
+      expect(canvas().props('modelValue')).toBe(original)
+      expect(wrapper!.find('.canvas-node.selected').exists()).toBe(false)
+      expect(wrapper!.text()).toContain('DISK_FULL')
+      visibility.mockReturnValue('visible')
+      document.dispatchEvent(new Event('visibilitychange'))
+      recovered = true
+      await button('Keep draft again').trigger('click'); await flushPromises()
+      expect(draft).toMatchObject({ content: original, generation: 2 })
+      expect(wrapper!.text()).not.toContain('DISK_FULL')
+      await openBoard()
+      expect(draft.edit_session).toBe('lease-reopened')
+      expect(writes).toEqual([first, undo, undo])
+      expect(canvas().props('modelValue')).toBe(original)
+      expect(wrapper!.find('.canvas-node.selected').exists()).toBe(false)
+      expect(doc.content).toBe(original)
+      expect(pending).toBeNull()
+    } finally { release(); visibility.mockRestore() }
+  },
+)
+
 it('retains confirmed input and undo after a failed repeated Canvas switch', async () => {
   const { switchToOther, finish } = await startBoardSwitch(null)
   const field = await selectBoardText()
