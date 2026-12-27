@@ -1056,6 +1056,53 @@ it('rejects Canvas repair events between a same-tick reopen and the DOM patch', 
   } finally { wrapper.unmount() }
 })
 
+it.each(['lock', 'background', 'external repair', 'external damage'])(
+  'retires interrupted Canvas repair controls before a late IME commit (%s)', async interruption => {
+    const wrapper = damagedCanvas()
+    try {
+      await button(wrapper, review).trigger('click')
+      const old = wrapper.get<HTMLTextAreaElement>('.repair textarea')
+      const apply = wrapper.get('.repair button')
+      await old.setValue('{confirmed')
+      await wrapper.setProps({ modelValue: '{confirmed' })
+      await old.trigger('compositionstart')
+      await old.setValue('{preview')
+      if (interruption === 'lock') {
+        await wrapper.setProps({ readOnly: true })
+        await wrapper.setProps({ readOnly: false })
+      } else if (interruption === 'background') {
+        const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+        try { document.dispatchEvent(new Event('visibilitychange')) }
+        finally { visibility.mockRestore() }
+        await nextTick()
+      } else await wrapper.setProps({ modelValue: interruption === 'external repair' ? original : '{replacement' })
+      expect(wrapper.emitted('compositionEnd')).toHaveLength(1)
+      const restored = interruption === 'external repair'
+      if (!restored) {
+        const current = wrapper.get<HTMLTextAreaElement>('.repair textarea')
+        expect(current.element).not.toBe(old.element)
+        expect(current.element.value).toBe(interruption === 'external damage' ? '{replacement' : '{confirmed')
+        await current.trigger('compositionstart')
+        await current.setValue('{new')
+      }
+      old.element.value = linked
+      for (const type of ['compositionend', 'input']) old.element.dispatchEvent(new Event(type, { bubbles: true }))
+      await apply.trigger('click')
+      expect(wrapper.emitted('compositionEnd')).toHaveLength(1)
+      expect(wrapper.emitted('update:modelValue')).toEqual([['{confirmed']])
+      if (restored) {
+        expect(wrapper.vm.source()).toBe(original)
+        expect(wrapper.find('.canvas-viewport').exists()).toBe(true)
+      } else {
+        const current = wrapper.get<HTMLTextAreaElement>('.repair textarea')
+        expect(current.element.value).toBe('{new')
+        await current.trigger('compositionend')
+        expect(wrapper.emitted('update:modelValue')).toEqual([['{confirmed'], ['{new']])
+      }
+    } finally { wrapper.unmount() }
+  },
+)
+
 it('ends Canvas repair composition without keeping partial input when locked', async () => {
   const wrapper = damagedCanvas()
   try {
@@ -1071,7 +1118,9 @@ it('ends Canvas repair composition without keeping partial input when locked', a
     expect(wrapper.emitted('compositionEnd')).toHaveLength(1)
     expect(wrapper.emitted('update:modelValue')).toEqual([['{保留']])
     expect(field.element.value).toBe('{保留')
-    await field.setValue('{继续')
+    const current = wrapper.get<HTMLTextAreaElement>('.repair textarea')
+    expect(current.element.value).toBe('{保留')
+    await current.setValue('{继续')
     expect(wrapper.emitted('update:modelValue')!.at(-1)).toEqual(['{继续'])
   } finally { wrapper.unmount() }
 })

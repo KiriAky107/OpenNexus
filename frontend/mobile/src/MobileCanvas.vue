@@ -102,7 +102,7 @@ let referenceSequence = 0
 const repairOpen = ref(false), repairValue = ref(props.modelValue), invalid = ref(false)
 const repairText = computed(() => textareaDisplay(repairValue.value))
 const repairPanel = ref<HTMLElement>(), repairComposition = ref<string>()
-let repairSequence = 0
+const repairSequence = ref(0)
 const copy = computed(() => canvasText(props.language))
 // Focus can move to another field before the first IME sends its final event.
 const composingControls = new Set<EventTarget>()
@@ -480,17 +480,22 @@ function toggleRepair() {
   if (disposed || props.readOnly || composing.value || !invalid.value) return
   // Invalidate the old panel immediately, even if Vue batches close and reopen.
   repairPanel.value = undefined
-  if (!repairOpen.value) repairSequence++
+  if (!repairOpen.value) repairSequence.value++
   repairOpen.value = !repairOpen.value
+}
+function interruptRepair() {
+  if (!repairOpen.value) return
+  // A disabled or hidden WebView may never deliver compositionend. Retire its
+  // controls synchronously so a delayed final input can't edit the next draft.
+  repairPanel.value = undefined
+  repairSequence.value++
+  repairComposition.value = undefined
+  if (composing.value) finishComposition()
 }
 function guardRepairEvent(event: Event) {
   // A previous textarea can still send input after Back or a successful repair.
   if (!disposed && invalid.value && repairOpen.value && event.currentTarget === repairPanel.value) {
     if (!props.readOnly) return
-    if (event.type === 'compositionend' && composing.value) {
-      repairComposition.value = undefined
-      finishComposition()
-    }
     if (event.target instanceof HTMLTextAreaElement) event.target.value = repairText.value
   }
   event.preventDefault()
@@ -564,12 +569,34 @@ function applyRepair() {
   initialize(repairValue.value)
   if (model) repairOpen.value = false
 }
-function visibility() { if (document.visibilityState === 'hidden') { cancel(); closeToolbar() } }
+function visibility() {
+  if (document.visibilityState !== 'hidden') return
+  interruptRepair()
+  cancel()
+  closeToolbar()
+}
 watch(() => props.readOnly, value => {
-  if (value) { cancel(); cancelPropertyCompositions() }
-  else if (panel.value) retireProperties()
+  if (value) {
+    cancel()
+    cancelPropertyCompositions()
+    if (repairOpen.value && composing.value) {
+      repairComposition.value = undefined
+      finishComposition()
+    }
+  } else {
+    interruptRepair()
+    if (panel.value) retireProperties()
+  }
 })
-watch(() => props.modelValue, source => { if (model && source !== model.source) { cancel(); emit('error', 'CANVAS_EDITOR_CONTENT_CHANGED') } })
+watch(() => props.modelValue, source => {
+  if (model && source !== model.source) { cancel(); emit('error', 'CANVAS_EDITOR_CONTENT_CHANGED') }
+  if (invalid.value && source !== repairValue.value) {
+    interruptRepair()
+    repairValue.value = source
+    initialize(source)
+    if (model) repairOpen.value = false
+  }
+})
 // A damaged canvas mounts its viewport only after the user applies a repair.
 watch(host, (element, _, onCleanup) => {
   if (!element || typeof ResizeObserver === 'undefined') return
@@ -584,10 +611,11 @@ watch(host, (element, _, onCleanup) => {
   onCleanup(() => observer.disconnect())
 }, { flush: 'post' })
 onMounted(() => {
-  document.addEventListener('visibilitychange', visibility)
+  // End an interrupted repair before App flushes the last confirmed text.
+  document.addEventListener('visibilitychange', visibility, true)
   window.addEventListener('pointerdown', toolbarOutside)
 })
-onBeforeUnmount(() => { disposed = true; cancel(); imageCache.dispose(); document.removeEventListener('visibilitychange', visibility); window.removeEventListener('pointerdown', toolbarOutside) })
+onBeforeUnmount(() => { disposed = true; cancel(); imageCache.dispose(); document.removeEventListener('visibilitychange', visibility, true); window.removeEventListener('pointerdown', toolbarOutside) })
 
 // Recovery locks the canvas. Unfinished fields can still exist outside the draft generation.
 function canInsertImage() {

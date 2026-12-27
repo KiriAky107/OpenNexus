@@ -653,6 +653,62 @@ it('persists only the next completed Canvas drag after pointer capture is denied
   expect(doc.content).toBe(before.content)
 })
 
+it.each(['confirmed', 'no edit', 'storage full'])('flushes only confirmed Canvas repair text before suspension (%s)', async mode => {
+  doc.path = draft.path = 'board.canvas'
+  doc.content = draft.content = '{\r\n"nodes":BROKEN,\n"edges":[]\r\n}'
+  const before = clone(draft)
+  const confirmed = mode === 'no edit' ? before.content : before.content.replace('BROKEN', 'pending')
+  const repaired = confirmed.replace(/pending|BROKEN/, '[]')
+  await start(); await openBoard()
+  await button('Review original JSON').trigger('click')
+  const old = wrapper!.get<HTMLTextAreaElement>('.repair textarea')
+  host.mobileRequest.mockClear()
+  const writes = () => host.mobileRequest.mock.calls.map(([r]) => r).filter(r => /^(persist|prepare|apply|discard)_/.test(r.kind))
+  const generation = mode === 'no edit' ? 0 : 1
+  const receipt = (generation: number, content: string) => ({
+    kind: 'persist_draft', draft_id: before.id, edit_session: before.edit_session, generation, content,
+  })
+  // happy-dom needs the LF values that a WebView textarea exposes.
+  if (generation) await old.setValue(confirmed.replaceAll('\r\n', '\n'))
+  await old.trigger('compositionstart')
+  await old.setValue('{preview')
+  if (mode === 'storage full') host.mobileRequest.mockRejectedValueOnce(Error('QUOTA_EXCEEDED'))
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+  try {
+    document.dispatchEvent(new Event('visibilitychange'))
+    old.element.value = '{late'
+    old.element.dispatchEvent(new Event('compositionend', { bubbles: true }))
+    old.element.dispatchEvent(new Event('input', { bubbles: true }))
+    await flushPromises()
+    const initial = generation ? [receipt(generation, confirmed)] : []
+    expect(writes()).toEqual(initial)
+    visibility.mockReturnValue('visible')
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    if (mode === 'storage full') {
+      expect(draft).toEqual(before)
+      expect(wrapper!.text()).toContain('Storage is full')
+      expect(wrapper!.get<HTMLTextAreaElement>('.repair textarea').element.value).toBe(confirmed.replaceAll('\r\n', '\n'))
+      expect(writes()).toEqual(initial)
+      await button('Keep draft again').trigger('click'); await flushPromises()
+      initial.push(receipt(generation, confirmed))
+    }
+    expect(writes()).toEqual(initial)
+    expect(draft.content).toBe(confirmed)
+    await wrapper!.get('.repair textarea').setValue(repaired.replaceAll('\r\n', '\n'))
+    await wrapper!.get('.repair button').trigger('click')
+    expect(wrapper!.find('.canvas-viewport').exists()).toBe(true)
+    const canvas = wrapper!.getComponent({ name: 'MobileCanvas' })
+    await button('Undo').trigger('click')
+    expect(canvas.props('modelValue')).toBe(repaired)
+    visibility.mockReturnValue('hidden')
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    expect(writes()).toEqual([...initial, receipt(generation + 1, repaired)])
+    expect(doc.content).toBe(before.content)
+  } finally { visibility.mockRestore() }
+})
+
 it('retains confirmed input and undo after a failed repeated Canvas switch', async () => {
   const { switchToOther, finish } = await startBoardSwitch(null)
   const field = await selectBoardText()
