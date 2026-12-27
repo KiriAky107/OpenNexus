@@ -1525,6 +1525,7 @@ for (const outcome of ['rejected', 'cancelled'] as const) {
         if (['external', 'missing', 'moved'].includes(scenario)) {
           await result
           expect(session.state.savedVersionChanged).toBe(scenario === 'external')
+          expect(session.state.lastSaveConfirmed).toBe(false)
           expect(session.unavailableSaveTarget()).toBe(scenario !== 'external')
           if (scenario !== 'external') await session.save()
         } else {

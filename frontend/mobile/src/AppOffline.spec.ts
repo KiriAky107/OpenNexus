@@ -1851,6 +1851,72 @@ it.each(['Save', 'Retry original content'])(
   },
 )
 
+it.each(['persist', 'prepare', 'apply'])(
+  'separates an earlier Canvas commit from a later failed Save at %s', async phase => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = board('original')
+    doc.hash = draft.base_hash = await contentHash(doc.content)
+    prepareBoardSave('first')
+    pending = null
+    const saved = await contentHash(draft.content)
+    const external = board('external'), hash = await contentHash(external)
+    let first = true, failDraft = phase === 'persist'
+    host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+      if (!first && r.kind === 'persist_draft' && failDraft) {
+        failDraft = false
+        throw Error('DISK_FULL')
+      }
+      if (!first && r.kind === 'prepare_save') {
+        if (phase === 'prepare') throw Error('REVISION_CONFLICT')
+        await api(r)
+        pending!.operation_id = 'second'
+        return clone(pending)
+      }
+      if (r.kind === 'apply_save') {
+        if (!first) { pending = null; throw Error('REVISION_CONFLICT') }
+        const receipt = await api(r)
+        doc = { ...doc, content: external, hash, revision: 3 }
+        first = false
+        return receipt
+      }
+      return api(r)
+    })
+    const app = await start()
+    await openBoard()
+    await button('Save').trigger('click')
+    await vi.waitFor(() => expect(app.text()).toContain('Your save was confirmed'))
+    const disk = clone(doc)
+    host.mobileRequest.mockClear()
+    const field = await selectBoardText()
+    await field.setValue('second edit')
+    await button('Save').trigger('click')
+    await vi.waitFor(() => expect(app.text()).toContain(phase === 'persist' ? 'DISK_FULL' : 'REVISION_CONFLICT'))
+    await vi.waitFor(() => expect(button('Save').attributes('disabled')).toBeUndefined())
+    expect(app.text()).not.toContain('Your save was confirmed')
+    expect(app.text()).toContain('At the last check, the file differed from the version this draft was based on.')
+    expect(app.get('details.feedback pre').text()).toBe(external)
+    if (phase === 'persist') {
+      await button('Keep draft again').trigger('click'); await flushPromises()
+      expect(app.text()).toContain('The last Save stopped before writing the file.')
+    }
+    await switchCanvasLanguage('zh-CN')
+    expect(app.text()).not.toContain('上次保存已确认')
+    expect(app.text()).toContain('上次核对时，文件内容与这份草稿所用的原版不同。')
+    expect(app.get('details.feedback summary').text()).toBe('上次核对的文件内容')
+    await field.setValue('third edit')
+    expect(app.get<HTMLTextAreaElement>('.canvas-properties textarea').element.value).toBe('third edit')
+    expect(app.get('details.feedback pre').text()).toBe(external)
+    expect(draft).toMatchObject({ generation: 2, saved_generation: 1, base_hash: saved })
+    expect(JSON.parse(draft.content).nodes[0].text).toBe('second edit')
+    expect(doc).toEqual(disk)
+    const saves = host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind.endsWith('_save'))
+    expect(saves).toEqual(phase === 'persist' ? [] : [
+      { kind: 'prepare_save', draft_id: draft.id, edit_session: draft.edit_session, generation: 2 },
+      ...(phase === 'apply' ? [{ kind: 'apply_save', operation_id: 'second' }] : []),
+    ])
+  },
+)
+
 it.each(['saved', 'external edit', 'moved', 'replaced', 'external base', 'later base', 'bad hash',
   'foreign ID', 'read failure', 'pending image', 'pending mutation', 'new session'])(
   'binds a lost existing Canvas commit to the clicked version (%s)', async scenario => {
@@ -2084,7 +2150,11 @@ it.each(['external edit', 'moved', 'replaced', 'cancelled', 'disk full', 'new se
     const resolved = ['external edit', 'moved', 'replaced', 'cancelled'].includes(scenario)
     if (resolved) {
       await vi.waitFor(() => expect(app.text()).not.toContain('Check original result'))
-      if (scenario === 'external edit') expect(app.get('details.feedback pre').text()).toBe(external)
+      if (scenario === 'external edit') {
+        expect(app.get('details.feedback pre').text()).toBe(external)
+        expect(app.text()).not.toContain('Your save was confirmed')
+        expect(app.text()).toContain('At the last check, the file differed from the version this draft was based on.')
+      }
       if (scenario === 'moved' || scenario === 'replaced') {
         expect(app.find('.save-target-feedback').exists()).toBe(true)
         expect(button('Save').attributes('disabled')).toBeDefined()
@@ -2101,6 +2171,13 @@ it.each(['external edit', 'moved', 'replaced', 'cancelled', 'disk full', 'new se
     expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(draft.content)
     expect(draft).toMatchObject({ saved_generation: 2, file_id: original.file_id, base_hash: original.base_hash })
     expect(doc).toEqual(disk)
+    if (scenario === 'external edit') {
+      await (await selectBoardText()).setValue('another edit')
+      expect(app.text()).not.toContain('REVISION_CONFLICT')
+      expect(app.get('details.feedback pre').text()).toBe(external)
+      expect(JSON.parse(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).nodes[0].text).toBe('another edit')
+      expect(doc).toEqual(disk)
+    }
     const observe = !['disk full', 'new session', 'foreign ID', 'bad hash', 'changed base'].includes(scenario)
     expect(host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind.endsWith('_save'))).toEqual([
       { kind: 'prepare_save', draft_id: original.id, edit_session: original.edit_session, generation: 3 },
@@ -5823,12 +5900,16 @@ it.each(['committed', 'rejected', 'cancelled', 'interrupted'])(
     expect(wrapper!.text().includes('The note was saved')).toBe(outcome === 'committed')
     if (outcome === 'cancelled') expect(wrapper!.text()).toContain('The save was cancelled')
     if (conflict) expect(wrapper!.text()).toContain('REVISION_CONFLICT')
-    expect(wrapper!.text()).not.toContain('Current saved content')
+    expect(wrapper!.find('details.feedback pre').exists()).toBe(false)
+    expect(wrapper!.text()).not.toContain('File content at the last check')
     expect(wrapper!.text()).not.toContain('Retry original content')
     for (const label of ['Save', 'Discard draft']) expect(button(label).attributes('disabled')).toBeDefined()
     await button('Refresh note status').trigger('click'); await flushPromises()
     await vi.waitFor(() => expect(wrapper!.text()).not.toContain('MOBILE_HOST_INTERRUPTED'))
-    if (conflict) expect(wrapper!.get('details.feedback pre').text()).toBe(board('external'))
+    if (conflict) {
+      expect(wrapper!.get('details.feedback pre').text()).toBe(board('external'))
+      expect(wrapper!.text()).not.toContain('Your save was confirmed')
+    }
     expect(button('Save').attributes('disabled')).toBeUndefined()
     expect(wrapper!.get<HTMLTextAreaElement>('.canvas-properties textarea').element.value).toBe('later edit')
     expect(doc.content).toBe(board(conflict ? 'external' : outcome === 'committed' ? 'review-save' : 'saved'))

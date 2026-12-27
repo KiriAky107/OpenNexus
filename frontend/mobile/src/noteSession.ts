@@ -155,7 +155,8 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     view: null as DraftView | null, content: '', generation: 0, persistedGeneration: 0, savedGeneration: 0,
     loading: false, saving: false, checkingSave: false, persisting: false, composing: false, error: '',
     errorFromDraft: false, saveStoppedBeforeWrite: false,
-    savedVersionChanged: false, pendingSave: null as SaveIntent | null, firstSaveConflict: false, saveReviewNeedsCheck: false, unknownSave: false, saveRefreshError: null as SaveRefreshFailure | null,
+    savedVersionChanged: false, lastSaveConfirmed: false,
+    pendingSave: null as SaveIntent | null, firstSaveConflict: false, saveReviewNeedsCheck: false, unknownSave: false, saveRefreshError: null as SaveRefreshFailure | null,
   })
   // A new checkout owns a fresh editor even if the host reuses its draft keys.
   const epoch = ref(0)
@@ -267,6 +268,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     resetSaveReceipt()
     unconfirmedPrepare = null
     state.savedVersionChanged = false
+    state.lastSaveConfirmed = false
     if (view.draft.id !== state.view?.draft.id || view.pending_save) unwrittenSaveId = null
     state.view = view; state.content = view.draft.content; state.generation = view.draft.generation
     imageAwaitingStatus = null
@@ -681,7 +683,6 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       || draft.saved_generation < state.savedGeneration || draft.saved_generation > draft.generation) {
       throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
     }
-    let savedVersionChanged = false
     const pending = state.pendingSave, receipt = confirmedSave
     const original = receipt ?? pending
     if (source === 'status' && fileId !== null && original && (receipt || draft.saved_generation === original.generation)) {
@@ -699,7 +700,6 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       await requireExistingFile(result, frozen.content)
       if (!current(c)) return
       if (pending !== state.pendingSave || receipt !== confirmedSave) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
-      savedVersionChanged = result.current !== null && result.current.hash !== result.draft.base_hash
     } else if (!matchesPending(draft, result.pending_save)) {
       if (source !== 'status') throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
       result = { ...result, draft: { ...draft }, current: result.current && { ...result.current } }
@@ -719,7 +719,6 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       if (pending !== state.pendingSave || !matchesPending(result.draft, result.pending_save)) {
         throw Error('MOBILE_SAVE_NOT_CONFIRMED')
       }
-      savedVersionChanged = result.current !== null && result.current.hash !== result.draft.base_hash
     }
     // Image completion never saves the file or changes its identity. A cancellation
     // cannot acknowledge edits that have not received a draft write receipt.
@@ -732,13 +731,16 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     if (source === 'status' && fileId === null) {
       result = await firstSaveStatus(result)
       if (!current(c)) return
-      savedVersionChanged = result.current !== null && result.current.hash !== result.draft.base_hash
     }
     if (source === 'status') {
+      // The file can differ even after a rejection or cancellation. Only the
+      // validated saved generation of this click can confirm its operation.
+      state.lastSaveConfirmed = !!original && result.pending_save === null
+        && result.draft.saved_generation === original.generation
       resetSaveReceipt()
       if (result.pending_save) unwrittenSaveId = null
     }
-    state.savedVersionChanged = savedVersionChanged
+    state.savedVersionChanged = source === 'status' && result.current !== null && result.current.hash !== result.draft.base_hash
     state.view = result
     rememberDraft(result.draft.generation, result.draft.content)
     if (source === 'image') imageAwaitingStatus = null
@@ -778,7 +780,9 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     if (!c || saveBusy() || state.saveRefreshError) return
     if (state.pendingSave || state.unknownSave) throw new Error('PENDING_SAVE_REQUIRES_REVIEW')
     if (unavailableSaveTarget() || (state.generation === state.savedGeneration && state.view?.draft.file_id)) return
-    stopTimer(); state.saving = true; state.saveStoppedBeforeWrite = false; clearError()
+    stopTimer(); state.saving = true; clearError()
+    state.saveStoppedBeforeWrite = false
+    state.lastSaveConfirmed = false
     const owner = feedback
     // Reserve both queue positions before yielding. Share an in-flight write
     // for the clicked edit, never a no-op flush of an already kept draft.
@@ -952,6 +956,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     unconfirmedPrepare = null
     state.firstSaveConflict = false
     state.saveStoppedBeforeWrite = false
+    state.lastSaveConfirmed = false
     navigation++; epoch.value++; state.loading = false; state.view = null; state.content = ''; persistedContent = ''; clearError()
   }
   function reviewDiscard() {

@@ -1070,8 +1070,16 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
           <button v-if="session.state.pendingSave" class="quiet" :disabled="saveBusy || session.state.saveReviewNeedsCheck" @click="reviewSave($event, 'cancelOriginal')">{{ copy.cancelOriginal }}</button>
         </div>
       </section>
-      <p v-if="showChangedVersion" class="feedback" role="status">{{ t('上次保存已确认，文件随后发生了变化。请核对当前版本，或将编辑内容另存为新文件。', 'Your save was confirmed. The file changed afterward. Review the current version or keep your edits in a new file.') }}</p>
-      <details v-if="(session.state.error === 'REVISION_CONFLICT' || showChangedVersion) && current && !session.state.saveRefreshError && !saveBusy" class="feedback"><summary>{{ copy.currentVersion }}</summary><pre>{{ current.content }}</pre><button class="quiet" @click="openPath('copy')">{{ copy.copy }}</button></details>
+      <p v-if="showChangedVersion" class="feedback" role="status">
+        {{ session.state.lastSaveConfirmed
+          ? t('上次保存已确认，文件随后发生了变化。请核对文件内容，或将编辑内容另存为新文件。', 'Your save was confirmed. The file changed afterward. Review the file or keep your edits in a new file.')
+          : t('上次核对时，文件内容与这份草稿所用的原版不同。请核对文件内容，或将编辑内容另存为新文件。', 'At the last check, the file differed from the version this draft was based on. Review the file or keep your edits in a new file.') }}
+      </p>
+      <details v-if="(session.state.error === 'REVISION_CONFLICT' || showChangedVersion) && current && !session.state.saveRefreshError && !saveBusy" class="feedback">
+        <summary>{{ t('上次核对的文件内容', 'File content at the last check') }}</summary>
+        <pre>{{ current.content }}</pre>
+        <button class="quiet" @click="openPath('copy')">{{ copy.copy }}</button>
+      </details>
       <p v-if="session.state.view.current_error && !unavailableSaveTarget" class="feedback">{{ copy.missing }}</p>
       <MobileCanvas v-if="isCanvas" :key="documentKey()" :image-import-blocked="saveUnsettled" ref="canvas" :model-value="session.state.content" :language="language"
         :read-only="session.state.loading || Boolean(dialog) || exportOpen || actionBusy || imageBlocked || navigationBusy" @update:model-value="session.edit" @composition-start="session.compositionStart"
