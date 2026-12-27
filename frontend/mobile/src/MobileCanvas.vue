@@ -98,7 +98,7 @@ const host = computed(() => scene.value?.element), revision = ref(0), selected =
 const multi = ref(false), connecting = ref(false), connectFrom = ref(''), panel = ref(false), localError = ref('')
 const addType = ref<'file' | 'link' | null>(null), addValue = ref(''), clipboard = ref('')
 const referenceForm = ref<HTMLFormElement>()
-let referenceSequence = 0
+const referenceSequence = ref(0)
 const repairOpen = ref(false), repairValue = ref(props.modelValue), invalid = ref(false)
 const repairText = computed(() => textareaDisplay(repairValue.value))
 const repairPanel = ref<HTMLElement>(), repairComposition = ref<string>()
@@ -398,7 +398,7 @@ function add(type: CanvasNode['type'], value = '') {
 function addReference(type: 'file' | 'link') {
   if (disposed || props.readOnly || propertyEditPending.value || addType.value) return
   cancel()
-  referenceSequence++
+  referenceSequence.value++
   addType.value = type
   localError.value = ''
   toolsMenu.value?.closeMenu()
@@ -409,6 +409,14 @@ function guardReferenceEvent(event: Event) {
   if (!disposed && !props.readOnly && addType.value && event.currentTarget === referenceForm.value) return
   event.preventDefault()
   event.stopImmediatePropagation()
+}
+function interruptReference() {
+  if (!addType.value) return
+  // Keep the confirmed v-model value. Invalidate the old form before the
+  // next render so a late IME event or submit can't commit its preview.
+  referenceForm.value = undefined
+  referenceSequence.value++
+  if (composing.value) finishComposition()
 }
 function closeReference() {
   if (composing.value) return
@@ -572,6 +580,7 @@ function applyRepair() {
 function visibility() {
   if (document.visibilityState !== 'hidden') return
   interruptRepair()
+  interruptReference()
   if (composingControls.size) {
     // Block late IME events before the DOM updates. Keep confirmed values
     // and invalid fields, but never persist an unfinished composition.
@@ -582,6 +591,7 @@ function visibility() {
   closeToolbar()
 }
 watch(() => props.readOnly, value => {
+  interruptReference()
   if (value) {
     cancel()
     cancelPropertyCompositions()

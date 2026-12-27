@@ -613,6 +613,57 @@ it.each(['input', 'submit', 'cancel', 'compositionend'])('ignores stale Canvas r
   } finally { wrapper.unmount() }
 })
 
+it.each(['locked', 'hidden', 'locked while composing', 'hidden while composing'])(
+  'keeps a pending Canvas reference and rejects delayed form events when %s', async mode => {
+    const wrapper = setup()
+    const visibility = vi.spyOn(document, 'visibilityState', 'get')
+    try {
+      await button(wrapper, 'Note / image').trigger('click')
+      const form = wrapper.get('.canvas-dialog form')
+      const field = () => wrapper.get<HTMLInputElement>('.canvas-dialog input')
+      const old = field()
+      await old.setValue('Notes/first.md')
+      const composing = mode.endsWith('composing')
+      if (composing) {
+        await old.trigger('compositionstart')
+        old.element.value = 'Notes/preview.md'
+        await old.trigger('input')
+      }
+      if (mode.startsWith('locked')) {
+        await wrapper.setProps({ readOnly: true })
+        await wrapper.setProps({ readOnly: false })
+      } else {
+        for (const state of ['hidden', 'visible'] as const) {
+          visibility.mockReturnValue(state)
+          document.dispatchEvent(new Event('visibilitychange'))
+          await nextTick()
+        }
+      }
+      const ends = composing ? 1 : 0
+      expect(wrapper.emitted('compositionEnd') ?? []).toHaveLength(ends)
+      expect(field().element.value).toBe('Notes/first.md')
+      await form.trigger('submit')
+      expect(wrapper.vm.source()).toBe(original)
+      const current = field()
+      await current.trigger('compositionstart')
+      current.element.value = 'Notes/新.md'
+      await current.trigger('input')
+      old.element.value = 'Notes/late.md'
+      for (const event of ['compositionend', 'change', 'input']) await old.trigger(event)
+      expect(wrapper.emitted('compositionEnd') ?? []).toHaveLength(ends)
+      await current.trigger('compositionend')
+      await form.get('button[type="button"]').trigger('click')
+      expect(field().element.value).toBe('Notes/新.md')
+      expect(wrapper.emitted('validation')!.at(-1)).toEqual([true])
+      await wrapper.get('.canvas-dialog form').trigger('submit')
+      expect(JSON.parse(wrapper.vm.source()).nodes.at(-1)).toMatchObject({ type: 'file', file: 'Notes/新.md' })
+      expect(wrapper.emitted('update:modelValue')).toHaveLength(1)
+      await button(wrapper, 'Undo').trigger('click')
+      expect(wrapper.vm.source()).toBe(original)
+    } finally { visibility.mockRestore(); wrapper.unmount() }
+  },
+)
+
 it('clears an invalid Canvas reference warning only on explicit cancellation', async () => {
   const wrapper = setup()
   try {

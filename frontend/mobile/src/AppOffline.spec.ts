@@ -787,6 +787,48 @@ it.each(['node', 'edge', 'two fields', 'no edit', 'storage full'])(
   },
 )
 
+it.each(['edited', 'unchanged'])('saves only the confirmed Canvas behind a suspended URL reference (%s)', async mode => {
+  doc.path = draft.path = 'board.canvas'
+  doc.content = draft.content = board('original')
+  await start(); await openBoard()
+  const field = await selectBoardText()
+  const canvas = wrapper!.getComponent({ name: 'MobileCanvas' })
+  host.mobileRequest.mockClear()
+  const writes = () => host.mobileRequest.mock.calls.map(([r]) => r).filter(r => /^(persist|prepare|apply|discard)_/.test(r.kind))
+  if (mode === 'edited') await field.setValue('confirmed')
+  const accepted = canvas.props('modelValue')
+  await button('URL').trigger('click')
+  const old = wrapper!.get<HTMLInputElement>('.canvas-dialog input')
+  const form = wrapper!.get('.canvas-dialog form')
+  const url = 'https://example.org/confirmed'
+  await old.setValue(url)
+  await old.trigger('compositionstart')
+  old.element.value = url + '/preview'
+  await old.trigger('input')
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+  try {
+    document.dispatchEvent(new Event('visibilitychange'))
+    old.element.dispatchEvent(new Event('compositionend', { bubbles: true }))
+    form.element.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await flushPromises()
+    const expected = mode === 'edited' ? [{
+      kind: 'persist_draft', draft_id: draft.id, edit_session: draft.edit_session, generation: 1, content: accepted,
+    }] : []
+    expect(writes()).toEqual(expected)
+    expect(canvas.props('modelValue')).toBe(accepted)
+    expect(draft.content).toBe(accepted)
+    expect(canvas.emitted('compositionEnd')).toHaveLength(1)
+    visibility.mockReturnValue('visible')
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    expect(wrapper!.get<HTMLInputElement>('.canvas-dialog input').element.value).toBe(url)
+    expect(writes()).toEqual(expected)
+    await wrapper!.get('.canvas-dialog form').trigger('submit')
+    expect(JSON.parse(canvas.props('modelValue')).nodes.at(-1)).toMatchObject({ type: 'link', url })
+    expect(doc.content).toBe(board('original'))
+  } finally { visibility.mockRestore() }
+})
+
 it('retains confirmed input and undo after a failed repeated Canvas switch', async () => {
   const { switchToOther, finish } = await startBoardSwitch(null)
   const field = await selectBoardText()
