@@ -780,6 +780,62 @@ it.each(['before render', 'resumed', 'late end', 'lost reply', 'storage full', '
   },
 )
 
+it.each(['discard', 'fix', 'undo'])('guards a newer invalid Canvas width across draft recovery and %s', async action => {
+  doc.path = draft.path = 'board.canvas'
+  const text = '一\r\n二\n三\r四'
+  const original = board(text)
+  doc.content = draft.content = original
+  const app = await start()
+  await openBoard()
+  const field = await selectBoardText()
+  const width = () => app.get<HTMLInputElement>('input[aria-label="width"]')
+  const canvas = app.getComponent({ name: 'MobileCanvas' })
+  const discard = () => button('Discard unapplied property values')
+  host.mobileRequest.mockClear()
+  await field.setValue('一\n二改\n三\n四')
+  const confirmed = canvas.props('modelValue')
+  const expected = JSON.parse(original)
+  expected.nodes[0].text = text.replace('二', '二改')
+  expect(JSON.parse(confirmed)).toEqual(expected)
+  await width().setValue('')
+  const old = discard()
+  await width().setValue('0')
+  await old.trigger('click')
+  expect(width().element.value).toBe('0')
+  expect(button('Save').attributes('disabled')).toBeDefined()
+  const suspend = async () => {
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    try { document.dispatchEvent(new Event('visibilitychange')); await flushPromises() }
+    finally { visibility.mockRestore() }
+    document.dispatchEvent(new Event('visibilitychange'))
+  }
+  await suspend()
+  expect(draft.content).toBe(confirmed)
+  expect(width().element.value).toBe('0')
+  const stale = width()
+  if (action === 'fix') await width().setValue('270')
+  else if (action === 'undo') await button('Undo').trigger('click')
+  else await discard().trigger('click')
+  expect(width().element.value).toBe(action === 'fix' ? '270' : '150')
+  const final = canvas.props('modelValue')
+  if (action === 'fix') expected.nodes[0].width = 270
+  expect(JSON.parse(final)).toEqual(expected)
+  await button('Undo').trigger('click')
+  // Fixing the width after resuming belongs to a new undo group.
+  expect(canvas.props('modelValue')).toBe(action === 'fix' ? confirmed : original)
+  await button('Redo').trigger('click')
+  await selectBoardText()
+  await stale.setValue('360')
+  await suspend()
+  expect(canvas.props('modelValue')).toBe(final)
+  const owner = { kind: 'persist_draft', draft_id: draft.id, edit_session: draft.edit_session }
+  expect(host.mobileRequest.mock.calls.map(([r]) => r)).toEqual([
+    { ...owner, generation: 1, content: confirmed },
+    { ...owner, generation: action === 'fix' ? 4 : 3, content: final },
+  ])
+  expect(doc.content).toBe(original)
+})
+
 it.each(['node', 'edge', 'two fields', 'no edit', 'storage full'])(
   'persists only confirmed suspended Canvas properties and accepts the next edit (%s)', async mode => {
     doc.path = draft.path = 'board.canvas'

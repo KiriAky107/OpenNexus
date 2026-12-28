@@ -472,6 +472,9 @@ function field(event: Event, key: string, edge = false, numeric = false) {
   const raw = control.value, owner = fieldKey(key, edge)
   // Keep the last committed or invalid value available if editing locks during composition.
   if (previewing) { propertyPreviews.value.set(owner, raw); return }
+  // Editing an already invalid value can leave the set of invalid fields
+  // unchanged. Retire the old discard action before Vue patches the button.
+  if (invalidFields.value.has(owner) && rawFields.value[owner] !== raw) discardRevision.value++
   rawFields.value[owner] = raw
   // The textarea shows LF. The model retains the original breaks.
   const source = edge ? undefined : multilineSource(key)

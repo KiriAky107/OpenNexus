@@ -179,6 +179,60 @@ it.each(['Back', 'collapse', 'undo', 'selection round trip', 'redo', 'discard', 
   },
 )
 
+it.each(['before render', 'after render', 'same value again', 'composition', 'two fields'])(
+  'keeps newer invalid Canvas input when a stale discard arrives (%s)', async stage => {
+    const wrapper = mount(MobileCanvas, { props: { modelValue: original, language: 'en' } })
+    const url = () => wrapper.get<HTMLTextAreaElement>('.canvas-properties textarea')
+    const discard = () => wrapper.get<HTMLButtonElement>('[role="alert"] button')
+    try {
+      await wrapper.get('[data-node="link"]').trigger('keydown.enter')
+      await url().setValue('h')
+      if (stage === 'two fields') await wrapper.get('input[aria-label="width"]').setValue('')
+      const old = discard()
+      const field = url()
+      if (stage === 'composition') await field.trigger('compositionstart')
+      field.element.value = 'ht'
+      field.element.dispatchEvent(new Event('input', { bubbles: true }))
+      if (stage === 'composition') await field.trigger('compositionend')
+      if (stage === 'same value again') await field.setValue('h')
+      if (stage !== 'before render') await wrapper.vm.$nextTick()
+      old.element.click()
+      await wrapper.vm.$nextTick()
+      expect(url().element.value).toBe(stage === 'same value again' ? 'h' : 'ht')
+      expect(wrapper.vm.canInsertImage()).toBe(false)
+      expect(wrapper.emitted('validation')!.at(-1)).toEqual([true])
+      if (stage === 'two fields') expect(wrapper.get<HTMLInputElement>('input[aria-label="width"]').element.value).toBe('')
+      await wrapper.get('[data-list-node-id="text"]').trigger('click')
+      await wrapper.get('button[aria-label="Collapse right sidebar"]').trigger('click')
+      expect(url().element).toBe(field.element)
+      await discard().trigger('click')
+      expect(url().element.value).toBe('https://example.invalid/before')
+      expect(wrapper.vm.canInsertImage()).toBe(true)
+      expect(wrapper.vm.source()).toBe(original)
+      expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    } finally { wrapper.unmount() }
+  },
+)
+
+it('keeps the current discard action for duplicate input and cancelled composition', async () => {
+  const wrapper = mount(MobileCanvas, { props: { modelValue: original, language: 'en' } })
+  try {
+    await wrapper.get('[data-node="link"]').trigger('keydown.enter')
+    const url = wrapper.get<HTMLTextAreaElement>('.canvas-properties textarea')
+    await url.setValue('h')
+    const discard = wrapper.get<HTMLButtonElement>('[role="alert"] button')
+    await url.trigger('input')
+    await url.trigger('compositionstart')
+    await url.setValue('ht')
+    await url.setValue('h')
+    await url.trigger('compositionend')
+    expect(wrapper.get('[role="alert"] button').element).toBe(discard.element)
+    await discard.trigger('click')
+    expect(wrapper.vm.source()).toBe(original)
+    expect(wrapper.vm.canInsertImage()).toBe(true)
+  } finally { wrapper.unmount() }
+})
+
 it('retires the property form discard button when the invalid input is resolved', async () => {
   const { wrapper, open, source } = multilineCanvas('text')
   const width = () => wrapper.get<HTMLInputElement>('input[aria-label="width"]')
