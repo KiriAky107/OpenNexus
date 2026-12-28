@@ -522,6 +522,23 @@ it.each(['MOBILE_IMAGE_NOT_CONFIRMED', 'CANVAS_EDITOR_CONTENT_CHANGED', 'DRAFT_S
   },
 )
 
+it('revokes an unsent image rescue when the original status check restarts during flush', async () => {
+  const h = harness('normal', true)
+  await h.notes.openDraft('a'); h.image.bind()
+  h.replies.status = () => { throw Error('DRAFT_SESSION_CHANGED') }
+  await h.image.importFile(h.file, { x: 7, y: 10 }, h.key, 1)
+  const copy = h.notes.copy('Recovery.canvas')
+  await Promise.resolve()
+  h.replies.status = () => { throw Error('MOBILE_HOST_INTERRUPTED') }
+  const check = h.notes.acceptImage(h.image.state.pending!, () => false)
+  await Promise.all([
+    expect(copy).rejects.toThrow('MOBILE_IMAGE_NOT_CONFIRMED'),
+    expect(check).rejects.toThrow('MOBILE_HOST_INTERRUPTED'),
+  ])
+  expect(h.notes.reviewCopy('Recovery.canvas')).toBeUndefined()
+  expect(h.calls.some(r => r.kind === 'create_draft' || r.kind === 'persist_draft')).toBe(false)
+})
+
 it('reports an actual checkout failure with the same code as an image guard', async () => {
   const notes = createNoteSession((async () => { throw Error('MOBILE_IMAGE_NOT_CONFIRMED') }) as NativeRequest)
   cleanups.push(() => notes.dispose())

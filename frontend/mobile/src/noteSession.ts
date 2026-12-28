@@ -225,7 +225,8 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   }
   // The last acknowledged draft can differ from both the open view and live input.
   let persistedContent = ''
-  let imageAwaitingStatus: { generation: number; reason: string } | null = null
+  type PendingImageStatus = { operationId: string; generation: number; reason: string; rescuePaths: Set<string> }
+  let imageAwaitingStatus: PendingImageStatus | null = null
   function rememberDraft(generation: number, content: string) {
     state.persistedGeneration = generation
     persistedContent = content
@@ -546,9 +547,14 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     }
     let copySent = false
     const request = ++navigation, previous = capture(), owner = feedback
+    const imageStatus = imageAwaitingStatus
+    let imageRescue: PendingImageStatus | null = null
     function rememberCopy(reason: 'occupied' | 'unknown') {
       if (!copySent || target.kind !== 'create_draft' || !previous || !current(previous)) return
       copyPaths.set(target.path, reason)
+      if (reason === 'unknown' && imageRescue && imageRescue === imageAwaitingStatus) {
+        imageRescue.rescuePaths.add(target.path)
+      }
       lastCopyPath = target.path
     }
     const currentRequest = () => !disposed && request === navigation && (!review || review.active())
@@ -558,6 +564,10 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         // Only an explicit rescue copy may preserve RAM input after losing the original lease.
         if (!rescueCopy || target.kind !== 'create_draft' || target.content === undefined
           || !['DRAFT_SESSION_CHANGED', 'DRAFT_NOT_FOUND'].includes(errorCode(error))) throw error
+        if (error instanceof ImageStatusPending) {
+          if (!imageStatus || imageStatus.generation !== previous?.generation) throw new ImageStatusPending('MOBILE_IMAGE_NOT_CONFIRMED')
+          imageRescue = imageStatus
+        }
       }
       const view = await enqueue(async () => {
         if (!currentRequest()) return
@@ -569,6 +579,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
           || (target.kind === 'open_draft' && target.draft_id === previous?.id))) {
           state.saveReviewNeedsCheck = true
         }
+        if (imageRescue && imageRescue !== imageAwaitingStatus) throw new ImageStatusPending('MOBILE_IMAGE_NOT_CONFIRMED')
         copySent = rescueCopy
         return rpc<DraftView>({ ...target })
       })
@@ -884,7 +895,11 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
     }
     stopTimer()
-    const pending = { generation: inserted.generation, reason: 'MOBILE_IMAGE_NOT_CONFIRMED' }
+    const previous = imageAwaitingStatus
+    const pending: PendingImageStatus = {
+      operationId: intent.operation_id, generation: inserted.generation,
+      reason: 'MOBILE_IMAGE_NOT_CONFIRMED', rescuePaths: new Set(),
+    }
     imageAwaitingStatus = pending
     await enqueue(async () => {
       try { await refresh(inserted, 'image', active) }
@@ -892,8 +907,14 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         // Only an explicit copy can recover this input after losing the lease.
         // Keep blocking writes to the original, including background flushes.
         const code = errorCode(error)
-        if (imageAwaitingStatus === pending && current(inserted) && (!active || active())
-          && (code === 'DRAFT_SESSION_CHANGED' || code === 'DRAFT_NOT_FOUND')) pending.reason = code
+        if (imageAwaitingStatus === pending && current(inserted) && (!active || active())) {
+          const lost = code === 'DRAFT_SESSION_CHANGED' || code === 'DRAFT_NOT_FOUND'
+          if (lost) pending.reason = code
+          // A transport interruption can preserve a sent copy for fresh comparison,
+          // but cannot authorize another create. Discard it on conflicting evidence.
+          if ((lost || code === 'MOBILE_HOST_INTERRUPTED') && previous?.operationId === pending.operationId
+            && previous.generation === pending.generation) pending.rescuePaths = previous.rescuePaths
+        }
         throw error
       }
     })
@@ -1028,7 +1049,8 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   function canResumeCopy(path: string) {
     return copyPaths.get(path) === 'unknown' && state.view?.draft.path !== path
       && imageAwaitingStatus?.generation === state.generation
-      && ['DRAFT_SESSION_CHANGED', 'DRAFT_NOT_FOUND'].includes(imageAwaitingStatus.reason)
+      && (imageAwaitingStatus.rescuePaths.has(path)
+        || ['DRAFT_SESSION_CHANGED', 'DRAFT_NOT_FOUND'].includes(imageAwaitingStatus.reason))
       && !state.unknownSave && !state.pendingSave && !state.saveRefreshError && !state.view?.pending_mutation
   }
   async function openCheckedCopy(path: string, match: { id: string; sessionHash: string; expected: string }, active: () => boolean) {

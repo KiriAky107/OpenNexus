@@ -1828,6 +1828,80 @@ it.each(['resume', 'missing source', 'wrong draft', 'changed content', 'same lea
   },
 )
 
+it.each(['changed', 'missing', 'occupied', 'foreign reply', 'missing identity', 'disk error', 'recovered'])(
+  'requires a fresh match for a lost image rescue after checking the original (%s)', async stage => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = board('saved')
+    draft.content = board('edited')
+    draft.generation = 1
+    image = pendingBoardImage('import')
+    const original = clone(image)
+    doc.hash = draft.base_hash = await contentHash(doc.content)
+    const path = 'New/Recovery.canvas', sessionHash = await contentHash('created')
+    let reads = 0
+    host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+      if (r.kind === 'read_image') return { content_base64: 'iVBORw0KGgpw' }
+      if (r.kind === 'draft_status') {
+        if (++reads === 1) throw Error(stage === 'missing' ? 'DRAFT_NOT_FOUND' : 'DRAFT_SESSION_CHANGED')
+        if (reads === 2 && stage === 'foreign reply') return { ...snapshot(), draft: { ...draft, id: 'other' } }
+        if (reads === 2 && stage === 'disk error') throw Error('FILESYSTEM_ERROR')
+        if (stage === 'recovered') return snapshot()
+        throw Error('MOBILE_HOST_INTERRUPTED')
+      }
+      if (r.kind === 'create_draft') throw Error(stage === 'occupied' ? 'DRAFT_PATH_IN_USE' : 'MOBILE_HOST_INTERRUPTED')
+      if (r.kind === 'check_draft_copy') return { source_draft_id: draft.id, path, matching_hash: r.expected,
+        copy_id: 'kept', session_hash: stage === 'missing identity' ? undefined : sessionHash }
+      if (r.kind === 'open_checked_copy') return { ...snapshot(), current: null, draft: {
+        ...draft, id: 'kept', path, file_id: null, base_hash: '', generation: 1, saved_generation: 0, edit_session: 'new',
+      } }
+      return api(r)
+    })
+    const app = await start()
+    await openBoard()
+    host.mobileRequest.mockClear()
+    await button('Retry original content').trigger('click'); await flushPromises()
+    await button('Keep as a new note').trigger('click')
+    await app.get('.mobile-dialog input').setValue('New/Recovery')
+    await app.get('.mobile-dialog form').trigger('submit'); await flushPromises()
+    await button('Cancel').trigger('click')
+    const recovered = stage === 'recovered'
+    for (let i = 0; i < (recovered ? 1 : 2); i++) {
+      await button('Check original result').trigger('click'); await flushPromises()
+    }
+    expect(reads).toBe(recovered ? 2 : 3)
+    if (recovered) await vi.waitFor(() => expect(app.getComponent({ name: 'MobileCanvas' }).props('readOnly')).toBe(false))
+    await button('Keep as a new note').trigger('click')
+    const form = app.get('.mobile-dialog form'), input = form.get<HTMLInputElement>('input')
+    expect(input.element.value).toBe(path)
+    if (!recovered) {
+      await input.setValue('New/Another')
+      await form.trigger('submit'); await flushPromises()
+      expect(form.text()).toContain('Check the original result')
+      await input.setValue('New/Recovery')
+    }
+    expect(form.text()).not.toContain('Open matching draft')
+    await form.trigger('submit'); await flushPromises()
+    await button('Check local copy').trigger('click')
+    await vi.waitFor(() => expect(form.text()).toContain('matching local draft'))
+    const resume = stage === 'changed' || stage === 'missing'
+    expect(form.text().includes('Open matching draft')).toBe(resume)
+    if (resume) {
+      await button('Open matching draft').trigger('click')
+      await vi.waitFor(() => expect(app.find('.mobile-dialog').exists()).toBe(false))
+    }
+    const calls = host.mobileRequest.mock.calls.map(([r]) => r)
+    const source = { source_draft_id: draft.id, path, expected: await contentHash(original.content_after) }
+    expect(calls.filter(r => /^(apply|cancel|create|prepare|persist|discard|check_draft_copy|open_checked_copy)/.test(r.kind))).toEqual([
+      { kind: 'apply_image', operation_id: 'import' }, { kind: 'create_draft', path, content: original.content_after },
+      { kind: 'check_draft_copy', ...source },
+      ...(resume ? [{ kind: 'open_checked_copy', ...source, copy_id: 'kept', session_hash: sessionHash }] : []),
+    ])
+    expect(app.get('.titlebar .file-name').text()).toBe(resume ? 'Recovery.canvas' : 'board.canvas')
+    expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(original.content_after)
+    expect(doc.content).toBe(board('saved'))
+  },
+)
+
 it.each(['canvas', 'md'] as const)(
   'rechecks a lost copy checkout and persists only the next edit to the new %s session', async format => {
     const canvas = format === 'canvas'
