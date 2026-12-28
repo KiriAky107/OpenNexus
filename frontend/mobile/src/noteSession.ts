@@ -728,7 +728,17 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       || (source === 'cancel-image' && draft.generation !== state.persistedGeneration))) {
       throw new Error('MOBILE_IMAGE_NOT_CONFIRMED')
     }
-    if (source === 'status' && fileId === null) {
+    if (source !== 'status') {
+      // An image receipt settles only the import. Check the file separately
+      // before replacing the comparison shown alongside the editable draft.
+      result = { ...result, draft: { ...draft }, current: result.current && { ...result.current } }
+      if (fileId === null) {
+        if (result.current !== null || result.current_error !== null) throw Error('MOBILE_IMAGE_NOT_CONFIRMED')
+      } else {
+        await requireExistingFile(result)
+        if (!current(c) || (imageActive && !imageActive())) return
+      }
+    } else if (fileId === null) {
       result = await firstSaveStatus(result)
       if (!current(c)) return
     }
@@ -740,7 +750,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       resetSaveReceipt()
       if (result.pending_save) unwrittenSaveId = null
     }
-    state.savedVersionChanged = source === 'status' && result.current !== null && result.current.hash !== result.draft.base_hash
+    state.savedVersionChanged = result.current !== null && result.current.hash !== result.draft.base_hash
     state.view = result
     rememberDraft(result.draft.generation, result.draft.content)
     if (source === 'image') imageAwaitingStatus = null

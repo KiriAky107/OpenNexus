@@ -120,6 +120,7 @@ it('resolves a reviewed local link through a bounded native path read before swi
 })
 
 it('imports the selected original image into the real editor at its raw cursor and keeps undo', async () => {
+  doc.hash = draft.base_hash = await contentHash(doc.content)
   await start(); await open()
   const original = doc.content, view = EditorView.findFromDOM(wrapper!.get('.cm-editor').element as HTMLElement)!
   view.dispatch({ selection: { anchor: view.state.doc.length } })
@@ -138,6 +139,7 @@ it('imports the selected original image into the real editor at its raw cursor a
 })
 
 it('unlocks the editor after reviewing and cancelling an earlier image import', async () => {
+  doc.hash = draft.base_hash = await contentHash(doc.content)
   await start(); await open()
   const original = draft.content
   const hash = '1cd153041b3d879295c47092b98f7458eb01d021db67f47e8d7f76d93d8b8ff5'
@@ -164,7 +166,7 @@ it('unlocks the editor after reviewing and cancelling an earlier image import', 
   await button('Cancel original intent').trigger('click'); await flushPromises()
   expect(host.mobileRequest.mock.calls.map(([r]) => r).filter(r => ['cancel_image', 'apply_image'].includes(r.kind)))
     .toEqual([{ kind: 'cancel_image', operation_id: 'prior-import' }])
-  expect(button('Add image').attributes('disabled')).toBeUndefined()
+  await vi.waitFor(() => expect(button('Add image').attributes('disabled')).toBeUndefined())
   expect(draft.content).toBe(original)
   expect(doc.content).toBe(original)
 })
@@ -557,7 +559,7 @@ for (const action of ['create', 'copy']) {
 async function startBoardSwitch(review: 'image' | 'save' | null) {
   doc.path = draft.path = 'board.canvas'
   doc.content = draft.content = board('first')
-  if (review === 'save') doc.hash = draft.base_hash = await contentHash(doc.content)
+  if (review) doc.hash = draft.base_hash = await contentHash(doc.content)
   if (review === 'image') image = pendingBoardImage('first-image')
   if (review === 'save') prepareBoardSave('first-save')
   const other = { ...doc, file_id: 'file-b', path: 'other.canvas', content: board('second') }
@@ -574,6 +576,7 @@ async function startBoardSwitch(review: 'image' | 'save' | null) {
       if (!await gate) throw Error('FILE_NOT_FOUND')
       doc = other
       draft = { ...draft, id: 'draft-b', file_id: other.file_id, path: other.path, content: other.content, edit_session: 'lease-b' }
+      if (review === 'image') doc.hash = draft.base_hash = createHash('sha256').update(doc.content).digest('hex')
       image = review === 'image' ? pendingBoardImage('second-image') : null
       if (review === 'save') prepareBoardSave('second-save')
       return snapshot()
@@ -1236,6 +1239,7 @@ it('keeps flushed edits but drops the previous undo stack on Canvas checkout', a
 it('binds the pending image from a second Canvas checkout even with identical draft keys', async () => {
   doc.path = draft.path = 'board.canvas'
   doc.content = draft.content = '{"nodes":[],"edges":[]}'
+  doc.hash = draft.base_hash = await contentHash(doc.content)
   await start(); await openBoard()
   image = {
     operation_id: 'reopened', draft_id: draft.id, path: draft.path, generation: draft.generation,
@@ -1258,6 +1262,7 @@ for (const action of ['retry', 'cancel'] as const) {
     'respects the Canvas image review boundary on background during ' + action + ' (%s)', async stage => {
       doc.path = draft.path = 'board.canvas'
       doc.content = board('saved')
+      doc.hash = draft.base_hash = await contentHash(doc.content)
       const edited = JSON.parse(board('draft'))
       const ink = emptyHandwriting()
       ink.strokes.push({ id: 'keep', color: '#123456', width: 3, points: [{ x: 9, y: 8, pressure: .7 }] })
@@ -1311,7 +1316,7 @@ for (const action of ['retry', 'cancel'] as const) {
       }
       const expected = action === 'retry' ? original.content_after : original.content_before
       expect(canvas.props('modelValue')).toBe(expected)
-      expect(canvas.props('readOnly')).toBe(false)
+      await vi.waitFor(() => expect(canvas.props('readOnly')).toBe(false))
       expect(draft.content).toBe(expected)
       expect(doc.content).toBe(board('saved'))
       expect(calls().filter(r => /^(apply|cancel|persist|prepare)_/.test(r.kind))).toEqual([{ kind: write, operation_id: 'reviewed' }])
@@ -1324,6 +1329,7 @@ it.each(['lost', 'late failure', 'wrong draft', 'cancel'])(
   'keeps Canvas changes after an image status interruption (%s)', async stage => {
     doc.path = draft.path = 'board.canvas'
     doc.content = board('saved')
+    doc.hash = draft.base_hash = await contentHash(doc.content)
     draft.content = board('original')
     draft.generation = 1
     image = pendingBoardImage('once')
@@ -1368,8 +1374,12 @@ it.each(['lost', 'late failure', 'wrong draft', 'cancel'])(
     expect(app.text()).not.toContain('Retry original content')
     expect(app.text()).not.toContain('Cancel original intent')
     expect(app.text()).toContain(cancelled ? 'Import cancelled' : 'Image imported')
-    await button('Check original result').trigger('click'); await flushPromises()
-    expect(canvas.props('readOnly')).toBe(false)
+    const external = board('external')
+    doc = { ...doc, content: external, hash: await contentHash(external), revision: 2 }
+    await button('Check original result').trigger('click')
+    await vi.waitFor(() => expect(canvas.props('readOnly')).toBe(false))
+    expect(app.get('details.feedback pre').text()).toBe(external)
+    expect(app.text()).not.toContain('Your save was confirmed')
     expect(calls().filter(r => r.kind === 'observe_image')).toEqual(
       Array(2).fill({ kind: 'observe_image', operation_id: 'once' }))
     expect(writes()).toEqual([write])
@@ -1384,7 +1394,8 @@ it.each(['lost', 'late failure', 'wrong draft', 'cancel'])(
     expect(JSON.parse(draft.content)).toEqual(expected)
     expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(draft.content)
     expect(writes()).toEqual([write, expect.objectContaining({ kind: 'persist_draft', content: draft.content })])
-    expect(doc.content).toBe(board('saved'))
+    expect(doc.content).toBe(external)
+    expect(draft.base_hash).toBe(await contentHash(board('saved')))
   },
 )
 
@@ -2425,6 +2436,7 @@ it.each(['too long', 'committed invalid', 'unchanged', 'at limit'])(
   'checks a reopened Canvas image against the editor before reporting success (%s)', async variant => {
     doc.path = draft.path = 'board.canvas'
     doc.content = draft.content = board('keep')
+    doc.hash = draft.base_hash = await contentHash(doc.content)
     const before = clone(draft)
     const id = 'a'.repeat(variant === 'at limit' ? 122 : 123)
     image = pendingBoardImage(id)
@@ -2445,7 +2457,7 @@ it.each(['too long', 'committed invalid', 'unchanged', 'at limit'])(
       expect(writes()).toEqual([{ kind: 'apply_image', operation_id: id }])
       expect(canvas.props('modelValue')).toBe(original.content_after)
       expect(canvas.emitted('update:modelValue')).toHaveLength(1)
-      expect(canvas.props('readOnly')).toBe(false)
+      await vi.waitFor(() => expect(canvas.props('readOnly')).toBe(false))
     } else {
       expect(writes()).toEqual([])
       expect(wrapper!.text()).not.toContain('Image imported')
@@ -2462,7 +2474,7 @@ it.each(['too long', 'committed invalid', 'unchanged', 'at limit'])(
       } else {
         await button('Cancel original intent').trigger('click'); await flushPromises()
         expect(writes()).toEqual([{ kind: 'cancel_image', operation_id: id }])
-        expect(canvas.props('readOnly')).toBe(false)
+        await vi.waitFor(() => expect(canvas.props('readOnly')).toBe(false))
       }
       expect(canvas.props('modelValue')).toBe(before.content)
       expect(canvas.emitted('update:modelValue')).toBeUndefined()
@@ -2475,6 +2487,7 @@ it.each(['too long', 'committed invalid', 'unchanged', 'at limit'])(
 it('applies one reviewed Canvas image after reopening with no unfinished fields', async () => {
   doc.path = draft.path = 'board.canvas'
   doc.content = draft.content = '{"nodes":[],"edges":[]}'
+  doc.hash = draft.base_hash = await contentHash(doc.content)
   const after = JSON.stringify({
     nodes: [{ id: 'image-ready', type: 'file', file: imagePath, x: 10, y: 20, width: 320, height: 240 }],
     edges: [],
@@ -2489,7 +2502,7 @@ it('applies one reviewed Canvas image after reopening with no unfinished fields'
   const canvas = wrapper!.getComponent({ name: 'MobileCanvas' })
   expect(canvas.props('readOnly')).toBe(true)
   await button('Retry original content').trigger('click'); await flushPromises()
-  expect(canvas.props('readOnly')).toBe(false)
+  await vi.waitFor(() => expect(canvas.props('readOnly')).toBe(false))
   expect(canvas.props('modelValue')).toBe(after)
   expect(draft.content).toBe(after)
   expect(host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind === 'apply_image'))
@@ -2500,6 +2513,7 @@ it.each(['before return', 'after return', 'cancel picker', 'replace draft', 'rea
   'keeps the initial Canvas import tied to the foreground draft (%s)', async stage => {
     doc.path = draft.path = 'board.canvas'
     doc.content = board('saved')
+    doc.hash = draft.base_hash = await contentHash(doc.content)
     const edited = JSON.parse(board('edited'))
     const ink = emptyHandwriting()
     ink.strokes.push({ id: 'original', color: '#123456', width: 3, points: [{ x: 9, y: 8, pressure: .7 }] })
@@ -4463,6 +4477,7 @@ it('keeps an unrelated edge when deleting a connection selection from a recovere
 it('retains the selected node and later Canvas text across cancellation and a status recheck', async () => {
   doc.path = draft.path = 'board.canvas'
   doc.content = '{"nodes":[],"edges":[]}'
+  doc.hash = draft.base_hash = await contentHash(doc.content)
   const node = { id: 'keep', type: 'text', x: 0, y: 0, width: 150, height: 100, text: 'later edit' }
   draft.content = JSON.stringify({ nodes: [node], edges: [] })
   draft.generation = 2
@@ -4493,7 +4508,7 @@ it('retains the selected node and later Canvas text across cancellation and a st
   host.mobileRequest.mockImplementation(api)
   await button('Check original result').trigger('click'); await flushPromises()
   const canvas = wrapper!.getComponent({ name: 'MobileCanvas' })
-  expect(canvas.props('readOnly')).toBe(false)
+  await vi.waitFor(() => expect(canvas.props('readOnly')).toBe(false))
   expect(canvas.props('modelValue')).toBe(before.content)
   expect(wrapper!.get('[data-node-id="keep"]').classes()).toContain('selected')
   expect(draft).toEqual(before)

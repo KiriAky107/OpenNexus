@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { createHash } from 'node:crypto'
 import { afterEach, expect, it, vi } from 'vitest'
 import { createImageSession } from './imageSession'
 import { createNoteSession } from './noteSession'
@@ -10,10 +11,13 @@ const imageHash = 'f0f13693f907bc8fce43b63e8ee4b1886d35a2e5cf0b2576f63e606c9201f
 const imagePath = `attachments/f0/${imageHash}.png`
 const clone = <T>(x: T): T => JSON.parse(JSON.stringify(x)) as T
 function harness(mode: 'normal' | 'lost-prepare' | 'lost-apply' = 'normal', canvas = false) {
-  let draft: Draft = { id: 'a', path: canvas ? 'canvas/a.canvas' : 'notes/a.md', file_id: 'file-a', edit_session: 'lease-a', generation: 1, saved_generation: 1, base_hash: 'hash', content: canvas ? '{"nodes":[],"edges":[],"original":"中文 😀"}\r\n' : '😀\r\n原文' }
+  let draft: Draft = { id: 'a', path: canvas ? 'canvas/a.canvas' : 'notes/a.md', file_id: 'file-a', edit_session: 'lease-a', generation: 1, saved_generation: 1, base_hash: '', content: canvas ? '{"nodes":[],"edges":[],"original":"中文 😀"}\r\n' : '😀\r\n原文' }
+  draft.base_hash = createHash('sha256').update(draft.content).digest('hex')
+  const saved = { file_id: 'file-a', path: draft.path, content: draft.content, hash: draft.base_hash,
+    revision: 1, deleted: false, is_folder: false }
   let intent: ImageIntent | null = null, drop = true
   const calls: MobileRequest[] = []
-  const snapshot = (): DraftView => clone({ draft, current: null, current_error: null, pending_save: null, pending_mutation: null, pending_image: intent?.state === 'prepared' ? intent : null })
+  const snapshot = (): DraftView => clone({ draft, current: draft.file_id ? saved : null, current_error: null, pending_save: null, pending_mutation: null, pending_image: intent?.state === 'prepared' ? intent : null })
   const rpc = (async (request: MobileRequest) => {
     calls.push(clone(request))
     switch (request.kind) {
@@ -443,6 +447,62 @@ it.each(['Canvas', 'Markdown', 'lost apply', 'new draft'])(
   },
 )
 
+for (const action of ['retry', 'cancel'] as const) {
+  it.each(['external', 'restored', 'moved', 'missing', 'foreign', 'invalid hash', 'ambiguous', 'unfiled', 'read error'])(
+    'checks the original Canvas file independently of image ' + action + ' (%s)', async scenario => {
+      const unfiled = scenario === 'unfiled'
+      const h = harness('lost-prepare', true)
+      const base = h.draft().base_hash
+      if (unfiled) Object.assign(h.draft(), { file_id: null, base_hash: '', saved_generation: 0 })
+      await h.notes.openDraft('a'); h.image.bind()
+      const content = '{"nodes":[],"edges":[],"external":true}'
+      const other = { file_id: 'file-a', path: h.draft().path, content, revision: 2,
+        hash: createHash('sha256').update(content).digest('hex'), deleted: false, is_folder: false }
+      if (!unfiled) {
+        h.replies.status = view => ({ ...view, current: { ...other } })
+        await h.notes.checkResult()
+        expect(h.notes.state.savedVersionChanged).toBe(true)
+      }
+      const before = clone(h.notes.state.view)
+      await h.image.importFile(h.file, { x: 30, y: 70 }, h.key, 1)
+      await h.image.check()
+      const original = clone(h.image.state.pending!)
+      const reply = { ...other }
+      h.replies.status = view => {
+        if (scenario === 'restored') return view
+        if (scenario === 'missing') return { ...view, current: null, current_error: 'FILE_NOT_FOUND' }
+        if (scenario === 'read error') return { ...view, current: null, current_error: 'FILESYSTEM_ERROR' }
+        if (scenario === 'foreign') reply.file_id = 'replacement'
+        if (scenario === 'moved') reply.path = 'moved.canvas'
+        if (scenario === 'invalid hash') reply.content = 'different'
+        return { ...view, current: reply, current_error: scenario === 'ambiguous' ? 'FILE_NOT_FOUND' : null }
+      }
+      await h.image[action]()
+      const accepted = ['external', 'restored', 'moved', 'missing'].includes(scenario)
+      if (!accepted) {
+        expect(h.notes.state.view).toEqual(before)
+        expect(h.notes.state.savedVersionChanged).toBe(!unfiled)
+        expect(h.image.state.pending?.state).toBe(action === 'retry' ? 'committed' : 'cancelled')
+        expect(h.image.state.unknown).toBe(true)
+        h.replies.status = view => unfiled ? view : { ...view, current: { ...other } }
+        await h.image.check()
+      }
+      reply.content = 'mutated after receipt'
+      expect(h.notes.state.savedVersionChanged).toBe(!['restored', 'missing', 'unfiled'].includes(scenario))
+      expect(h.notes.state.lastSaveConfirmed).toBe(false)
+      expect(h.notes.unavailableSaveTarget()).toBe(scenario === 'missing' || scenario === 'moved')
+      if (h.notes.state.savedVersionChanged) expect(h.notes.state.view!.current!.content).toBe(content)
+      expect(h.notes.state.view!.draft.base_hash).toBe(unfiled ? '' : base)
+      expect(h.notes.state.savedGeneration).toBe(unfiled ? 0 : 1)
+      expect(h.notes.state.content).toBe(action === 'retry' ? original.content_after : original.content_before)
+      expect(h.image.state.pending).toBeNull()
+      expect(h.inserted()).toBe(action === 'retry' ? 1 : 0)
+      expect(writes(h.calls)).toEqual([{ kind: action === 'retry' ? 'apply_image' : 'cancel_image', operation_id: original.operation_id }])
+      expect(h.calls.some(r => r.kind.endsWith('_save') || r.kind === 'persist_draft')).toBe(false)
+    },
+  )
+}
+
 it.each(['base', 'missing image'])('does not adopt a mismatched committed image status (%s)', async variant => {
   const h = await interruptedCanvas()
   await h.image.check()
@@ -602,6 +662,25 @@ it('keeps the current editor when a changed reopened Canvas image is reported co
   expect(h.notes.state.content).toBe(before)
   expect(h.image.state.error).toBe('MOBILE_IMAGE_NOT_CONFIRMED')
   expect(writes(h.calls)).toEqual([])
+})
+
+it.each(['retry', 'cancel'] as const)('ignores stale Canvas image %s during file verification', async action => {
+  const h = await reopenedCanvas('valid')
+  const next = { ...h.image.state.pending!, operation_id: 'next-image' }
+  const digest = crypto.subtle.digest.bind(crypto.subtle)
+  const hashing = vi.spyOn(crypto.subtle, 'digest').mockImplementationOnce(async (algorithm, data) => {
+    h.notes.state.view!.pending_image = next
+    h.image.bind()
+    return digest(algorithm, data)
+  })
+  try {
+    await h.image[action]()
+    expect(hashing).toHaveBeenCalledTimes(1)
+    expect(h.image.state.pending).toEqual(next)
+    expect(h.notes.state.view!.pending_image).toEqual(next)
+    expect(h.notes.state.persistedGeneration).toBe(1)
+    expect(writes(h.calls)).toEqual([{ kind: action === 'retry' ? 'apply_image' : 'cancel_image', operation_id: 'old' }])
+  } finally { hashing.mockRestore() }
 })
 
 it.each(['retry', 'cancel'] as const)('keeps a new binding across the Canvas image review boundary during %s status', async action => {
