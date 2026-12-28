@@ -1397,6 +1397,59 @@ for (const terminal of ['cancelled', 'committed'] as const) {
   )
 }
 
+it.each(['switch', 'create', 'copy'])(
+  'leaves no stale Canvas error after image recovery blocked a %s', async action => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = board('saved')
+    doc.hash = draft.base_hash = await contentHash(doc.content)
+    draft.content = board('local')
+    draft.generation = 1
+    image = pendingBoardImage('insert')
+    const disk = clone(doc), original = clone(image)
+    const other = { ...doc, file_id: 'other', path: 'other.canvas' }
+    let reads = 0
+    host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+      if (r.kind === 'list_notes') return { items: [doc, other], total: 2, directories: [], unsearched_large_notes: 0 }
+      if (r.kind === 'read_image') return { content_base64: 'iVBORw0KGgpw' }
+      if (r.kind === 'draft_status' && ++reads === 1) throw Error('MOBILE_HOST_INTERRUPTED')
+      return api(r)
+    })
+    const app = await start()
+    await openBoard()
+    const canvas = app.getComponent({ name: 'MobileCanvas' })
+    host.mobileRequest.mockClear()
+    await button('Retry original content').trigger('click')
+    await vi.waitFor(() => expect(app.text()).toContain('MOBILE_HOST_INTERRUPTED'))
+    if (action === 'switch') {
+      await app.get('.tree-node[aria-label="other.canvas"]').trigger('click')
+    } else {
+      if (action === 'copy') await button('Keep as a new note').trigger('click')
+      else await app.get('.mobile-files button[aria-label="New note"]').trigger('click')
+      await app.get('.mobile-dialog input').setValue('New/Local')
+      await app.get('.mobile-dialog form').trigger('submit'); await flushPromises()
+      expect(app.get('.mobile-dialog [role="alert"]').text()).toContain('Check the original result')
+      await app.get('.mobile-dialog button[type="button"].quiet').trigger('click')
+    }
+    await flushPromises()
+    expect(canvas.props('readOnly')).toBe(true)
+    expect(app.text()).toContain('Image imported')
+    await button('Check original result').trigger('click')
+    await vi.waitFor(() => expect(canvas.props('readOnly')).toBe(false))
+    expect(app.text()).not.toContain('MOBILE_IMAGE_NOT_CONFIRMED')
+    expect(app.text()).not.toContain('MOBILE_HOST_INTERRUPTED')
+    expect(app.text()).not.toContain('Keep draft again')
+    expect(canvas.props('modelValue')).toBe(original.content_after)
+    expect(draft).toMatchObject({ content: original.content_after, generation: 2, saved_generation: 0 })
+    expect(doc).toEqual(disk)
+    const calls = host.mobileRequest.mock.calls.map(([r]) => r)
+    expect(calls.filter(r => r.kind !== 'read_image')).toEqual([
+      { kind: 'observe_image', operation_id: 'insert' }, { kind: 'apply_image', operation_id: 'insert' },
+      { kind: 'draft_status', draft_id: draft.id }, { kind: 'observe_image', operation_id: 'insert' },
+      { kind: 'draft_status', draft_id: draft.id },
+    ])
+  },
+)
+
 it.each(['lost', 'late failure', 'wrong draft', 'cancel'])(
   'keeps Canvas changes after an image status interruption (%s)', async stage => {
     doc.path = draft.path = 'board.canvas'

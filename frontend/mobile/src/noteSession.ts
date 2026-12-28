@@ -15,6 +15,10 @@ export function requireLinkTarget(doc: NoteDocument | null, path: string): asser
     || !Number.isSafeInteger(doc.revision) || doc.revision < 0) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
 }
 
+// Only this local flush guard belongs to the image review. A host error
+// with the same code still belongs to the operation that received it.
+class ImageStatusPending extends Error {}
+
 interface Capture { epoch: number; id: string; session: string; path: string; generation: number; content: string }
 const knownRejection = new Set(['REVISION_CONFLICT', 'INVALID_OPERATION', 'UNSAFE_PATH', 'FILE_IDENTITY_CHANGED', 'SAVE_REQUIRES_REVIEW', 'DRAFT_SESSION_CHANGED', 'DRAFT_GENERATION_CONFLICT', 'PENDING_SAVE_REQUIRES_REVIEW', 'CANVAS_INVALID', 'CANVAS_TOO_LARGE', 'CANVAS_TOO_COMPLEX'])
 
@@ -304,7 +308,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     if (!current(c)) throw new Error('DRAFT_SESSION_CHANGED')
     // Applying an image already wrote this generation. A background flush must
     // never replace the independent status check with a second draft write.
-    if (imageAwaitingStatus && c.generation === imageAwaitingStatus.generation) throw new Error(imageAwaitingStatus.reason)
+    if (imageAwaitingStatus && c.generation === imageAwaitingStatus.generation) throw new ImageStatusPending(imageAwaitingStatus.reason)
     const draft = state.view!.draft, fileId = draft.file_id
     state.persisting = true
     try {
@@ -594,6 +598,8 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         }
       } else rememberCopy('unknown')
     } catch (error) {
+      // Keep the dialog rejection, without duplicating it in editor feedback.
+      if (error instanceof ImageStatusPending) throw error
       // A native draft may exist even if its receipt was lost or failed validation.
       const code = errorCode(error)
       if (code === 'DRAFT_PATH_IN_USE') rememberCopy('occupied')

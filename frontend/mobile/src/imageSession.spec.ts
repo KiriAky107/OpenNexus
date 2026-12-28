@@ -503,6 +503,32 @@ for (const action of ['retry', 'cancel'] as const) {
   )
 }
 
+it.each(['MOBILE_IMAGE_NOT_CONFIRMED', 'CANVAS_EDITOR_CONTENT_CHANGED', 'DRAFT_SESSION_CHANGED'])(
+  'preserves unrelated feedback while an image status blocks navigation (%s)', async code => {
+    const h = harness('normal', true)
+    await h.notes.openDraft('a'); h.image.bind()
+    h.replies.status = () => { throw Error('MOBILE_HOST_INTERRUPTED') }
+    await h.image.importFile(h.file, { x: 7, y: 10 }, h.key, 1)
+    const content = h.notes.state.content
+    h.notes.reportError(code)
+    await expect(h.notes.openNote('another')).rejects.toThrow('MOBILE_IMAGE_NOT_CONFIRMED')
+    expect(h.notes.state.error).toBe(code)
+    h.replies.status = view => view
+    await h.image.check()
+    expect(h.image.state.pending).toBeNull()
+    expect(h.notes.state).toMatchObject({ error: code, content, persistedGeneration: 2, savedGeneration: 1 })
+    expect(h.calls.some(r => r.kind === 'open_note' || r.kind === 'persist_draft')).toBe(false)
+    expect(writes(h.calls)).toHaveLength(1)
+  },
+)
+
+it('reports an actual checkout failure with the same code as an image guard', async () => {
+  const notes = createNoteSession((async () => { throw Error('MOBILE_IMAGE_NOT_CONFIRMED') }) as NativeRequest)
+  cleanups.push(() => notes.dispose())
+  await expect(notes.openNote('another')).rejects.toThrow('MOBILE_IMAGE_NOT_CONFIRMED')
+  expect(notes.state.error).toBe('MOBILE_IMAGE_NOT_CONFIRMED')
+})
+
 it.each(['base', 'missing image'])('does not adopt a mismatched committed image status (%s)', async variant => {
   const h = await interruptedCanvas()
   await h.image.check()
