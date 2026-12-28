@@ -440,6 +440,11 @@ function beginSelection() {
 }
 function openNote(entry: Entry) {
   if (disposed || session.state.loading || !showNoteResults.value || !notePage.value.items.includes(entry)) return
+  // Reopening the draft rotates its session. A stale checkout could bring back
+  // a prepared image after we already saw its commit or cancellation.
+  const image = images.state.pending
+  if (images.state.busy || (image && image.state !== 'prepared'
+    && (entry.file_id === session.state.view?.draft.file_id || entry.path === image.path))) return
   const active = beginSelection()
   return runEditor(() => session.openNote(entry.file_id, { active }))
 }

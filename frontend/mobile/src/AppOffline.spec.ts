@@ -1325,6 +1325,78 @@ for (const action of ['retry', 'cancel'] as const) {
   )
 }
 
+for (const terminal of ['cancelled', 'committed'] as const) {
+  it.each(['prepared', 'opposite'])(
+    'keeps the ' + terminal + ' Canvas image receipt through file reselection after a contradictory reply (%s)', async reply => {
+      doc.path = draft.path = 'board.canvas'
+      doc.content = board('saved')
+      doc.hash = draft.base_hash = await contentHash(doc.content)
+      draft.content = board('local')
+      draft.generation = 1
+      image = pendingBoardImage('original')
+      // A moved file and a replacement at its old path are separate entries.
+      const moved = reply === 'opposite'
+      if (moved) doc.path = 'moved.canvas'
+      const prepared = clone(image), disk = clone(doc)
+      const cancelled = terminal === 'cancelled'
+      const later = reply === 'prepared' ? 'prepared' : cancelled ? 'committed' : 'cancelled'
+      let fault = true
+      host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+        if (r.kind === 'read_image') return { content_base64: 'iVBORw0KGgpw' }
+        if (r.kind === 'list_notes' && moved) {
+          const replacement = { ...doc, file_id: 'replacement', path: draft.path }
+          return { items: [clone(doc), replacement], total: 2, directories: [], unsearched_large_notes: 0 }
+        }
+        if (r.kind === 'draft_status' && fault) throw Error('MOBILE_HOST_INTERRUPTED')
+        if (image?.state === terminal && fault) {
+          if (r.kind === 'observe_image') return { ...prepared, state: later }
+          if (r.kind === 'open_note') return { ...snapshot(), pending_image: clone(prepared) }
+        }
+        return api(r)
+      })
+      const app = await start()
+      const selectFile = async () => {
+        await app.get(`.tree-node[aria-label="${doc.path}"]`).trigger('click')
+        await flushPromises()
+      }
+      await selectFile()
+      host.mobileRequest.mockClear()
+      const calls = () => host.mobileRequest.mock.calls.map(([r]) => r)
+      const canvas = app.getComponent({ name: 'MobileCanvas' })
+      await button(cancelled ? 'Cancel original intent' : 'Retry original content').trigger('click')
+      await vi.waitFor(() => expect(app.text()).toContain('MOBILE_HOST_INTERRUPTED'))
+      const kept = clone(draft)
+      await button('Check original result').trigger('click'); await flushPromises()
+      expect(app.text()).toContain('MOBILE_IMAGE_NOT_CONFIRMED')
+      expect(app.text()).toContain(cancelled ? 'Import cancelled' : 'Image imported')
+      expect(app.text()).not.toContain('Retry original content')
+      expect(app.text()).not.toContain('Cancel original intent')
+      expect(calls().filter(r => r.kind === 'draft_status')).toHaveLength(1)
+      await selectFile()
+      if (moved) await openBoard()
+      expect(app.text()).not.toContain('Retry original content')
+      expect(app.text()).not.toContain('Cancel original intent')
+      expect(calls().some(r => r.kind === 'open_note')).toBe(false)
+      expect(canvas.props('readOnly')).toBe(true)
+      expect(canvas.props('modelValue')).toBe(kept.content)
+      fault = false
+      await button('Check original result').trigger('click')
+      await vi.waitFor(() => expect(canvas.props('readOnly')).toBe(false))
+      expect(app.text()).not.toContain('MOBILE_IMAGE_NOT_CONFIRMED')
+      expect(calls().filter(r => r.kind === 'observe_image')).toEqual(
+        Array(3).fill({ kind: 'observe_image', operation_id: prepared.operation_id }))
+      expect(calls().filter(r => /^(apply|cancel|persist|prepare)_/.test(r.kind))).toEqual([
+        { kind: cancelled ? 'cancel_image' : 'apply_image', operation_id: prepared.operation_id },
+      ])
+      expect(draft).toEqual(kept)
+      expect(doc).toEqual(disk)
+      expect(kept.content).toBe(cancelled ? prepared.content_before : prepared.content_after)
+      await selectFile()
+      expect(calls().filter(r => r.kind === 'open_note')).toEqual([{ kind: 'open_note', file_id: disk.file_id }])
+    },
+  )
+}
+
 it.each(['lost', 'late failure', 'wrong draft', 'cancel'])(
   'keeps Canvas changes after an image status interruption (%s)', async stage => {
     doc.path = draft.path = 'board.canvas'
