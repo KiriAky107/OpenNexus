@@ -4733,6 +4733,38 @@ it('keeps recovered Canvas handwriting separate from background edits and undo',
   expect(doc.content).toBe(board('saved'))
 })
 
+it.each(['drag', 'resize'])('persists a completed %s despite delayed fields on a recovered Canvas draft', async action => {
+  doc.path = draft.path = 'board.canvas'
+  doc.content = board('saved')
+  draft.content = board('recovered') + '\r\n'
+  draft.generation = 2
+  const before = clone(draft)
+  const app = await start()
+  await app.get('button[title="Recover drafts"]').trigger('click'); await flushPromises()
+  await app.get('.notes-page .note-row').trigger('click'); await flushPromises()
+  await selectBoardText()
+  const canvas = app.getComponent({ name: 'MobileCanvas' })
+  const old = app.get<HTMLInputElement>(action === 'drag' ? 'input[aria-label="x"]' : 'input[aria-label="width"]')
+  const touch = { pointerId: 3, button: 0, clientX: 15, clientY: 15 }
+  const viewport = app.get('.canvas-viewport')
+  host.mobileRequest.mockClear()
+  await app.get(action === 'drag' ? '[data-node="a"]' : '[data-resize]').trigger('pointerdown', touch)
+  await viewport.trigger('pointermove', { ...touch, clientX: 65 })
+  await viewport.trigger('pointerup', { ...touch, clientX: 65 })
+  const accepted = String(canvas.props('modelValue'))
+  const expected = JSON.parse(before.content)
+  expected.nodes[0][action === 'drag' ? 'x' : 'width'] += 50
+  expect(JSON.parse(accepted)).toEqual(expected)
+  await old.setValue('800')
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+  try { document.dispatchEvent(new Event('visibilitychange')); await flushPromises() }
+  finally { visibility.mockRestore() }
+  expect(canvas.emitted('update:modelValue')).toEqual([[accepted]])
+  expect(draft).toEqual({ ...before, generation: 3, content: accepted })
+  expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'persist_draft')).toHaveLength(1)
+  expect(doc.content).toBe(board('saved'))
+})
+
 it.each(['edit', 'delete', 'undo', 'duplicate', 'paste'])(
   'ignores a late drag release after %s on a recovered Canvas draft', async action => {
     doc.path = draft.path = 'board.canvas'

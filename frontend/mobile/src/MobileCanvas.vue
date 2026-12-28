@@ -151,8 +151,15 @@ function notify() {
   revision.value++
   emit('update:modelValue', model.source)
 }
+function commitGesture() {
+  // A move or resize keeps the selection. Retire its old inputs before
+  // notifying the parent, while Vue may still be showing the previous geometry.
+  if (panel.value) retireProperties()
+  rawFields.value = Object.create(null)
+  notify()
+}
 function initialize(source: string) {
-  try { model = new CanvasModel(source); gestures = new CanvasGestures(model, notify); geometry = new CanvasGeometry(model.document); invalid.value = false; revision.value++ }
+  try { model = new CanvasModel(source); gestures = new CanvasGestures(model, commitGesture); geometry = new CanvasGeometry(model.document); invalid.value = false; revision.value++ }
   catch { invalid.value = true; model = undefined; gestures = undefined; geometry = undefined }
 }
 initialize(props.modelValue)
@@ -348,7 +355,7 @@ function up(event: PointerEvent) {
   if (!gestures?.pointers.has(event.pointerId)) return
   const endpoint = withinConnectionTap(event) ? connectionTap?.nodeId : undefined
   connectionTap = undefined
-  try { if (gestures.up(event.pointerId)) rawFields.value = Object.create(null) } catch { localError.value = copy.value.invalidValue }
+  try { gestures.up(event.pointerId) } catch { localError.value = copy.value.invalidValue }
   try { host.value?.releasePointerCapture?.(event.pointerId) }
   catch { /* An implicit release must not interrupt a completed edit or endpoint tap. */ }
   revision.value++

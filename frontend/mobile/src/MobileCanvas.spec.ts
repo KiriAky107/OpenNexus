@@ -848,6 +848,65 @@ async function previewGesture(wrapper: ReturnType<typeof mount>, target: string)
   await pointer(wrapper, '.canvas-viewport', 'pointermove', { pointerId: 1, clientX: 75, clientY: 95 })
 }
 
+it.each([
+  ['drag', '[data-node="a"]', 'x', '70', 'y', '90'],
+  ['resize', '[data-resize]', 'width', '350', 'height', '240'],
+])('protects a completed %s from stale property events before and after rendering', async (_, target, first, x, second, y) => {
+  const wrapper = setup()
+  try {
+    await select(wrapper)
+    await button(wrapper, 'Properties').trigger('click')
+    const field = (name: string) => wrapper.get<HTMLInputElement>(`input[aria-label="${name}"]`)
+    const old = field(first), other = field(second)
+    await previewGesture(wrapper, target)
+    const render = pointer(wrapper, '.canvas-viewport', 'pointerup', { pointerId: 1 })
+    old.element.value = '555'
+    old.element.dispatchEvent(new Event('input', { bubbles: true }))
+    await render
+    await other.setValue('666')
+    expect(wrapper.emitted('update:modelValue')).toHaveLength(1)
+    expect(field(first).element.value).toBe(x)
+    expect(field(second).element.value).toBe(y)
+    const moved = wrapper.vm.source()
+    expect(JSON.parse(moved).nodes[0]).toEqual({ ...JSON.parse(original).nodes[0], [first]: Number(x), [second]: Number(y) })
+    await field(first).setValue('400')
+    const edited = wrapper.vm.source()
+    expect(JSON.parse(edited).nodes[0][first]).toBe(400)
+    wrapper.vm.undo()
+    expect(wrapper.vm.source()).toBe(moved)
+    wrapper.vm.undo()
+    expect(wrapper.vm.source()).toBe(original)
+    wrapper.vm.redo()
+    expect(wrapper.vm.source()).toBe(moved)
+    wrapper.vm.redo()
+    expect(wrapper.vm.source()).toBe(edited)
+  } finally { wrapper.unmount() }
+})
+
+it.each(['cancel', 'tap', 'pinch'])('keeps the focused Canvas field through a %s without a node edit', async action => {
+  const wrapper = mount(MobileCanvas, { attachTo: document.body, props: { modelValue: original, language: 'en' } })
+  try {
+    await select(wrapper)
+    await button(wrapper, 'Properties').trigger('click')
+    const width = wrapper.get<HTMLInputElement>('input[aria-label="width"]')
+    width.element.focus()
+    if (action === 'tap') await select(wrapper)
+    else {
+      await previewGesture(wrapper, '[data-resize]')
+      if (action === 'pinch') {
+        await pointer(wrapper, '.canvas-viewport', 'pointerdown', { pointerId: 2, button: 0, clientX: 5, clientY: 10 })
+        await pointer(wrapper, '.canvas-viewport', 'pointerup', { pointerId: 2 })
+      } else await pointer(wrapper, '.canvas-viewport', 'pointercancel', { pointerId: 1 })
+      await pointer(wrapper, '.canvas-viewport', 'pointerup', { pointerId: 1 })
+    }
+    expect(document.activeElement).toBe(width.element)
+    expect(wrapper.vm.source()).toBe(original)
+    await width.setValue('432')
+    expect(JSON.parse(wrapper.vm.source()).nodes[0].width).toBe(432)
+    expect(wrapper.emitted('update:modelValue')).toHaveLength(1)
+  } finally { wrapper.unmount() }
+})
+
 it.each(['drag', 'resize'])('drops a pending %s when an incomplete width takes over', async action => {
   const wrapper = setup()
   try {
