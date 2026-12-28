@@ -74,6 +74,31 @@ it.each([
   } finally { wrapper.unmount() }
 })
 
+it.each(['width', 'Source node', 'Label'])('rejects delayed %s events from a suspended property form', async name => {
+  const wrapper = mount(MobileCanvas, { props: { modelValue: original, language: 'en' } })
+  const page = globalThis.document
+  const visibility = vi.spyOn(page, 'visibilityState', 'get').mockReturnValue('visible')
+  const field = () => wrapper.get<HTMLInputElement | HTMLSelectElement>(`.canvas-property-fields [aria-label="${name}"]`)
+  try {
+    await wrapper.get('[data-node="text"]').trigger('keydown.enter')
+    if (name === 'Source node') await wrapper.findAll('.canvas-node-list button').find(item => item.text() === 'Properties edge original')!.trigger('click')
+    const old = field()
+    if (name === 'width') await old.setValue('')
+    const confirmed = old.element.value
+    visibility.mockReturnValue('hidden')
+    page.dispatchEvent(new Event('visibilitychange'))
+    await wrapper.vm.$nextTick()
+    visibility.mockReturnValue('visible')
+    page.dispatchEvent(new Event('visibilitychange'))
+    await old.setValue(name === 'width' ? '330' : 'group')
+    expect(field().element.value).toBe(confirmed)
+    expect(wrapper.vm.source()).toBe(original)
+    expect(wrapper.vm.canInsertImage()).toBe(name !== 'width')
+    await field().setValue(name === 'width' ? '270' : 'group')
+    expect(wrapper.emitted('update:modelValue')).toHaveLength(1)
+  } finally { visibility.mockRestore(); wrapper.unmount() }
+})
+
 it('ignores late node input before the selection has rendered', async () => {
   const wrapper = mount(MobileCanvas, { props: { modelValue: original, language: 'en' } })
   try {

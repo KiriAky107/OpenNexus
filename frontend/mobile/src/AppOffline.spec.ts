@@ -712,6 +712,74 @@ it.each(['confirmed', 'no edit', 'storage full'])('flushes only confirmed Canvas
   } finally { visibility.mockRestore() }
 })
 
+it.each(['before render', 'resumed', 'late end', 'lost reply', 'storage full', 'undo'])(
+  'protects confirmed Canvas input across suspension after composition ended (%s)', async stage => {
+    doc.path = draft.path = 'board.canvas'
+    const original = board('original')
+    doc.content = draft.content = original
+    const app = await start()
+    await openBoard()
+    const old = await selectBoardText()
+    const canvas = app.getComponent({ name: 'MobileCanvas' })
+    const writes: MobileRequest[] = []
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+      if (r.kind === 'persist_draft' || r.kind.endsWith('_save')) writes.push(r)
+      if (r.kind === 'persist_draft' && writes.length === 1) {
+        await gate
+        if (stage === 'storage full') throw Error('DISK_FULL')
+        if (stage === 'lost reply') { await api(r); throw Error('MOBILE_HOST_INTERRUPTED') }
+      }
+      return api(r)
+    })
+    const visibility = vi.spyOn(document, 'visibilityState', 'get')
+    const show = (value: 'visible' | 'hidden') => {
+      visibility.mockReturnValue(value)
+      document.dispatchEvent(new Event('visibilitychange'))
+    }
+    try {
+      await old.trigger('compositionstart')
+      await old.setValue('第一段')
+      await old.trigger('compositionend')
+      const first = canvas.props('modelValue')
+      expect(JSON.parse(first).nodes[0].text).toBe('第一段')
+      show('hidden')
+      if (stage === 'before render') {
+        old.element.value = 'late input'
+        old.element.dispatchEvent(new Event('input', { bubbles: true }))
+      }
+      await flushPromises()
+      expect(writes).toHaveLength(1)
+      expect(canvas.props('modelValue')).toBe(first)
+      show('visible')
+      const current = app.get<HTMLTextAreaElement>('.canvas-properties textarea')
+      await current.trigger('compositionstart')
+      await current.setValue('第二段 \u{1F600}')
+      if (stage === 'late end') {
+        old.element.value = 'late end'
+        await old.trigger('compositionend')
+        expect(canvas.props('modelValue')).toBe(first)
+      }
+      await current.trigger('compositionend')
+      const second = canvas.props('modelValue')
+      expect(JSON.parse(second).nodes[0].text).toBe('第二段 \u{1F600}')
+      if (stage === 'resumed') await old.setValue('stale')
+      if (stage === 'undo') await button('Undo').trigger('click')
+      const expected = stage === 'undo' ? first : second
+      expect(canvas.props('modelValue')).toBe(expected)
+      show('hidden'); show('hidden')
+      release(); await flushPromises()
+      const owner = { kind: 'persist_draft', draft_id: draft.id, edit_session: draft.edit_session }
+      expect(writes).toEqual([{ ...owner, content: first, generation: 1 },
+        { ...owner, content: expected, generation: stage === 'undo' ? 3 : 2 }])
+      expect(draft.content).toBe(expected)
+      expect(canvas.props('modelValue')).toBe(expected)
+      expect(doc.content).toBe(original)
+    } finally { release(); visibility.mockRestore() }
+  },
+)
+
 it.each(['node', 'edge', 'two fields', 'no edit', 'storage full'])(
   'persists only confirmed suspended Canvas properties and accepts the next edit (%s)', async mode => {
     doc.path = draft.path = 'board.canvas'

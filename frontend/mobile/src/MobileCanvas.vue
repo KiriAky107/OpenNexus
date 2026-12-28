@@ -591,12 +591,10 @@ function visibility() {
   if (document.visibilityState !== 'hidden') return
   interruptRepair()
   interruptReference()
-  if (composingControls.size) {
-    // Block late IME events before the DOM updates. Keep confirmed values
-    // and invalid fields, but never persist an unfinished composition.
-    retireProperties()
-    cancelPropertyCompositions()
-  }
+  // A final input or change can arrive even after compositionend. Retire
+  // the form and its undo batch before flushing, keeping confirmed and invalid fields.
+  if (panel.value) retireProperties()
+  cancelPropertyCompositions()
   cancel()
   closeToolbar()
 }
