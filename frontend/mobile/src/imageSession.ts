@@ -286,9 +286,17 @@ export function createImageSession(notes: ReturnType<typeof createNoteSession>, 
         state.pending = original
         pendingLookup = null
       }
-      const observed = await rpc<ImageIntent>({ kind: 'observe_image', operation_id: original.operation_id })
+      const retainSentCopies = notes.beginImageCheck(original)
+      let observed: ImageIntent
+      try {
+        observed = await rpc<ImageIntent>({ kind: 'observe_image', operation_id: original.operation_id })
+      } catch (error) {
+        if (active() && errorCode(error) === 'MOBILE_HOST_INTERRUPTED') retainSentCopies?.()
+        throw error
+      }
       if (!active()) return
       requireReceipt(observed, original, ['prepared', 'committed', 'cancelled'])
+      retainSentCopies?.()
       state.unknown = false
       // Discovery is read-only. Only act on an operation shown before this request.
       if (observed.state !== 'prepared' || !reviewed || action === 'check') return accept(observed, active)

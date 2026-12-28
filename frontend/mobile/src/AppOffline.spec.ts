@@ -1524,7 +1524,7 @@ it.each(['lost', 'late failure', 'wrong draft', 'cancel'])(
   },
 )
 
-it.each(['rotated', 'missing', 'session error', 'lost copy', 'wrong copy', 'foreign draft', 'empty lease', 'transient', 'recheck', 'in flight'])(
+it.each(['rotated', 'missing', 'session error', 'lost copy', 'wrong copy', 'foreign draft', 'empty lease', 'transient', 'recheck', 'renewed check', 'in flight'])(
   'protects the imported Canvas when the image checkout changes (%s)', async scenario => {
     doc.path = draft.path = 'board.canvas'
     doc.content = board('saved')
@@ -1539,11 +1539,16 @@ it.each(['rotated', 'missing', 'session error', 'lost copy', 'wrong copy', 'fore
     const path = 'New/Recovery.canvas'
     let release!: () => void
     const gate = new Promise<void>(resolve => { release = resolve })
-    let reads = 0
+    let reads = 0, interruptObservation = scenario === 'renewed check'
     host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
       if (request.kind === 'read_image') return { content_base64: 'iVBORw0KGgpw' }
+      if (interruptObservation && request.kind === 'observe_image' && reads === 1) {
+        interruptObservation = false
+        throw Error('MOBILE_HOST_INTERRUPTED')
+      }
       if (request.kind === 'draft_status') {
         reads++
+        if (scenario === 'renewed check') throw Error('DRAFT_SESSION_CHANGED')
         if (scenario === 'missing') throw Error('DRAFT_NOT_FOUND')
         if (scenario === 'session error') throw Error('DRAFT_SESSION_CHANGED')
         if (scenario === 'transient' || reads > 1) throw Error('MOBILE_HOST_INTERRUPTED')
@@ -1585,7 +1590,16 @@ it.each(['rotated', 'missing', 'session error', 'lost copy', 'wrong copy', 'fore
       }
     } finally { release() }
     await flushPromises()
-    if (scenario === 'recheck') {
+    if (scenario === 'renewed check') {
+      await button('Check original result').trigger('click'); await flushPromises()
+      expect(reads).toBe(1)
+      await button('Keep as a new note').trigger('click')
+      await app.get('.mobile-dialog input').setValue('New/Recovery')
+      await app.get('.mobile-dialog form').trigger('submit'); await flushPromises()
+      expect(app.get('.mobile-dialog form').text()).toContain('Check the original result')
+      await button('Cancel').trigger('click')
+    }
+    if (scenario === 'recheck' || scenario === 'renewed check') {
       await button('Check original result').trigger('click'); await flushPromises()
       expect(reads).toBe(2)
     }
@@ -1595,7 +1609,7 @@ it.each(['rotated', 'missing', 'session error', 'lost copy', 'wrong copy', 'fore
     const form = app.get('.mobile-dialog form')
     await form.get('input').setValue('New/Recovery')
     await check.trigger('click'); await flushPromises()
-    expect(reads).toBe(scenario === 'recheck' ? 2 : 1)
+    expect(reads).toBe(scenario === 'recheck' || scenario === 'renewed check' ? 2 : 1)
     await form.trigger('submit'); await flushPromises()
     if (['foreign draft', 'empty lease', 'transient', 'recheck'].includes(scenario)) {
       expect(writes()).toEqual([applied])
@@ -1828,7 +1842,8 @@ it.each(['resume', 'missing source', 'wrong draft', 'changed content', 'same lea
   },
 )
 
-it.each(['changed', 'missing', 'occupied', 'foreign reply', 'missing identity', 'disk error', 'recovered'])(
+it.each(['changed', 'missing', 'occupied', 'foreign reply', 'missing identity', 'disk error', 'recovered',
+  'observe interrupted', 'observe wrong id', 'observe wrong content', 'observe rollback', 'observe missing', 'observe then status'])(
   'requires a fresh match for a lost image rescue after checking the original (%s)', async stage => {
     doc.path = draft.path = 'board.canvas'
     doc.content = board('saved')
@@ -1838,9 +1853,21 @@ it.each(['changed', 'missing', 'occupied', 'foreign reply', 'missing identity', 
     const original = clone(image)
     doc.hash = draft.base_hash = await contentHash(doc.content)
     const path = 'New/Recovery.canvas', sessionHash = await contentHash('created')
-    let reads = 0
+    const observe = stage.startsWith('observe ')
+    let reads = 0, observations = 0
     host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
       if (r.kind === 'read_image') return { content_base64: 'iVBORw0KGgpw' }
+      if (r.kind === 'observe_image' && observe && reads > 0) {
+        if (++observations === 2) {
+          if (stage === 'observe then status') return api(r)
+          throw Error('MOBILE_HOST_INTERRUPTED')
+        }
+        if (stage === 'observe wrong id') return { ...image, operation_id: 'other' }
+        if (stage === 'observe wrong content') return { ...image, content_after: board('different') }
+        if (stage === 'observe rollback') return original
+        if (stage === 'observe missing') throw Error('DRAFT_NOT_FOUND')
+        throw Error('MOBILE_HOST_INTERRUPTED')
+      }
       if (r.kind === 'draft_status') {
         if (++reads === 1) throw Error(stage === 'missing' ? 'DRAFT_NOT_FOUND' : 'DRAFT_SESSION_CHANGED')
         if (reads === 2 && stage === 'foreign reply') return { ...snapshot(), draft: { ...draft, id: 'other' } }
@@ -1868,7 +1895,10 @@ it.each(['changed', 'missing', 'occupied', 'foreign reply', 'missing identity', 
     for (let i = 0; i < (recovered ? 1 : 2); i++) {
       await button('Check original result').trigger('click'); await flushPromises()
     }
-    expect(reads).toBe(recovered ? 2 : 3)
+    if (observe) {
+      expect(observations).toBe(2)
+      expect(reads).toBe(stage === 'observe then status' ? 2 : 1)
+    } else expect(reads).toBe(recovered ? 2 : 3)
     if (recovered) await vi.waitFor(() => expect(app.getComponent({ name: 'MobileCanvas' }).props('readOnly')).toBe(false))
     await button('Keep as a new note').trigger('click')
     const form = app.get('.mobile-dialog form'), input = form.get<HTMLInputElement>('input')
@@ -1883,7 +1913,7 @@ it.each(['changed', 'missing', 'occupied', 'foreign reply', 'missing identity', 
     await form.trigger('submit'); await flushPromises()
     await button('Check local copy').trigger('click')
     await vi.waitFor(() => expect(form.text()).toContain('matching local draft'))
-    const resume = stage === 'changed' || stage === 'missing'
+    const resume = ['changed', 'missing', 'observe interrupted', 'observe then status'].includes(stage)
     expect(form.text().includes('Open matching draft')).toBe(resume)
     if (resume) {
       await button('Open matching draft').trigger('click')

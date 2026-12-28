@@ -522,6 +522,47 @@ it.each(['MOBILE_IMAGE_NOT_CONFIRMED', 'CANVAS_EDITOR_CONTENT_CHANGED', 'DRAFT_S
   },
 )
 
+it.each(['interrupted', 'cancelled', 'wrong operation', 'missing draft', 'wrong payload'])(
+  'revokes image rescue creation before observing an earlier import (%s)', async stage => {
+    const h = harness('normal', true)
+    await h.notes.openDraft('a'); h.image.bind()
+    h.replies.status = () => { throw Error('DRAFT_NOT_FOUND') }
+    await h.image.importFile(h.file, { x: 7, y: 10 }, h.key, 1)
+    const original = clone(h.image.state.pending!)
+    expect(original.state).toBe('committed')
+    h.notes.reportError('QUOTA_EXCEEDED')
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    h.replies.image = async (_, reply) => {
+      await gate
+      if (stage === 'interrupted') throw Error('MOBILE_HOST_INTERRUPTED')
+      if (stage === 'missing draft') throw Error('DRAFT_NOT_FOUND')
+      if (stage === 'cancelled') return { ...reply, state: 'cancelled' }
+      if (stage === 'wrong operation') return { ...reply, operation_id: 'different' }
+      return { ...reply, content_after: reply.content_before }
+    }
+    const check = h.image.check()
+    try {
+      await expect(h.notes.copy('Before.canvas')).rejects.toThrow('MOBILE_IMAGE_NOT_CONFIRMED')
+    } finally { release(); await check }
+    const code = stage === 'interrupted' ? 'MOBILE_HOST_INTERRUPTED'
+      : stage === 'missing draft' ? 'DRAFT_NOT_FOUND' : 'MOBILE_IMAGE_NOT_CONFIRMED'
+    expect(h.image.state.error).toBe(code)
+    expect(h.image.state.pending).toEqual(original)
+    await expect(h.notes.copy('After.canvas')).rejects.toThrow('MOBILE_IMAGE_NOT_CONFIRMED')
+    expect(h.notes.state.error).toBe('QUOTA_EXCEEDED')
+    expect(h.notes.state.content).toBe(original.content_after)
+    expect(h.calls.filter(r => r.kind === 'draft_status')).toHaveLength(1)
+    expect(h.calls.some(r => r.kind === 'create_draft' || r.kind === 'persist_draft')).toBe(false)
+    h.replies.image = (_, reply) => reply
+    h.replies.status = view => view
+    await h.image.check()
+    expect(h.image.state.pending).toBeNull()
+    expect(h.inserted()).toBe(1)
+    expect(writes(h.calls)).toEqual([{ kind: 'apply_image', operation_id: original.operation_id }])
+  },
+)
+
 it('revokes an unsent image rescue when the original status check restarts during flush', async () => {
   const h = harness('normal', true)
   await h.notes.openDraft('a'); h.image.bind()

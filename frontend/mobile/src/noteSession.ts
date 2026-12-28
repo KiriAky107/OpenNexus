@@ -882,6 +882,21 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       } finally { state.checkingSave = false }
     })
   }
+  function beginImageCheck(intent: ImageIntent) {
+    const previous = imageAwaitingStatus, c = capture()
+    if (!previous || !c || intent.state !== 'committed') return
+    // Invalidate even queued creates before observing the import. Only a new
+    // draft_status can establish that the original edit session is lost.
+    const pending: PendingImageStatus = { ...previous, reason: 'MOBILE_IMAGE_NOT_CONFIRMED', rescuePaths: new Set() }
+    imageAwaitingStatus = pending
+    if (intent.operation_id !== previous.operationId || intent.draft_id !== c.id || intent.path !== c.path
+      || previous.generation !== c.generation || intent.generation + 1 !== c.generation || intent.content_after !== c.content) return
+    return () => {
+      if (imageAwaitingStatus === pending && current(c) && state.generation === c.generation && state.content === c.content) {
+        pending.rescuePaths = previous.rescuePaths
+      }
+    }
+  }
   async function acceptImage(intent: ImageIntent, updateEditor: () => boolean, active?: () => boolean) {
     const c = capture()
     if (!c || c.id !== intent.draft_id || c.path !== intent.path) throw new Error('MOBILE_EDITOR_CONTENT_CHANGED')
@@ -1093,7 +1108,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     get viewEpoch() { return epoch.value },
     get lastCopyPath() { return lastCopyPath },
     reviewCopy, canResumeCopy, openCheckedCopy,
-    state, edit, flush, save, saveBusy, saveUnsettled, unavailableSaveTarget, checkResult, acceptImage, close, reviewDiscard, copy, dispose, clearError, reportError,
+    state, edit, flush, save, saveBusy, saveUnsettled, unavailableSaveTarget, checkResult, beginImageCheck, acceptImage, close, reviewDiscard, copy, dispose, clearError, reportError,
     openNote: (file_id: string, review?: DraftReview) => open({ kind: 'open_note', file_id }, review),
     openDraft: (draft_id: string, review?: DraftReview) => open({ kind: 'open_draft', draft_id }, review),
     create: (path: string, content?: string, active?: () => boolean) => open({ kind: 'create_draft', path, ...(content === undefined ? {} : { content }) }, active && { active }),
