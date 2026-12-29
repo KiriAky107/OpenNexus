@@ -3101,6 +3101,99 @@ it.each([
   } finally { visibility.mockRestore() }
 })
 
+it.each(['rotated session', 'late success', 'foreign receipt', 'changed file'])(
+  'rescues newer Canvas input when image undo is still being kept (%s)', async scenario => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = board('saved')
+    doc.hash = draft.base_hash = await contentHash(doc.content)
+    draft.content = board('recovered') + '\r\n'
+    draft.generation = 1
+    image = pendingBoardImage('reviewed')
+    const before = clone(draft)
+    const external = board('external'), hash = await contentHash(external)
+    const changed = scenario === 'changed file'
+    let retained: Draft | undefined
+    const writes: MobileRequest[] = []
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'read_image') return { content_base64: 'iVBORw0KGgpw' }
+      if (/^(apply|prepare|cancel|persist|discard|create)_/.test(request.kind)) writes.push(request)
+      if (request.kind === 'persist_draft') {
+        if (request.edit_session !== draft.edit_session) throw Error('DRAFT_SESSION_CHANGED')
+        if (request.generation === 3) {
+          const receipt = scenario === 'rotated session' ? null : await api(request)
+          if (changed) doc = { ...doc, content: external, hash, revision: 2 }
+          else draft = { ...draft, edit_session: 'other-session', generation: 4, content: external }
+          await gate
+          if (!receipt) throw Error('DRAFT_SESSION_CHANGED')
+          return scenario === 'foreign receipt' ? clone(draft) : receipt
+        }
+      }
+      if (request.kind === 'apply_save') { pending = null; throw Error('REVISION_CONFLICT') }
+      if (request.kind === 'create_draft') retained = draft
+      return api(request)
+    })
+    const app = await start()
+    await openBoard()
+    const canvas = () => app.getComponent({ name: 'MobileCanvas' })
+    await button('Retry original content').trigger('click')
+    await vi.waitFor(() => expect(canvas().props('readOnly')).toBe(false))
+    await button('Undo').trigger('click')
+    const visibility = vi.spyOn(document, 'visibilityState', 'get')
+    const show = async (value: 'visible' | 'hidden') => {
+      visibility.mockReturnValue(value)
+      document.dispatchEvent(new Event('visibilitychange'))
+      await flushPromises()
+    }
+    const owner = { draft_id: before.id, edit_session: before.edit_session }
+    const initial = [
+      { kind: 'apply_image', operation_id: 'reviewed' },
+      { kind: 'persist_draft', ...owner, generation: 3, content: before.content },
+    ]
+    try {
+      await show('hidden')
+      expect(writes).toEqual(initial)
+      const other = clone(draft), disk = clone(doc)
+      await show('visible')
+      const field = await selectBoardText()
+      await field.setValue('latest edit')
+      const latest = String(canvas().props('modelValue'))
+      expect(JSON.parse(latest).nodes).toEqual([{ ...JSON.parse(before.content).nodes[0], text: 'latest edit' }])
+      release(); await flushPromises()
+      expect(canvas().props('modelValue')).toBe(latest)
+      expect(app.get('.save-status').text()).toBe('Changes not yet kept')
+      if (scenario === 'foreign receipt') expect(app.text()).toContain('MOBILE_EDITOR_CONTENT_CHANGED')
+      const write = { kind: 'persist_draft', ...owner, generation: 4, content: latest }
+      if (changed) {
+        await button('Save').trigger('click')
+        await vi.waitFor(() => expect(app.text()).toContain('REVISION_CONFLICT'))
+        expect(app.get('details.feedback pre').text()).toBe(external)
+      }
+      await app.get('.file-actions summary').trigger('click')
+      await button('Keep as a new note').trigger('click')
+      await app.get('.mobile-dialog input').setValue('Rescued')
+      await app.get('.mobile-dialog form').trigger('submit'); await flushPromises()
+      expect(draft).toMatchObject({ path: 'Rescued.canvas', content: latest, file_id: null, generation: 1 })
+      expect(canvas().props('modelValue')).toBe(latest)
+      await (await selectBoardText()).setValue('copy only')
+      const copied = String(canvas().props('modelValue'))
+      expect(JSON.parse(copied).nodes[0].text).toBe('copy only')
+      await field.setValue('late old editor input')
+      await show('hidden')
+      expect(canvas().props('modelValue')).toBe(copied)
+      expect(draft).toMatchObject({ path: 'Rescued.canvas', content: copied, generation: 2 })
+      expect(retained).toEqual(changed ? { ...other, generation: 4, content: latest } : other)
+      expect(writes).toEqual([...initial, write, ...(changed ? [
+        { kind: 'prepare_save', ...owner, generation: 4 },
+        { kind: 'apply_save', operation_id: 'original-native-save' },
+      ] : []), { kind: 'create_draft', path: 'Rescued.canvas', content: latest },
+      { kind: 'persist_draft', draft_id: 'new-draft', edit_session: 'new-lease', generation: 2, content: copied }])
+      expect(doc).toEqual(disk)
+    } finally { release(); visibility.mockRestore() }
+  },
+)
+
 it.each(['width', 'composition'])('keeps unfinished %s input if a Canvas picker returns late', async kind => {
   doc.path = draft.path = 'board.canvas'
   doc.content = draft.content = JSON.stringify({
