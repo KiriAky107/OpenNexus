@@ -275,6 +275,99 @@ fn canvas_image_undo_survives_a_concurrent_revision_and_rejected_save() {
 }
 
 #[test]
+fn opening_a_clean_canvas_with_a_prepared_image_preserves_the_reviewed_revision() {
+    for cancel in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut engine = MobileWorkspace::open(temp.path()).unwrap();
+        let base = engine
+            .workspace
+            .write("board.canvas", "", BEFORE.as_bytes(), "local")
+            .unwrap();
+        let draft = engine
+            .drafts
+            .open_note(&mut engine.workspace, &base.file_id)
+            .unwrap();
+        assert_eq!(draft.generation, draft.saved_generation);
+        let image = engine
+            .drafts
+            .prepare_canvas_image(
+                &engine.workspace,
+                &draft.id,
+                &draft.edit_session,
+                draft.generation,
+                10,
+                20,
+                &STANDARD.encode(PNG),
+            )
+            .unwrap();
+        let changed = engine
+            .workspace
+            .write(&base.path, &base.hash, EMPTY_CANVAS.as_bytes(), "local")
+            .unwrap();
+        let pending = engine.workspace.pending_count().unwrap();
+        drop(engine);
+
+        let mut engine = MobileWorkspace::open(temp.path()).unwrap();
+        let open_file = || MobileRequest::OpenNote {
+            file_id: base.file_id.clone(),
+        };
+        let file = engine.dispatch(open_file()).unwrap();
+        let recovery = engine
+            .dispatch(MobileRequest::OpenDraft {
+                draft_id: draft.id.clone(),
+            })
+            .unwrap();
+        for view in [&file, &recovery] {
+            assert_eq!(view["draft"]["id"], draft.id);
+            assert_eq!(view["draft"]["base_hash"], base.hash);
+            assert_eq!(view["draft"]["content"], BEFORE);
+            assert_eq!(view["draft"]["generation"], image.generation);
+            assert_eq!(view["pending_image"], json!(image));
+            assert_eq!(view["current"]["hash"], changed.hash);
+            assert_eq!(view["current"]["content"], EMPTY_CANVAS);
+        }
+        assert_ne!(file["draft"]["edit_session"], draft.edit_session);
+        assert_ne!(
+            file["draft"]["edit_session"],
+            recovery["draft"]["edit_session"]
+        );
+        assert_eq!(engine.workspace.pending_count().unwrap(), pending);
+        let asset = engine.workspace.root.join(&image.asset_path);
+        assert!(!asset.exists());
+
+        let operation_id = image.operation_id;
+        if cancel {
+            let receipt = engine
+                .dispatch(MobileRequest::CancelImage { operation_id })
+                .unwrap();
+            assert_eq!(receipt["state"], "cancelled");
+            let refreshed = engine.dispatch(open_file()).unwrap();
+            assert_eq!(refreshed["draft"]["content"], EMPTY_CANVAS);
+            assert_eq!(refreshed["draft"]["base_hash"], changed.hash);
+            assert_eq!(refreshed.get("pending_image"), Some(&Value::Null));
+            assert!(!asset.exists());
+            assert_eq!(engine.workspace.pending_count().unwrap(), pending);
+        } else {
+            let receipt = engine
+                .dispatch(MobileRequest::ApplyImage { operation_id })
+                .unwrap();
+            assert_eq!(receipt["state"], "committed");
+            let edited = engine.dispatch(open_file()).unwrap();
+            assert_eq!(edited["draft"]["content"], image.content_after);
+            assert_eq!(edited["draft"]["base_hash"], base.hash);
+            assert_eq!(edited["current"]["content"], EMPTY_CANVAS);
+            assert_eq!(edited.get("pending_image"), Some(&Value::Null));
+            assert_eq!(std::fs::read(asset).unwrap(), PNG);
+            assert_eq!(engine.workspace.pending_count().unwrap(), pending + 1);
+        }
+        assert_eq!(
+            std::fs::read(engine.workspace.root.join(&base.path)).unwrap(),
+            EMPTY_CANVAS.as_bytes()
+        );
+    }
+}
+
+#[test]
 fn a_canvas_image_cannot_replace_later_node_edits_or_create_an_asset_after_rejection() {
     let temp = tempfile::tempdir().unwrap();
     let mut engine = MobileWorkspace::open(temp.path()).unwrap();

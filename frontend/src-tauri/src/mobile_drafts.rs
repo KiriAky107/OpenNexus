@@ -362,19 +362,18 @@ impl DraftStore {
     }
 
     pub fn open_note(&self, ws: &mut Workspace, file_id: &str) -> Result<Draft> {
+        // A prepared image pins its original input even before the generation advances.
+        // Use the recovery list's predicate without loading image or save payloads.
         let existing = self
             .db
             .query_row(
-                &format!("SELECT {DRAFT_COLUMNS} FROM drafts WHERE file_id=?1"),
+                &format!("SELECT id, ({RECOVERABLE}) FROM drafts WHERE file_id=?1"),
                 [file_id],
-                draft_row,
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
             )
             .optional()?;
-        // A dirty recovered draft is never replaced by a later disk read.
-        if let Some(draft) = &existing {
-            if draft.generation != draft.saved_generation || self.pending(&draft.id)?.is_some() {
-                return self.checkout(&draft.id);
-            }
+        if let Some((id, true)) = &existing {
+            return self.checkout(id);
         }
         ws.tree()?;
         let path = ws.path_for_id(file_id)?;
@@ -383,12 +382,16 @@ impl DraftStore {
             return Err(HostError::new("CORE_NOTE_TOO_LARGE"));
         }
         let Document { entry, content } = ws.read(&path)?;
-        if let Some(draft) = existing {
+        if let Some((id, _)) = existing {
+            // Recheck after disk I/O in case the draft became recoverable during the read.
             self.db.execute(
-                "UPDATE drafts SET path=?1,base_hash=?2,content=?3 WHERE id=?4",
-                params![entry.path, entry.hash, content, draft.id],
+                &format!(
+                    "UPDATE drafts SET path=?1,base_hash=?2,content=?3
+                     WHERE id=?4 AND file_id=?5 AND NOT ({RECOVERABLE})"
+                ),
+                params![entry.path, entry.hash, content, id, file_id],
             )?;
-            return self.checkout(&draft.id);
+            return self.checkout(&id);
         }
         let id = Uuid::new_v4().to_string();
         self.db.execute(
