@@ -676,6 +676,9 @@ defineExpose({ undo, redo, cancel, canInsertImage, source: () => model?.source ?
     try {
       if (!model.acceptSource(after)) return false
     } catch { return false }
+    // The same node can stay selected across an insertion. Locked forms
+    // already retire on unlock. Editable forms must stop accepting input now.
+    if (panel.value && !props.readOnly) retireProperties()
     cancel()
     notify()
     return true

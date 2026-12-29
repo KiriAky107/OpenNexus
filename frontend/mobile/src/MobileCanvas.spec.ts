@@ -805,6 +805,61 @@ it.each(['unchanged', 'malformed', 'stale owner', 'unmounted'])(
   },
 )
 
+it.each(['before render', 'after render'])('protects an accepted Canvas image from old property input %s', async timing => {
+  const wrapper = setup()
+  try {
+    await select(wrapper)
+    await button(wrapper, 'Properties').trigger('click')
+    const text = () => wrapper.get<HTMLTextAreaElement>('.canvas-properties textarea')
+    const old = text()
+    await old.setValue('confirmed\nline')
+    const before = wrapper.vm.source()
+    await wrapper.setProps({ modelValue: before })
+    const result = JSON.parse(before)
+    result.nodes.push({ id: 'image-1', type: 'file', file: 'attachments/photo.png', x: 10, y: 20, width: 320, height: 240 })
+    const after = JSON.stringify(result)
+    await previewGesture(wrapper, '[data-resize]')
+    expect(wrapper.vm.acceptImage(before, after)).toBe(true)
+    if (timing === 'after render') await nextTick()
+    old.element.value = 'late input'
+    old.element.dispatchEvent(new Event('input', { bubbles: true }))
+    await pointer(wrapper, '.canvas-viewport', 'pointerup', { pointerId: 1 })
+    expect(wrapper.vm.source()).toBe(after)
+    expect(wrapper.emitted('update:modelValue')).toEqual([[before], [after]])
+    expect(text().element.value).toBe('confirmed\nline')
+    await text().setValue('fresh input')
+    const edited = wrapper.vm.source()
+    expect(JSON.parse(edited).nodes[0].text).toBe('fresh input')
+    for (const source of [after, before, original]) {
+      wrapper.vm.undo()
+      expect(wrapper.vm.source()).toBe(source)
+    }
+    for (const source of [before, after, edited]) {
+      wrapper.vm.redo()
+      expect(wrapper.vm.source()).toBe(source)
+    }
+  } finally { wrapper.unmount() }
+})
+
+it('keeps the active Canvas property and undo group after a rejected image', async () => {
+  const wrapper = setup()
+  try {
+    await select(wrapper)
+    await button(wrapper, 'Properties').trigger('click')
+    const field = wrapper.get<HTMLTextAreaElement>('.canvas-properties textarea')
+    await field.setValue('first')
+    const before = wrapper.vm.source()
+    await wrapper.setProps({ modelValue: before })
+    expect(wrapper.vm.acceptImage(before, '{')).toBe(false)
+    await nextTick()
+    expect(wrapper.get('.canvas-properties textarea').element).toBe(field.element)
+    await field.setValue('second')
+    expect(JSON.parse(wrapper.vm.source()).nodes[0].text).toBe('second')
+    wrapper.vm.undo()
+    expect(wrapper.vm.source()).toBe(original)
+  } finally { wrapper.unmount() }
+})
+
 it('accepts only the frozen original image result and keeps one undo back to exact original JSON', async () => {
   const wrapper = setup(), document = JSON.parse(original)
   document.nodes.push({ id: 'original-image-node', type: 'file', x: 0, y: 0, width: 320, height: 240, file: 'attachments/original.png' })

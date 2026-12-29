@@ -2963,6 +2963,66 @@ it.each(['before return', 'after return', 'cancel picker', 'replace draft', 'rea
   },
 )
 
+it('keeps a recovered Canvas edit through image import and late property input', async () => {
+  doc.path = draft.path = 'board.canvas'
+  doc.content = board('saved')
+  doc.hash = draft.base_hash = await contentHash(doc.content)
+  draft.content = board('recovered')
+  draft.generation = 1
+  const before = clone(draft)
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    if (request.kind === 'prepare_canvas_image') {
+      image = pendingBoardImage('selected')
+      const after = JSON.parse(image.content_after)
+      Object.assign(after.nodes.at(-1), { x: request.x, y: request.y })
+      image.content_after = JSON.stringify(after)
+      return clone(image)
+    }
+    if (request.kind === 'read_image') return { content_base64: 'iVBORw0KGgpw' }
+    const result = await api(request)
+    if (request.kind === 'apply_image') await gate
+    return result
+  })
+  const app = await start()
+  await app.get('button[title="Recover drafts"]').trigger('click'); await flushPromises()
+  await app.get('.notes-page .note-row').trigger('click'); await flushPromises()
+  const canvas = app.getComponent({ name: 'MobileCanvas' })
+  const old = await selectBoardText()
+  canvas.vm.$emit('image'); await flushPromises()
+  const picker = app.get('input[type="file"]')
+  const bytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 112])
+  const file = new File([bytes], 'selected.png', { type: 'image/png' })
+  vi.spyOn(file, 'arrayBuffer').mockResolvedValue(bytes.buffer)
+  Object.defineProperty(picker.element, 'files', { value: [file], configurable: true })
+  host.mobileRequest.mockClear()
+  const writes = () => host.mobileRequest.mock.calls.map(([r]) => r.kind).filter(kind => /^(prepare|apply|cancel|persist)_/.test(kind))
+  try {
+    await picker.trigger('change')
+    await vi.waitFor(() => expect(writes()).toEqual(['prepare_canvas_image', 'apply_image']))
+    expect(canvas.props('readOnly')).toBe(true)
+    await old.setValue('late while waiting')
+    expect(canvas.props('modelValue')).toBe(before.content)
+  } finally { release() }
+  await vi.waitFor(() => expect(canvas.props('readOnly')).toBe(false))
+  const imported = draft.content
+  expect(JSON.parse(imported).nodes).toEqual([...JSON.parse(before.content).nodes, expect.objectContaining({ id: 'image-selected' })])
+  await old.setValue('late after import')
+  expect(canvas.emitted('update:modelValue')).toEqual([[imported]])
+  expect(draft).toEqual({ ...before, generation: 2, content: imported })
+  await button('Undo').trigger('click')
+  expect(canvas.props('modelValue')).toBe(before.content)
+  await button('Redo').trigger('click')
+  expect(canvas.props('modelValue')).toBe(imported)
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+  try { document.dispatchEvent(new Event('visibilitychange')); await flushPromises() }
+  finally { visibility.mockRestore() }
+  expect(draft).toEqual({ ...before, generation: 4, content: imported })
+  expect(writes()).toEqual(['prepare_canvas_image', 'apply_image', 'persist_draft'])
+  expect(doc.content).toBe(board('saved'))
+})
+
 it.each(['width', 'composition'])('keeps unfinished %s input if a Canvas picker returns late', async kind => {
   doc.path = draft.path = 'board.canvas'
   doc.content = draft.content = JSON.stringify({
