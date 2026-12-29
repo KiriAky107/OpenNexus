@@ -3023,6 +3023,84 @@ it('keeps a recovered Canvas edit through image import and late property input',
   expect(doc.content).toBe(board('saved'))
 })
 
+it.each([
+  ['undo', 'storage full'], ['redo', 'storage full'],
+  ['undo', 'interrupted before write'], ['redo', 'interrupted before write'],
+  ['undo', 'lost receipt'], ['redo', 'lost receipt'],
+])('recovers a background draft failure after Canvas image %s (%s)', async (action, failure) => {
+  doc.path = draft.path = 'board.canvas'
+  doc.content = board('saved')
+  doc.hash = draft.base_hash = await contentHash(doc.content)
+  const disk = clone(doc)
+  draft.content = board('recovered') + '\r\n'
+  draft.generation = 1
+  image = pendingBoardImage('reviewed')
+  const { content_before: before, content_after: after } = image
+  const writes: MobileRequest[] = []
+  const code = failure === 'storage full' ? 'QUOTA_EXCEEDED' : 'MOBILE_HOST_INTERRUPTED'
+  let failed = false, updates = 0
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    if (request.kind === 'read_image') return { content_base64: 'iVBORw0KGgpw' }
+    if (/^(apply|prepare|cancel|persist|discard)_/.test(request.kind)) writes.push(request)
+    if (request.kind === 'persist_draft') {
+      // The host returns the existing draft for the same generation and bytes.
+      if (request.generation === draft.generation && request.content === draft.content) return clone(draft)
+      if (!failed) {
+        failed = true
+        if (failure === 'lost receipt') { await api(request); updates++ }
+        throw Error(code)
+      }
+      updates++
+    }
+    if (request.kind === 'open_note' && failed) draft = { ...draft, edit_session: 'reopened' }
+    return api(request)
+  })
+  const app = await start()
+  await openBoard()
+  const canvas = () => app.getComponent({ name: 'MobileCanvas' })
+  await button('Retry original content').trigger('click')
+  await vi.waitFor(() => expect(canvas().props('readOnly')).toBe(false))
+  const inserted = clone(draft)
+  expect(inserted).toMatchObject({ generation: 2, content: after })
+  await app.get('[data-node="image-reviewed"]').trigger('keydown', { key: 'Enter' })
+  expect(app.get('[data-node="image-reviewed"]').classes()).toContain('selected')
+  await button('Undo').trigger('click')
+  expect(canvas().props('modelValue')).toBe(before)
+  if (action === 'redo') await button('Redo').trigger('click')
+  const content = action === 'undo' ? before : after
+  const generation = action === 'undo' ? 3 : 4
+  const latest = { ...inserted, content, generation }
+  const apply = { kind: 'apply_image', operation_id: 'reviewed' }
+  const persist = { kind: 'persist_draft', draft_id: inserted.id, edit_session: inserted.edit_session, content, generation }
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+  try {
+    document.dispatchEvent(new Event('visibilitychange'))
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    visibility.mockReturnValue('visible')
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    expect(writes).toEqual([apply, persist])
+    expect(canvas().props('modelValue')).toBe(content)
+    expect(app.find('.canvas-node.selected').exists()).toBe(false)
+    expect(draft).toEqual(failure === 'lost receipt' ? latest : inserted)
+    expect(app.get('.save-status').text()).toBe('Changes not yet kept')
+    expect(app.text()).toContain(code)
+    expect(app.text()).toContain(failure === 'storage full'
+      ? 'Storage is full. Free space and try again.' : 'Could not confirm the draft on this device.')
+    await button('Keep draft again').trigger('click'); await flushPromises()
+    expect(draft).toEqual(latest)
+    expect(app.get('.save-status').text()).toBe('Draft kept on this device')
+    expect(app.text()).not.toContain(code)
+    await openBoard()
+    expect(updates).toBe(1)
+    expect(draft).toEqual({ ...latest, edit_session: 'reopened' })
+    expect(canvas().props('modelValue')).toBe(content)
+    expect(writes).toEqual([apply, persist, persist])
+    expect(doc).toEqual(disk)
+  } finally { visibility.mockRestore() }
+})
+
 it.each(['width', 'composition'])('keeps unfinished %s input if a Canvas picker returns late', async kind => {
   doc.path = draft.path = 'board.canvas'
   doc.content = draft.content = JSON.stringify({
