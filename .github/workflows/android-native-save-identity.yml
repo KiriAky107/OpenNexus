@@ -59,6 +59,7 @@ jobs:
         run: |
           set -euo pipefail
           for test_name in \
+            mobile_workspace::canvas_image_tests::canvas_image_undo_survives_a_concurrent_revision_and_rejected_save \
             mobile_workspace::canvas_image_tests::reopening_an_undone_canvas_image_keeps_the_newer_draft_and_rejects_late_writes \
             mobile_drafts::images::tests::recovered_canvas_image_rejects_changed_document_before_asset_write \
             mobile_drafts::images::tests::late_canvas_image_commit_preserves_new_input_session_and_cancellation \
