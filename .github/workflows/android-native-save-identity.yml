@@ -5,6 +5,7 @@ on:
     branches: [feat/android-sync-foreground]
     paths:
       - .github/workflows/android-native-save-identity.yml
+      - frontend/src-tauri/src/mobile_canvas_image_tests.rs
       - frontend/src-tauri/src/mobile_drafts.rs
       - frontend/src-tauri/src/mobile_images.rs
       - frontend/src-tauri/src/mobile_workspace.rs
@@ -58,6 +59,7 @@ jobs:
         run: |
           set -euo pipefail
           for test_name in \
+            mobile_workspace::canvas_image_tests::reopening_an_undone_canvas_image_keeps_the_newer_draft_and_rejects_late_writes \
             mobile_drafts::images::tests::recovered_canvas_image_rejects_changed_document_before_asset_write \
             mobile_drafts::images::tests::late_canvas_image_commit_preserves_new_input_session_and_cancellation \
             mobile_drafts::images::tests::image_original_intent_preserves_bytes_and_relative_reference_after_reopen \
