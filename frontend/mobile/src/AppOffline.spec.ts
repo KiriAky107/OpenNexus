@@ -1521,6 +1521,56 @@ for (const terminal of ['cancelled', 'committed'] as const) {
   )
 }
 
+it.each(['cancel', 'change during cancellation', 'apply', 'unchanged'])(
+  'reports the actual file version when reviewing a clean Canvas image (%s)', async scenario => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = draft.content = board('original input')
+    doc.hash = draft.base_hash = await contentHash(doc.content)
+    image = pendingBoardImage('prepared-on-original')
+    const original = clone(image)
+    const changeDisk = async () => {
+      doc.content = board('independent revision')
+      doc.hash = await contentHash(doc.content)
+      doc.revision++
+    }
+    const initiallyChanged = scenario === 'cancel' || scenario === 'apply'
+    if (initiallyChanged) await changeDisk()
+    host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+      if (r.kind === 'read_image') return { content_base64: 'iVBORw0KGgpw' }
+      if (r.kind === 'cancel_image' && scenario === 'change during cancellation') await changeDisk()
+      return api(r)
+    })
+    const app = await start()
+    await openBoard()
+    const canvas = app.getComponent({ name: 'MobileCanvas' })
+    const status = () => app.get('.save-status')
+    const before = status().text()
+    expect(canvas.props('modelValue')).toBe(original.content_before)
+    host.mobileRequest.mockClear()
+    const apply = scenario === 'apply'
+    await button(apply ? 'Retry original content' : 'Cancel original intent').trigger('click')
+    await vi.waitFor(() => expect(canvas.props('readOnly')).toBe(false))
+    const changed = scenario !== 'unchanged'
+    expect(status().text()).toBe(apply ? 'Draft kept on this device' : changed ? 'File version differs' : 'Saved')
+    expect(status().classes()).toContain(apply ? 'dirty' : changed ? 'conflict' : 'saved')
+    expect(before).toBe(initiallyChanged ? 'File version differs' : 'Saved')
+    expect(canvas.props('modelValue')).toBe(apply ? original.content_after : original.content_before)
+    expect(doc.content).toBe(changed ? board('independent revision') : original.content_before)
+    expect((button('Save').element as HTMLButtonElement).disabled).toBe(!apply)
+    if (changed) {
+      expect(app.text()).toContain('At the last check, the file differed')
+      expect(app.get('details.feedback pre').text()).toBe(doc.content)
+    } else expect(app.text()).not.toContain('File content at the last check')
+    if (changed && !apply) {
+      await switchCanvasLanguage('zh-CN')
+      expect(status().text()).toBe('文件版本不同')
+      expect(canvas.props('modelValue')).toBe(original.content_before)
+    }
+    expect(host.mobileRequest.mock.calls.map(([r]) => r).filter(r => /^(apply|cancel|persist|prepare)_/.test(r.kind)))
+      .toEqual([{ kind: apply ? 'apply_image' : 'cancel_image', operation_id: original.operation_id }])
+  },
+)
+
 it.each(['switch', 'create', 'copy'])(
   'leaves no stale Canvas error after image recovery blocked a %s', async action => {
     doc.path = draft.path = 'board.canvas'
