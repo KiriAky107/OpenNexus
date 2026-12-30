@@ -6910,7 +6910,7 @@ it.each(['newer section', 'failed list', 'language', 'composition', 'pending ima
         expect(reads).toBe(2)
       } else {
         expect(reads).toBe(1)
-        expect(app.get('.notes-page [role="alert"]').exists()).toBe(true)
+        expect(app.find('.notes-page [role="alert"]').exists()).toBe(true)
         expect(app.find('.notes-page .note-row').exists()).toBe(false)
       }
       expect(host.mobileRequest.mock.calls.every(([r]) => r.kind.startsWith('list_'))).toBe(true)
