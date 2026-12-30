@@ -83,21 +83,24 @@ const loading = ref(false), listError = ref(''), notice = ref(''), actionBusy = 
 let disposed = false, bootRevision = 0, listRevision = 0, inspectionRevision = 0
 const size = 20
 const dirty = computed(() => Boolean(session.state.view && (session.state.generation !== session.state.savedGeneration || (!session.state.view.draft.file_id && session.state.savedGeneration === 0))))
-// A prepared image can keep a clean draft on an older revision. Cancelling
-// the import clears the operation without reloading the editor from disk.
-const fileVersionDiffers = computed(() => {
+const unavailableSaveTarget = computed(session.unavailableSaveTarget)
+// A clean generation can still refer to an older or missing file, for example
+// when cancelling a prepared image without reloading the draft from disk.
+const fileWarning = computed(() => {
+  if (dirty.value) return ''
+  if (unavailableSaveTarget.value) return t('原文件不可用', 'Original unavailable')
   const view = session.state.view
-  return !dirty.value && !session.state.saveRefreshError && !!view?.draft.file_id
-    && view.current_error === null && view.current?.file_id === view.draft.file_id
-    && view.current.path === view.draft.path && view.current.hash !== view.draft.base_hash
+  if (!session.state.saveRefreshError && view?.draft.file_id && view.current_error === null
+    && view.current?.file_id === view.draft.file_id && view.current.path === view.draft.path
+    && view.current.hash !== view.draft.base_hash) return t('文件版本不同', 'File version differs')
+  return ''
 })
 const status = computed(() => session.state.composing ? copy.value.input : session.state.saving ? copy.value.saving
   : canvasFieldsPending.value ? copy.value.unkept : session.state.unknownSave ? copy.value.needsCheck
-  : fileVersionDiffers.value ? t('文件版本不同', 'File version differs') : !dirty.value ? copy.value.saved
+  : !dirty.value ? fileWarning.value || copy.value.saved
   : session.state.persistedGeneration >= session.state.generation ? copy.value.draftKept : copy.value.unkept)
 const total = computed(() => tab.value === 'notes' ? notePage.value.total : tab.value === 'drafts' ? draftPage.value.total : pendingPage.value.total)
 const current = computed(() => session.state.view?.current ?? null)
-const unavailableSaveTarget = computed(session.unavailableSaveTarget)
 const documentKey = () => session.state.view ? session.viewEpoch : 0
 const draftKey = () => session.state.view ? `${session.state.view.draft.id}:${session.state.view.draft.edit_session}` : ''
 watch(documentKey, () => { images.bind(); imagePicker.value = undefined; preview.value = false; canvasFieldsPending.value = false })
@@ -1003,7 +1006,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
     </main>
 
     <main v-else-if="session.state.view" class="editor-page" :aria-busy="session.state.loading">
-      <EditorToolbar touch :modes="isCanvas ? [] : [{id:'wysiwyg',label:t('写作','Writing')},{id:'source',label:t('源码','Source')}]" :mode="editorMode" @mode="changeEditorMode" :status-text="status" :status-kind="session.state.unknownSave || fileVersionDiffers ? 'conflict' : dirty ? 'dirty' : 'saved'" :save-label="session.state.saving ? copy.saving : copy.save" :can-save="!navigationBusy && !unavailableSaveTarget && dirty && !saveUnsettled && !session.state.composing && !imageBlocked && !canvasFieldsPending" @save="save">
+      <EditorToolbar touch :modes="isCanvas ? [] : [{id:'wysiwyg',label:t('写作','Writing')},{id:'source',label:t('源码','Source')}]" :mode="editorMode" @mode="changeEditorMode" :status-text="status" :status-kind="session.state.unknownSave || fileWarning ? 'conflict' : dirty ? 'dirty' : 'saved'" :save-label="session.state.saving ? copy.saving : copy.save" :can-save="!navigationBusy && !unavailableSaveTarget && dirty && !saveUnsettled && !session.state.composing && !imageBlocked && !canvasFieldsPending" @save="save">
         <template #actions>
         <button class="button-secondary" :disabled="preview || session.state.composing || Boolean(dialog) || imageBlocked" @click="undo">{{ copy.undo }}</button>
         <button class="button-secondary" :disabled="preview || session.state.composing || Boolean(dialog) || imageBlocked" @click="redo">{{ copy.redo }}</button>

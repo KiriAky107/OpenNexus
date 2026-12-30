@@ -1571,6 +1571,73 @@ it.each(['cancel', 'change during cancellation', 'apply', 'unchanged'])(
   },
 )
 
+it.each(['moved', 'deleted', 'moved during cancellation', 'deleted during cancellation'])(
+  'keeps a clean Canvas recoverable when the image target is %s', async scenario => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = draft.content = board('original before import')
+    doc.hash = draft.base_hash = await contentHash(doc.content)
+    image = pendingBoardImage('original-import')
+    const original = clone(draft)
+    const loseTarget = () => {
+      if (scenario.startsWith('deleted')) present = false
+      else doc.path = 'moved.canvas'
+    }
+    const later = scenario.includes('during')
+    if (!later) loseTarget()
+    host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+      // Native recovery lists a prepared import even when the draft is clean.
+      if (r.kind === 'list_drafts' && image?.state === 'prepared') {
+        const { id, file_id, path, generation, saved_generation, content } = draft
+        return { items: [{ id, file_id, path, generation, saved_generation,
+          bytes: new TextEncoder().encode(content).length }], total: 1 }
+      }
+      if (r.kind === 'open_draft') draft.edit_session = 'review-lease'
+      if (r.kind === 'cancel_image' && later) loseTarget()
+      return api(r)
+    })
+    const app = await start()
+    await app.get('button[title="Recover drafts"]').trigger('click'); await flushPromises()
+    await app.get('.notes-page .note-row').trigger('click'); await flushPromises()
+    const oldCanvas = app.getComponent({ name: 'MobileCanvas' })
+    const status = () => app.get('.save-status')
+    const before = status().text()
+    expect(oldCanvas.props('readOnly')).toBe(true)
+    expect(oldCanvas.props('modelValue')).toBe(original.content)
+    host.mobileRequest.mockClear()
+    await button('Cancel original intent').trigger('click')
+    await vi.waitFor(() => expect(oldCanvas.props('readOnly')).toBe(false))
+    expect(app.get('.save-target-feedback').text()).toContain('no longer available')
+    expect(status().text()).toBe('Original unavailable')
+    expect(status().classes()).toContain('conflict')
+    expect(before).toBe(later ? 'Saved' : 'Original unavailable')
+    expect(button('Save').attributes('disabled')).toBeDefined()
+    expect(draft).toEqual({ ...original, edit_session: 'review-lease' })
+    const disk = clone(doc)
+    await switchCanvasLanguage('zh-CN')
+    expect(status().text()).toBe('原文件不可用')
+    await switchCanvasLanguage('en')
+    await app.get('.save-target-feedback button').trigger('click')
+    await app.get('.mobile-dialog input').setValue('Recovered')
+    await app.get('.mobile-dialog form').trigger('submit'); await flushPromises()
+    expect(app.find('.save-target-feedback').exists()).toBe(false)
+    expect(status().text()).toBe('Draft kept on this device')
+    const copy = app.getComponent({ name: 'MobileCanvas' })
+    expect(copy.props('modelValue')).toBe(original.content)
+    oldCanvas.vm.$emit('update:modelValue', board('late original edit'))
+    await flushPromises()
+    expect(copy.props('modelValue')).toBe(original.content)
+    await (await selectBoardText()).setValue('new copy edit')
+    await vi.waitFor(() => expect(draft.content).toContain('new copy edit'))
+    expect(host.mobileRequest.mock.calls.map(([r]) => r).filter(r => /^(apply|cancel|persist|prepare|create)_/.test(r.kind)))
+      .toEqual([
+        { kind: 'cancel_image', operation_id: 'original-import' },
+        { kind: 'create_draft', path: 'Recovered.canvas', content: original.content },
+        { kind: 'persist_draft', draft_id: 'new-draft', edit_session: 'new-lease', generation: 2, content: draft.content },
+      ])
+    expect(doc).toEqual(disk)
+  },
+)
+
 it.each(['switch', 'create', 'copy'])(
   'leaves no stale Canvas error after image recovery blocked a %s', async action => {
     doc.path = draft.path = 'board.canvas'
