@@ -136,7 +136,9 @@ async function navigateSection(name: string) {
     if (name === 'search') secondaryOpen.value = true
     else if (session.state.view) { secondaryOpen.value = true; return }
     selectTab('notes')
-  } else if (name === 'drafts' || name === 'pending') { await leave(); if (!session.state.view) selectTab(name) }
+  } else if (name === 'drafts' || name === 'pending') {
+    await leave(name)
+  }
 }
 async function openTreeNode(node: FileNode) {
   if (!fileNodes.value.includes(node)) return
@@ -286,11 +288,17 @@ function enterDirectory(path: string) { inspectionRevision++; directory.value = 
 function search() { inspectionRevision++; pageOffsets.notes = 0; void load() }
 function turnPage(delta: number, list = tab.value) { inspectionRevision++; pageOffsets[list] = Math.max(0, pageOffsets[list] + delta * size); void load() }
 async function runEditor(action: () => Promise<unknown>) { try { await action() } catch { /* The session owns and scopes its feedback. */ } }
-async function closeEditor() { await session.close(); if (!disposed) await load() }
-async function leave() {
+async function closeEditor(destination?: 'drafts' | 'pending') {
+  await session.close()
+  if (disposed) return
+  // Select before loading so only the latest tab owns the response.
+  if (destination) selectTab(destination)
+  else await load()
+}
+async function leave(destination?: 'drafts' | 'pending') {
   if (navigationBusy.value || session.state.composing || canvasFieldsPending.value || imageBlocked.value) return
   navigationBusy.value = true
-  try { await runEditor(closeEditor) } finally { navigationBusy.value = false }
+  try { await runEditor(() => closeEditor(destination)) } finally { navigationBusy.value = false }
 }
 async function registerBack() {
   backRegistration ??= mobileOnBack(() => { void navigateBack() }).then(listener => {
@@ -981,7 +989,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
     <template #titlebar>
       <TitleBarFrame :compact="compact" :document-title="session.state.view ? basename(session.state.view.draft.path) : t('工作区', 'Workspace')" :dirty="dirty" :dark="resolvedTheme === 'dark'">
         <template #leading><button v-if="compact" class="icon-btn" type="button" :aria-label="t('主导航', 'Main navigation')" :aria-expanded="primaryOpen" @click="primaryOpen = !primaryOpen; secondaryOpen = false"><ControlIcon name="outline" /></button><button v-if="compact" class="icon-btn" type="button" :aria-label="t('文件', 'Files')" :aria-expanded="secondaryOpen" @click="secondaryOpen = !secondaryOpen; primaryOpen = false"><ControlIcon name="files" /></button></template>
-        <button v-if="session.state.view" class="icon-btn" type="button" :aria-label="copy.back" :disabled="navigationBusy || session.state.saving || session.state.composing || actionBusy || imageBlocked || canvasFieldsPending" @click="leave"><ControlIcon name="panelClose" /></button>
+        <button v-if="session.state.view" class="icon-btn" type="button" :aria-label="copy.back" :disabled="navigationBusy || session.state.saving || session.state.composing || actionBusy || imageBlocked || canvasFieldsPending" @click="leave()"><ControlIcon name="panelClose" /></button>
         <button class="icon-btn" type="button" :aria-label="resolvedTheme === 'dark' ? t('切换浅色主题', 'Switch to light theme') : t('切换深色主题', 'Switch to dark theme')" @click="themeChoice = resolvedTheme === 'dark' ? 'light' : 'dark'"><ControlIcon :name="resolvedTheme === 'dark' ? 'sun' : 'moon'" /></button>
         <button class="icon-btn" type="button" :aria-label="t('设置', 'Settings')" @click="preferencesOpen = true"><ControlIcon name="toolbar" /></button>
       </TitleBarFrame>
@@ -1000,7 +1008,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
             <template v-else>
               <div v-if="draftPathConflict" class="feedback" role="alert">
                 <p>{{ displayError(session.state.error) }}</p>
-                <button class="button-secondary" :disabled="navigationBusy || actionBusy || saveUnsettled || session.state.composing || imageBlocked || canvasFieldsPending" @click="recoverPathConflict">{{ copy.drafts }}</button>
+                <button class="button-secondary" :disabled="navigationBusy || actionBusy || saveUnsettled || session.state.composing || imageBlocked || canvasFieldsPending" :key="language + ':' + documentKey()" @click="recoverPathConflict">{{ copy.drafts }}</button>
               </div>
               <p v-if="notePage.unsearched_large_notes" class="muted">{{ copy.skipped }}</p>
               <FileTreeNode v-for="node in fileNodes" :key="node.id" :node="node" :active-path="session.state.view?.draft.path ?? null" @open="openTreeNode" />
@@ -1125,7 +1133,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
 
     <WorkspaceLanding v-else-if="tab === 'notes' && !query && !directory" :notes="fileNodes.filter(node => node.type === 'file')" :error="draftPathConflict ? displayError(session.state.error) : listError || session.state.error" @new-note="openPath('create', 'markdown')" @open-note="path => { const entry = notePage.items.find(item => item.path === path); if (entry) openNote(entry) }">
       <template #actions>
-        <button v-if="draftPathConflict" class="button-secondary" :disabled="navigationBusy || actionBusy || saveUnsettled" @click="recoverPathConflict">{{ copy.drafts }}</button>
+        <button v-if="draftPathConflict" class="button-secondary" :disabled="navigationBusy || actionBusy || saveUnsettled" :key="language + ':' + documentKey()" @click="recoverPathConflict">{{ copy.drafts }}</button>
         <button class="button-primary" @click="openPath('create', 'markdown')">{{ copy.newNote }}</button><button class="button-secondary" @click="openPath('create', 'canvas')">{{ canvasCopy.newCanvas }}</button><button class="button-secondary" @click="secondaryOpen = true">{{ t('文件', 'Files') }}</button><button v-if="exportAllowed" class="button-secondary" :disabled="actionBusy || navigationBusy" @click="openExport">{{ copy.exportContent }}</button></template>
     </WorkspaceLanding>
     <main v-else class="notes-page">

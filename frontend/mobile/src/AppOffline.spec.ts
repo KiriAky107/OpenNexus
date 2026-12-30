@@ -6873,6 +6873,73 @@ it.each(['active', 'stale'])('keeps edits during a replacement path conflict in 
   }
 })
 
+it.each(['newer section', 'failed list', 'language', 'composition', 'pending image', 'failed write'])(
+  'protects the Canvas recovery destination and input during %s', async mode => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = draft.content = board('first')
+    doc.hash = draft.base_hash = await contentHash(doc.content)
+    if (mode === 'pending image') image = pendingBoardImage('first-image')
+    const other = { ...doc, file_id: 'new-owner', path: 'other.canvas' }
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let recovering = false, reads = 0
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'list_notes') return { items: [clone(doc), other], total: 2, directories: [], unsearched_large_notes: 0 }
+      if (request.kind === 'open_note' && request.file_id === other.file_id) throw Error('DRAFT_PATH_IN_USE')
+      if (request.kind === 'persist_draft' && mode === 'failed write') throw Error('DISK_FULL')
+      if (request.kind === 'list_drafts' && recovering && ++reads === 1) {
+        if (mode === 'newer section') await gate
+        if (mode === 'failed list') throw Error('DATABASE_ERROR')
+      }
+      return api(request)
+    })
+    const app = await start()
+    await openBoard()
+    await app.get('.tree-node[aria-label="other.canvas"]').trigger('click'); await flushPromises()
+    const recover = app.get('.mobile-files [role="alert"] button')
+    const canvas = app.getComponent({ name: 'MobileCanvas' })
+    const before = clone(draft)
+    host.mobileRequest.mockClear()
+    recovering = true
+    if (mode === 'newer section' || mode === 'failed list') {
+      await recover.trigger('click'); await flushPromises()
+      if (mode === 'newer section') {
+        await app.get('button[title="Check operations"]').trigger('click'); await flushPromises()
+        release(); await flushPromises()
+        expect(app.get('.library-tabs [aria-pressed="true"]').text()).toContain('Check operations')
+        expect(reads).toBe(2)
+      } else {
+        expect(reads).toBe(1)
+        expect(app.get('.notes-page [role="alert"]').exists()).toBe(true)
+        expect(app.find('.notes-page .note-row').exists()).toBe(false)
+      }
+      expect(host.mobileRequest.mock.calls.every(([r]) => r.kind.startsWith('list_'))).toBe(true)
+      return
+    }
+    if (mode === 'failed write') {
+      const input = board('later edit')
+      canvas.vm.$emit('update:modelValue', input)
+      await app.vm.$nextTick()
+      await recover.trigger('click')
+      await app.get('button[title="Recover drafts"]').trigger('click'); await flushPromises()
+      expect(host.mobileRequest.mock.calls.map(([r]) => r.kind)).toEqual(['persist_draft'])
+      expect(canvas.props('modelValue')).toBe(input)
+    } else {
+      if (mode === 'composition') {
+        canvas.vm.$emit('compositionStart')
+        await app.vm.$nextTick()
+      }
+      if (mode === 'language') await switchCanvasLanguage('zh-CN')
+      else expect(recover.attributes('disabled')).toBeDefined()
+      await recover.trigger('click'); await flushPromises()
+      expect(host.mobileRequest).not.toHaveBeenCalled()
+      expect(canvas.props('modelValue')).toBe(before.content)
+    }
+    expect(app.findComponent({ name: 'MobileCanvas' }).exists()).toBe(true)
+    expect(draft).toEqual(before)
+  },
+)
+
 it('shows a failed sidebar search without leaving stale results openable', async () => {
   let rejectSearch!: (reason: Error) => void
   const pendingSearch = new Promise<unknown>((_, reject) => { rejectSearch = reject })
