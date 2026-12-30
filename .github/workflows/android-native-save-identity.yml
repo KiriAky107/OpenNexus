@@ -60,6 +60,7 @@ jobs:
         run: |
           set -euo pipefail
           for test_name in \
+            mobile_workspace::canvas_image_tests::replacement_canvas_waits_for_review_and_keeps_the_recovery_copy_independent \
             mobile_workspace::canvas_image_tests::cancelling_a_canvas_image_keeps_a_deleted_original_recoverable_until_discard \
             mobile_drafts::mutations::tests::rename_and_delete_keep_identity_and_never_execute_on_query \
             mobile_drafts::mutations::tests::rebased_rename_recovers_the_original_operation_and_preserves_later_draft_text \

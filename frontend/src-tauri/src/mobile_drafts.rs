@@ -389,30 +389,62 @@ impl DraftStore {
             return Err(HostError::new("CORE_NOTE_TOO_LARGE"));
         }
         let Document { entry, content } = ws.read(&path)?;
-        if let Some((id, _)) = existing {
-            // Recheck after disk I/O in case the draft became recoverable during the read.
-            self.db.execute(
+        if entry.file_id != file_id && ws.path_for_id(file_id)? != entry.path {
+            return Err(HostError::new("FILE_IDENTITY_CHANGED"));
+        }
+        // A different file can occupy the same path after a deletion or move.
+        // Keep its predecessor reachable without changing either editor lease.
+        let tx = self.db.unchecked_transaction()?;
+        let occupied = tx
+            .query_row(
+                &format!(
+                    "SELECT id, ({RECOVERABLE}) FROM drafts WHERE path=?1 AND file_id IS NOT ?2"
+                ),
+                params![entry.path, entry.file_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+            )
+            .optional()?;
+        if let Some((id, recoverable)) = occupied {
+            if !recoverable {
+                tx.execute("INSERT INTO missing_originals(draft_id) VALUES (?1)", [id])?;
+            }
+            tx.commit()?;
+            return Err(HostError::new("DRAFT_PATH_IN_USE"));
+        }
+        // Recheck the canonical identity after disk I/O, including alias lookups.
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT id FROM drafts WHERE file_id=?1",
+                [&entry.file_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let draft = if let Some(id) = current {
+            tx.execute(
                 &format!(
                     "UPDATE drafts SET path=?1,base_hash=?2,content=?3
                      WHERE id=?4 AND file_id=?5 AND NOT ({RECOVERABLE})"
                 ),
-                params![entry.path, entry.hash, content, id, file_id],
+                params![entry.path, entry.hash, content, id, entry.file_id],
             )?;
-            return self.checkout(&id);
-        }
-        let id = Uuid::new_v4().to_string();
-        self.db.execute(
-            "INSERT INTO drafts VALUES (?1,?2,?3,?4,0,0,?5,?6)",
-            params![
-                id,
-                entry.file_id,
-                entry.path,
-                entry.hash,
-                content,
-                Uuid::new_v4().to_string()
-            ],
-        )?;
-        self.get(&id)
+            self.checkout(&id)?
+        } else {
+            let id = Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO drafts VALUES (?1,?2,?3,?4,0,0,?5,?6)",
+                params![
+                    id,
+                    entry.file_id,
+                    entry.path,
+                    entry.hash,
+                    content,
+                    Uuid::new_v4().to_string()
+                ],
+            )?;
+            self.get(&id)?
+        };
+        tx.commit()?;
+        Ok(draft)
     }
 
     pub fn persist(

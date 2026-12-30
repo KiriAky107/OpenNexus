@@ -436,6 +436,94 @@ fn cancelling_a_canvas_image_keeps_a_deleted_original_recoverable_until_discard(
 }
 
 #[test]
+fn replacement_canvas_waits_for_review_and_keeps_the_recovery_copy_independent() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut engine = MobileWorkspace::open(temp.path()).unwrap();
+    let base = engine
+        .workspace
+        .write("board.canvas", "", BEFORE.as_bytes(), "local")
+        .unwrap();
+    let original = engine
+        .drafts
+        .open_note(&mut engine.workspace, &base.file_id)
+        .unwrap();
+    engine.workspace.delete(&base.path, &base.hash).unwrap();
+    let replacement = engine
+        .workspace
+        .write_with_identity(
+            &base.path,
+            "",
+            EMPTY_CANVAS.as_bytes(),
+            "local",
+            &uuid::Uuid::new_v4().to_string(),
+            Some(&uuid::Uuid::new_v4().to_string()),
+        )
+        .unwrap();
+    assert_ne!(replacement.file_id, base.file_id);
+    let pending = engine.workspace.pending_count().unwrap();
+    let open_file = || MobileRequest::OpenNote {
+        file_id: replacement.file_id.clone(),
+    };
+    assert_eq!(
+        engine.dispatch(open_file()).unwrap_err().code,
+        "DRAFT_PATH_IN_USE"
+    );
+    assert_eq!(engine.drafts.get(&original.id).unwrap(), original);
+    drop(engine);
+
+    let mut engine = MobileWorkspace::open(temp.path()).unwrap();
+    let page = engine.drafts.list(0, 10).unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].id, original.id);
+    let open_draft = |id: &str| MobileRequest::OpenDraft {
+        draft_id: id.to_owned(),
+    };
+    let view = engine.dispatch(open_draft(&original.id)).unwrap();
+    assert_eq!(view["current_error"], "FILE_NOT_FOUND");
+    assert_eq!(view["draft"]["content"], BEFORE);
+    let copy = engine
+        .dispatch(MobileRequest::CreateDraft {
+            path: "rescue.canvas".into(),
+            content: Some(view["draft"]["content"].as_str().unwrap().to_owned()),
+        })
+        .unwrap();
+    let copy: Draft = serde_json::from_value(copy["draft"].clone()).unwrap();
+    assert_ne!(copy.id, original.id);
+    assert_eq!(copy.file_id, None);
+    drop(engine);
+
+    let mut engine = MobileWorkspace::open(temp.path()).unwrap();
+    assert_eq!(engine.drafts.list(0, 10).unwrap().total, 2);
+    let recovered = engine.dispatch(open_draft(&copy.id)).unwrap();
+    assert_eq!(recovered["draft"]["content"], BEFORE);
+    let view = engine.dispatch(open_draft(&original.id)).unwrap();
+    let reviewed: Draft = serde_json::from_value(view["draft"].clone()).unwrap();
+    assert_eq!(reviewed.file_id, original.file_id);
+    assert_eq!(reviewed.content, BEFORE);
+    assert_eq!(
+        engine.dispatch(open_file()).unwrap_err().code,
+        "DRAFT_PATH_IN_USE"
+    );
+    assert_eq!(engine.drafts.get(&reviewed.id).unwrap(), reviewed);
+    engine.drafts.discard(&reviewed).unwrap();
+    let opened = engine.dispatch(open_file()).unwrap();
+    assert_eq!(opened["draft"]["file_id"], replacement.file_id);
+    assert_eq!(opened["draft"]["content"], EMPTY_CANVAS);
+    let page = engine.drafts.list(0, 10).unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].id, copy.id);
+    let rescue: Draft = serde_json::from_value(recovered["draft"].clone()).unwrap();
+    engine.drafts.discard(&rescue).unwrap();
+    assert_eq!(engine.drafts.list(0, 10).unwrap().total, 0);
+    assert!(!engine.workspace.root.join(&copy.path).exists());
+    assert_eq!(
+        std::fs::read(engine.workspace.root.join(&base.path)).unwrap(),
+        EMPTY_CANVAS.as_bytes()
+    );
+    assert_eq!(engine.workspace.pending_count().unwrap(), pending);
+}
+
+#[test]
 fn a_canvas_image_cannot_replace_later_node_edits_or_create_an_asset_after_rejection() {
     let temp = tempfile::tempdir().unwrap();
     let mut engine = MobileWorkspace::open(temp.path()).unwrap();
