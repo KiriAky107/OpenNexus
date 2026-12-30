@@ -6793,6 +6793,86 @@ it('shows the directory of each same-name search result and opens the selected f
   expect(wrapper!.get('.cm-editor').text()).toContain('Second original')
 })
 
+it.each(['en', 'zh-CN'])('offers fresh draft recovery for a replacement path conflict (%s)', async language => {
+  localStorage.setItem('opennexus.mobile.language', language)
+  doc.path = draft.path = 'board.canvas'
+  draft.content = board('old canvas')
+  draft.base_hash = await contentHash(draft.content)
+  doc.file_id = 'replacement'
+  doc.content = board('different canvas')
+  doc.hash = await contentHash(doc.content)
+  let listed = false
+  host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+    if (r.kind === 'open_note') {
+      listed = true
+      throw Error('DRAFT_PATH_IN_USE')
+    }
+    if (r.kind === 'list_drafts' && listed) {
+      const { id, file_id, path, generation, saved_generation, content } = draft
+      return { items: [{ id, file_id, path, generation, saved_generation,
+        bytes: new TextEncoder().encode(content).length }], total: 1 }
+    }
+    if (r.kind === 'open_draft') {
+      draft.edit_session = 'rescue-lease'
+      return { ...snapshot(), current: null, current_error: 'FILE_NOT_FOUND' }
+    }
+    return api(r)
+  })
+  const app = await start()
+  await app.get('.note-shortcuts button').trigger('click'); await flushPromises()
+  const landing = app.get('.empty-workspace')
+  const label = language === 'en' ? 'Recover drafts' : '恢复草稿'
+  expect(landing.get('[role="alert"]').text()).toContain(label)
+  expect(landing.text()).not.toContain('DRAFT_PATH_IN_USE')
+  host.mobileRequest.mockClear()
+  const recover = landing.findAll('button').find(b => b.text() === label)!
+  await recover.trigger('click'); await flushPromises()
+  expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'list_drafts')).toHaveLength(1)
+  expect(host.mobileRequest.mock.calls.some(([r]) => r.kind.startsWith('open_'))).toBe(false)
+  await app.get('.notes-page .note-row').trigger('click'); await flushPromises()
+  expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(draft.content)
+  expect(app.find('.save-target-feedback').exists()).toBe(true)
+  expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind.startsWith('open_')))
+    .toEqual([[{ kind: 'open_draft', draft_id: draft.id }]])
+})
+
+it.each(['active', 'stale'])('keeps edits during a replacement path conflict in the file tree (%s)', async mode => {
+  let reject!: (reason: Error) => void
+  const pendingOpen = new Promise<never>((_, fail) => { reject = fail })
+  host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+    if (r.kind === 'list_notes') return { items: [clone(doc), { ...doc, file_id: 'new', path: 'board.canvas' }],
+      total: 2, directories: [], unsearched_large_notes: 0 }
+    if (r.kind === 'open_note' && r.file_id === 'new') return pendingOpen
+    return api(r)
+  })
+  const app = await start()
+  await open()
+  const editor = EditorView.findFromDOM(app.get('.cm-editor').element as HTMLElement)!
+  editor.dispatch({ changes: { from: editor.state.doc.length, insert: ' keep this' } })
+  await flushPromises()
+  const sidebar = app.get('.mobile-files')
+  await sidebar.get('.tree-node[aria-label="board.canvas"]').trigger('click')
+  await vi.waitFor(() => expect(host.mobileRequest).toHaveBeenCalledWith({ kind: 'open_note', file_id: 'new' }))
+  if (mode === 'stale') {
+    await sidebar.get('.file-search input').setValue('next')
+    await sidebar.get('.file-search').trigger('submit'); await flushPromises()
+  }
+  host.mobileRequest.mockClear()
+  reject(Error('DRAFT_PATH_IN_USE')); await flushPromises()
+  expect(app.get('.cm-editor').text()).toContain('keep this')
+  expect(draft.content).toContain('keep this')
+  expect(host.mobileRequest).not.toHaveBeenCalled()
+  if (mode === 'stale') expect(app.text()).not.toContain('A local draft already uses this path')
+  else {
+    const feedback = sidebar.get('[role="alert"]')
+    expect(feedback.text()).toContain('Recover drafts')
+    await feedback.get('button').trigger('click'); await flushPromises()
+    expect(app.get('.notes-page .note-row').text()).toContain('original.md')
+    expect(draft.content).toContain('keep this')
+    expect(host.mobileRequest.mock.calls.every(([r]) => r.kind.startsWith('list_'))).toBe(true)
+  }
+})
+
 it('shows a failed sidebar search without leaving stale results openable', async () => {
   let rejectSearch!: (reason: Error) => void
   const pendingSearch = new Promise<unknown>((_, reject) => { rejectSearch = reject })

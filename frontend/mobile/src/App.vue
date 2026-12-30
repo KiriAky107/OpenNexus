@@ -113,6 +113,8 @@ watch(() => saveUnsettled.value || navigationBusy.value, busy => {
 const basename = (path: string) => path.split('/').at(-1) || path
 const parent = (path: string) => path.split('/').slice(0, -1).join('/')
 const showNoteResults = computed(() => !loading.value && !listError.value)
+const draftPathConflict = computed(() => showNoteResults.value && !session.state.loading
+  && session.state.error === 'DRAFT_PATH_IN_USE')
 const fileNodes = computed<FileNode[]>(() => showNoteResults.value ? [
   ...notePage.value.directories.map(path => ({ id: `folder:${path}`, name: basename(path), path, type: 'folder' as const })),
   ...notePage.value.items.map(entry => ({ id: entry.file_id, name: entry.path, path: entry.path, type: 'file' as const })),
@@ -459,6 +461,14 @@ function openNote(entry: Entry) {
     && (entry.file_id === session.state.view?.draft.file_id || entry.path === image.path))) return
   const active = beginSelection()
   return runEditor(() => session.openNote(entry.file_id, { active }))
+}
+function recoverPathConflict(event: Event) {
+  if (disposed || !(event.currentTarget as HTMLElement).isConnected || !draftPathConflict.value || actionBusy.value || navigationBusy.value || saveUnsettled.value) return
+  // With an editor, use the normal leave checks and flush. Otherwise fetch the
+  // newly listed drafts once, without opening a draft by its reused path.
+  if (session.state.view) return navigateSection('drafts')
+  closePanels()
+  selectTab('drafts')
 }
 function openDraft(row: DraftSummary) {
   if (disposed || tab.value !== 'drafts' || session.state.view || session.state.loading
@@ -988,6 +998,10 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
             <p v-if="loading" role="status">{{ copy.loading }}</p>
             <p v-else-if="listError" role="alert">{{ displayError(listError) }}</p>
             <template v-else>
+              <div v-if="draftPathConflict" class="feedback" role="alert">
+                <p>{{ displayError(session.state.error) }}</p>
+                <button class="button-secondary" :disabled="navigationBusy || actionBusy || saveUnsettled || session.state.composing || imageBlocked || canvasFieldsPending" @click="recoverPathConflict">{{ copy.drafts }}</button>
+              </div>
               <p v-if="notePage.unsearched_large_notes" class="muted">{{ copy.skipped }}</p>
               <FileTreeNode v-for="node in fileNodes" :key="node.id" :node="node" :active-path="session.state.view?.draft.path ?? null" @open="openTreeNode" />
               <p v-if="!fileNodes.length">{{ copy.noNotes }}</p>
@@ -1109,8 +1123,10 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
         :image-unavailable="copy.imageUnavailable" :image-limit="copy.imageLimit" @link="reviewLink" />
     </main>
 
-    <WorkspaceLanding v-else-if="tab === 'notes' && !query && !directory" :notes="fileNodes.filter(node => node.type === 'file')" :error="listError || session.state.error" @new-note="openPath('create', 'markdown')" @open-note="path => { const entry = notePage.items.find(item => item.path === path); if (entry) openNote(entry) }">
-      <template #actions><button class="button-primary" @click="openPath('create', 'markdown')">{{ copy.newNote }}</button><button class="button-secondary" @click="openPath('create', 'canvas')">{{ canvasCopy.newCanvas }}</button><button class="button-secondary" @click="secondaryOpen = true">{{ t('文件', 'Files') }}</button><button v-if="exportAllowed" class="button-secondary" :disabled="actionBusy || navigationBusy" @click="openExport">{{ copy.exportContent }}</button></template>
+    <WorkspaceLanding v-else-if="tab === 'notes' && !query && !directory" :notes="fileNodes.filter(node => node.type === 'file')" :error="draftPathConflict ? displayError(session.state.error) : listError || session.state.error" @new-note="openPath('create', 'markdown')" @open-note="path => { const entry = notePage.items.find(item => item.path === path); if (entry) openNote(entry) }">
+      <template #actions>
+        <button v-if="draftPathConflict" class="button-secondary" :disabled="navigationBusy || actionBusy || saveUnsettled" @click="recoverPathConflict">{{ copy.drafts }}</button>
+        <button class="button-primary" @click="openPath('create', 'markdown')">{{ copy.newNote }}</button><button class="button-secondary" @click="openPath('create', 'canvas')">{{ canvasCopy.newCanvas }}</button><button class="button-secondary" @click="secondaryOpen = true">{{ t('文件', 'Files') }}</button><button v-if="exportAllowed" class="button-secondary" :disabled="actionBusy || navigationBusy" @click="openExport">{{ copy.exportContent }}</button></template>
     </WorkspaceLanding>
     <main v-else class="notes-page">
       <template v-if="tab === 'pending'">
