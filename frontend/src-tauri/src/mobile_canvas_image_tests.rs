@@ -368,6 +368,74 @@ fn opening_a_clean_canvas_with_a_prepared_image_preserves_the_reviewed_revision(
 }
 
 #[test]
+fn cancelling_a_canvas_image_keeps_a_deleted_original_recoverable_until_discard() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut engine = MobileWorkspace::open(temp.path()).unwrap();
+    let base = engine
+        .workspace
+        .write("missing.canvas", "", BEFORE.as_bytes(), "local")
+        .unwrap();
+    let draft = engine
+        .drafts
+        .open_note(&mut engine.workspace, &base.file_id)
+        .unwrap();
+    let image = engine
+        .drafts
+        .prepare_canvas_image(
+            &engine.workspace,
+            &draft.id,
+            &draft.edit_session,
+            draft.generation,
+            10,
+            20,
+            &STANDARD.encode(PNG),
+        )
+        .unwrap();
+    engine.workspace.delete(&base.path, &base.hash).unwrap();
+    let pending = engine.workspace.pending_count().unwrap();
+    let cancel = || MobileRequest::CancelImage {
+        operation_id: image.operation_id.clone(),
+    };
+    let receipt = engine.dispatch(cancel()).unwrap();
+    assert_eq!(receipt["state"], "cancelled");
+    drop(engine);
+
+    let mut engine = MobileWorkspace::open(temp.path()).unwrap();
+    let page = engine
+        .dispatch(MobileRequest::ListDrafts {
+            offset: 0,
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["items"][0]["id"], draft.id);
+    assert!(page["items"][0].get("content").is_none());
+    let view = engine
+        .dispatch(MobileRequest::OpenDraft {
+            draft_id: draft.id.clone(),
+        })
+        .unwrap();
+    assert_eq!(view["current_error"], "FILE_NOT_FOUND");
+    assert_eq!(view.get("current"), Some(&Value::Null));
+    assert_eq!(view.get("pending_image"), Some(&Value::Null));
+    let reviewed: Draft = serde_json::from_value(view["draft"].clone()).unwrap();
+    assert_ne!(reviewed.edit_session, draft.edit_session);
+    assert_eq!(reviewed.content, BEFORE);
+    assert_eq!(reviewed.file_id, draft.file_id);
+    assert_eq!(reviewed.base_hash, base.hash);
+    assert_eq!(reviewed.generation, draft.generation);
+    assert_eq!(reviewed.saved_generation, draft.saved_generation);
+    assert_eq!(engine.dispatch(cancel()).unwrap(), receipt);
+    assert_eq!(engine.drafts.list(0, 10).unwrap().total, 1);
+    engine.drafts.discard(&reviewed).unwrap();
+    assert_eq!(engine.dispatch(cancel()).unwrap(), receipt);
+    assert_eq!(engine.drafts.list(0, 10).unwrap().total, 0);
+    assert!(!engine.workspace.root.join(&base.path).exists());
+    assert!(!engine.workspace.root.join(&image.asset_path).exists());
+    assert_eq!(engine.workspace.pending_count().unwrap(), pending);
+}
+
+#[test]
 fn a_canvas_image_cannot_replace_later_node_edits_or_create_an_asset_after_rejection() {
     let temp = tempfile::tempdir().unwrap();
     let mut engine = MobileWorkspace::open(temp.path()).unwrap();

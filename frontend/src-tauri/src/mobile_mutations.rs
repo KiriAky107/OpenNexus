@@ -80,8 +80,11 @@ impl DraftStore {
     }
 
     fn require_clean_file(&self, file_id: &str) -> Result<()> {
-        let busy:bool=self.db.query_row("SELECT EXISTS(SELECT 1 FROM drafts WHERE file_id=?1 AND
-            (generation<>saved_generation OR EXISTS(SELECT 1 FROM save_intents WHERE draft_id=drafts.id AND state='prepared') OR EXISTS(SELECT 1 FROM image_intents WHERE draft_id=drafts.id AND state='prepared')))",[file_id],|r|r.get(0))?;
+        let busy: bool = self.db.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM drafts WHERE file_id=?1 AND ({RECOVERABLE}))"),
+            [file_id],
+            |r| r.get(0),
+        )?;
         if busy {
             return Err(HostError::new("DRAFT_REQUIRES_SAVE"));
         }
@@ -226,8 +229,10 @@ impl DraftStore {
                 tx.execute("UPDATE mutation_intents SET state='committed',error=NULL WHERE operation_id=?1",[id])?;
                 if let Some(text) = &replacement {
                     tx.execute(
-                        "UPDATE drafts SET base_hash=?1,content=?2 WHERE file_id=?3 AND path=?4
-                         AND base_hash=?5 AND generation=saved_generation",
+                        &format!(
+                            "UPDATE drafts SET base_hash=?1,content=?2 WHERE file_id=?3 AND path=?4
+                             AND base_hash=?5 AND NOT ({RECOVERABLE})"
+                        ),
                         params![
                             entry.hash,
                             text,
@@ -249,7 +254,7 @@ impl DraftStore {
                 } else {
                     // A late delete acknowledgement must retain later persisted typing.
                     tx.execute(
-                        "DELETE FROM drafts WHERE file_id=?1 AND generation=saved_generation",
+                        &format!("DELETE FROM drafts WHERE file_id=?1 AND NOT ({RECOVERABLE})"),
                         [entry.file_id],
                     )?;
                 }

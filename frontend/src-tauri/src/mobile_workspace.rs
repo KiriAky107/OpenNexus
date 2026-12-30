@@ -577,7 +577,9 @@ impl MobileWorkspace {
                 self.drafts
                     .apply_image(&mut self.workspace, &operation_id)?,
             ),
-            CancelImage { operation_id } => value(self.drafts.cancel_image(&operation_id)?),
+            CancelImage { operation_id } => {
+                value(self.drafts.cancel_image(&self.workspace, &operation_id)?)
+            }
             ReadImage { path } => {
                 let request = json!({"rpc":"workspace.assets.read","params":{"vault_id":self.workspace.vault_id,"path":path}});
                 crate::workspace_broker::dispatch(&mut self.workspace, &request)

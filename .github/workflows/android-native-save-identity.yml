@@ -9,6 +9,7 @@ on:
       - frontend/src-tauri/src/mobile_drafts.rs
       - frontend/src-tauri/src/mobile_images.rs
       - frontend/src-tauri/src/mobile_workspace.rs
+      - frontend/src-tauri/src/mobile_mutations.rs
 
 permissions:
   contents: read
@@ -59,6 +60,10 @@ jobs:
         run: |
           set -euo pipefail
           for test_name in \
+            mobile_workspace::canvas_image_tests::cancelling_a_canvas_image_keeps_a_deleted_original_recoverable_until_discard \
+            mobile_drafts::mutations::tests::rename_and_delete_keep_identity_and_never_execute_on_query \
+            mobile_drafts::mutations::tests::rebased_rename_recovers_the_original_operation_and_preserves_later_draft_text \
+            mobile_drafts::mutations::tests::lost_rename_receipt_retains_later_acknowledged_draft \
             mobile_workspace::canvas_image_tests::opening_a_clean_canvas_with_a_prepared_image_preserves_the_reviewed_revision \
             mobile_drafts::tests::a_new_editor_lease_rejects_all_late_writes_and_clean_notes_reload_current_bytes \
             mobile_workspace::canvas_image_tests::canvas_image_undo_survives_a_concurrent_revision_and_rejected_save \

@@ -459,15 +459,41 @@ impl DraftStore {
         self.image(&intent.operation_id)
     }
 
-    pub fn cancel_image(&self, operation_id: &str) -> Result<ImageIntent> {
+    pub fn cancel_image(&mut self, ws: &Workspace, operation_id: &str) -> Result<ImageIntent> {
         let intent = self.image(operation_id)?;
-        if intent.state == "prepared" {
-            // An already imported object stays in the Vault/outbox; cancellation removes no user data.
-            self.db.execute(
-                "UPDATE image_intents SET state='cancelled',bytes=X'' WHERE operation_id=?1 AND state='prepared'",
-                [operation_id],
-            )?;
+        if intent.state != "prepared" {
+            return Ok(intent);
         }
+        // Cancel only the insertion. If the original disappeared, the prepared
+        // image may be the only reason this unedited draft is still listed.
+        let tx = self.db.transaction()?;
+        let cancelled = tx.execute(
+            "UPDATE image_intents SET state='cancelled',bytes=X'' WHERE operation_id=?1 AND state='prepared'",
+            [operation_id],
+        )?;
+        if cancelled == 1 {
+            let original: Option<String> = tx
+                .query_row(
+                    "SELECT file_id FROM drafts WHERE id=?1 AND file_id IS NOT NULL AND generation=saved_generation",
+                    [&intent.draft_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(file_id) = original {
+                let missing = match ws.path_for_id(&file_id) {
+                    Ok(path) => !ws.resolve(&path)?.is_file(),
+                    Err(error) if error.code == "FILE_NOT_FOUND" => true,
+                    Err(error) => return Err(error),
+                };
+                if missing {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO missing_originals(draft_id) VALUES (?1)",
+                        [&intent.draft_id],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
         self.image(operation_id)
     }
 }
@@ -573,7 +599,7 @@ mod tests {
             "DRAFT_GENERATION_CONFLICT"
         );
         assert_eq!(store.get(&d.id).unwrap().content, "later typing");
-        store.cancel_image(&intent.operation_id).unwrap();
+        store.cancel_image(&ws, &intent.operation_id).unwrap();
         assert_eq!(
             std::fs::read(ws.resolve(&intent.asset_path).unwrap()).unwrap(),
             PNG
@@ -691,7 +717,7 @@ mod tests {
             assert!(ws.operation(id).unwrap().is_none());
             assert!(!ws.resolve(&path).unwrap().exists());
         }
-        assert_eq!(store.cancel_image(id).unwrap().state, "cancelled");
+        assert_eq!(store.cancel_image(&ws, id).unwrap().state, "cancelled");
     }
 
     #[test]
@@ -725,7 +751,7 @@ mod tests {
                     store.checkout(&draft.id).unwrap();
                 }
                 "cancel" => {
-                    store.cancel_image(id).unwrap();
+                    store.cancel_image(&ws, id).unwrap();
                 }
                 _ => unreachable!(),
             }
@@ -750,7 +776,7 @@ mod tests {
                 let result = store.apply_image(&mut ws, id).unwrap();
                 assert_eq!(result.state, "committed");
                 assert_eq!(store.get(&draft.id).unwrap().content, intent.content_after);
-                assert_eq!(store.cancel_image(id).unwrap(), result);
+                assert_eq!(store.cancel_image(&ws, id).unwrap(), result);
             }
         }
     }

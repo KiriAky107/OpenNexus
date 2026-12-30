@@ -115,7 +115,7 @@ const DRAFT_COLUMNS: &str =
     "id,file_id,path,base_hash,generation,saved_generation,content,edit_session";
 const INTENT_COLUMNS: &str =
     "operation_id,draft_id,generation,file_id,path,expected,content,state,error";
-const RECOVERABLE: &str = "file_id IS NULL OR generation<>saved_generation OR EXISTS(SELECT 1 FROM save_intents WHERE draft_id=drafts.id AND state='prepared') OR EXISTS(SELECT 1 FROM image_intents WHERE draft_id=drafts.id AND state='prepared')";
+const RECOVERABLE: &str = "file_id IS NULL OR generation<>saved_generation OR EXISTS(SELECT 1 FROM save_intents WHERE draft_id=drafts.id AND state='prepared') OR EXISTS(SELECT 1 FROM image_intents WHERE draft_id=drafts.id AND state='prepared') OR EXISTS(SELECT 1 FROM missing_originals WHERE draft_id=drafts.id)";
 
 impl DraftStore {
     /// The caller supplies the native app data directory, never an IPC-controlled path.
@@ -137,6 +137,13 @@ impl DraftStore {
                 id TEXT PRIMARY KEY,file_id TEXT UNIQUE,path TEXT NOT NULL UNIQUE,
                 base_hash TEXT NOT NULL,generation INTEGER NOT NULL,
                 saved_generation INTEGER NOT NULL,content TEXT NOT NULL,edit_session TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS missing_originals (draft_id TEXT PRIMARY KEY);
+            CREATE TRIGGER IF NOT EXISTS forget_missing_original_after_edit
+                AFTER UPDATE OF generation ON drafts WHEN NEW.generation<>OLD.generation
+                BEGIN DELETE FROM missing_originals WHERE draft_id=OLD.id; END;
+            CREATE TRIGGER IF NOT EXISTS forget_missing_original_after_discard
+                AFTER DELETE ON drafts
+                BEGIN DELETE FROM missing_originals WHERE draft_id=OLD.id; END;
             CREATE TABLE IF NOT EXISTS save_intents (
                 operation_id TEXT PRIMARY KEY,draft_id TEXT NOT NULL,generation INTEGER NOT NULL,
                 file_id TEXT,path TEXT NOT NULL,expected TEXT NOT NULL,content TEXT NOT NULL,
