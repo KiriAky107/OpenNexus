@@ -109,7 +109,7 @@ export async function reviewListedSave(result: SaveIntent, priorError: string | 
 }
 
 interface ListedSave { saveRejection: string | null; firstCommit: boolean; unwrittenId: string | null }
-interface DraftReview { active: () => boolean; validate?: (view: DraftView) => void | ListedSave }
+interface DraftReview { active: (checkoutStarted: boolean) => boolean; validate?: (view: DraftView) => void | ListedSave }
 type Checkout = { kind: 'open_note'; file_id: string } | { kind: 'open_draft'; draft_id: string } | { kind: 'create_draft'; path: string; content?: string }
 
 function belongsToDraft(draft: Draft, pending: SaveIntent) {
@@ -557,7 +557,8 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       }
       lastCopyPath = target.path
     }
-    const currentRequest = () => !disposed && request === navigation && (!review || review.active())
+    let checkoutStarted = false
+    const currentRequest = () => !disposed && request === navigation && (!review || review.active(checkoutStarted))
     state.loading = true
     try {
       try { await flush() } catch (error) {
@@ -581,6 +582,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         }
         if (imageRescue && imageRescue !== imageAwaitingStatus) throw new ImageStatusPending('MOBILE_IMAGE_NOT_CONFIRMED')
         copySent = rescueCopy
+        checkoutStarted = true
         return rpc<DraftView>({ ...target })
       })
       if (currentRequest()) {

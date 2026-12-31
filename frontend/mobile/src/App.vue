@@ -470,7 +470,13 @@ function openNote(entry: Entry) {
   const image = images.state.pending
   if (images.state.busy || (image && image.state !== 'prepared'
     && (entry.file_id === session.state.view?.draft.file_id || entry.path === image.path))) return
-  const active = beginSelection()
+  const selected = beginSelection()
+  const owner = session.state.view
+  const reopeningCanvas = isCanvas.value && !!owner?.draft.file_id && owner.draft.file_id === entry.file_id
+  // Once native checkout starts, refreshing the list must not discard the
+  // current Canvas's rotated edit session. Other files still follow selection.
+  const active = (checkoutStarted: boolean) => selected()
+    || (checkoutStarted && reopeningCanvas && !disposed && session.state.view === owner)
   return runEditor(() => session.openNote(entry.file_id, { active }))
 }
 function recoverPathConflict(event: Event) {

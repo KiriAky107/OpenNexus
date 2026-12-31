@@ -1218,6 +1218,82 @@ it.each(['Back', 'Recover drafts', 'Check operations', 'system Back', 'successfu
   },
 )
 
+it.each(['search', 'folder', 'before checkout', 'other file', 'other error', 'invalid receipt'])(
+  'keeps the Canvas edit session consistent when the file list changes during %s', async mode => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = draft.content = board('original')
+    const other = { ...doc, file_id: 'other', path: 'other.canvas', content: board('other') }
+    const switching = mode === 'other file' || mode === 'other error'
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let reviewing = false
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'list_notes') {
+        const filtered = request.query || request.directory
+        return { items: filtered ? [other] : [clone(doc), other], total: filtered ? 1 : 2,
+          directories: filtered ? [] : ['nested'], unsearched_large_notes: 0 }
+      }
+      if (request.kind === 'persist_draft') {
+        if (mode === 'before checkout') await gate
+        if (request.edit_session !== draft.edit_session) throw Error('DRAFT_SESSION_CHANGED')
+      }
+      if (reviewing && request.kind === 'open_note') {
+        await gate
+        if (mode === 'other error') throw Error('FILE_NOT_FOUND')
+        if (switching) return { ...snapshot(), current: other, draft: { ...draft, id: 'draft-b',
+          file_id: other.file_id, path: other.path, content: other.content, edit_session: 'lease-b' } }
+        draft = { ...draft, edit_session: 'rotated' }
+        const view = snapshot()
+        if (mode === 'invalid receipt') view.draft.content = board('wrong')
+        return view
+      }
+      return api(request)
+    })
+    const app = await start()
+    await openBoard()
+    const original = app.getComponent({ name: 'MobileCanvas' })
+    const input = await selectBoardText()
+    await input.setValue('confirmed')
+    const kept = original.props('modelValue')
+    host.mobileRequest.mockClear()
+    reviewing = true
+    await app.get(switching ? '.tree-node[aria-label="other.canvas"]' : '.tree-node[aria-label="board.canvas"]').trigger('click')
+    await flushPromises()
+    if (mode === 'folder') await app.get('.tree-node[aria-label="nested"]').trigger('click')
+    else {
+      await app.get('.file-search input').setValue('other')
+      await app.get('.file-search').trigger('submit')
+    }
+    await flushPromises()
+    release()
+    await flushPromises()
+    expect(app.findAll('.mobile-files .tree-node').map(row => row.text())).toEqual(['other.canvas'])
+    expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'open_note')).toHaveLength(mode === 'before checkout' ? 0 : 1)
+    const current = app.getComponent({ name: 'MobileCanvas' })
+    expect(current.props('modelValue')).toBe(kept)
+    expect(doc.content).toBe(board('original'))
+    if (mode === 'invalid receipt') {
+      expect(current.element).toBe(original.element)
+      expect(app.text()).toContain('MOBILE_EDITOR_CONTENT_CHANGED')
+      return
+    }
+    expect(app.text()).not.toContain('FILE_NOT_FOUND')
+    if (switching || mode === 'before checkout') {
+      expect(current.element).toBe(original.element)
+      await button('Undo').trigger('click'); await flushPromises()
+      expect(current.props('modelValue')).toBe(board('original'))
+      return
+    }
+    const next = await selectBoardText()
+    await next.setValue('after refresh')
+    await app.get('.titlebar button[aria-label="Back"]').trigger('click'); await flushPromises()
+    const writes = host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind === 'persist_draft')
+    expect(writes.map(r => r.edit_session)).toEqual(['lease-a', 'rotated'])
+    expect(JSON.parse(draft.content).nodes[0].text).toBe('after refresh')
+    expect(app.findComponent({ name: 'MobileCanvas' }).exists()).toBe(false)
+  },
+)
+
 it('retains confirmed input and undo after a failed repeated Canvas switch', async () => {
   const { switchToOther, finish } = await startBoardSwitch(null)
   const field = await selectBoardText()
