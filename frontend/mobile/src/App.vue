@@ -141,7 +141,8 @@ async function navigateSection(name: string) {
   }
 }
 async function openTreeNode(node: FileNode) {
-  if (!fileNodes.value.includes(node)) return
+  // A late Canvas edit can invalidate the pending close. Don't queue another checkout behind it.
+  if ((isCanvas.value && navigationBusy.value) || !fileNodes.value.includes(node)) return
   if (node.type === 'folder') { enterDirectory(node.path); return }
   if (canvasNavigationBlocked.value) {
     if (canvasFieldsPending.value) closePanels()
@@ -996,7 +997,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
     </template>
     <template #primary><PrimaryNavigation :groups="navigationGroups" :current-name="tab === 'notes' ? 'workspace' : tab" :expanded="compact || primaryExpanded" :system-open="false" @navigate="navigateSection" @toggle-expanded="togglePrimaryExpansion" @toggle-system="() => undefined" /></template>
     <template #secondary>
-      <aside class="secondary-sidebar mobile-files">
+      <aside class="secondary-sidebar mobile-files" :inert="isCanvas && navigationBusy">
         <header class="sidebar-header"><strong>{{ t('文件', 'Files') }}</strong><button class="icon-btn" type="button" :disabled="!ready || canvasNavigationBlocked" :aria-label="copy.newNote" @click="openPath('create', 'markdown')">+</button><button class="icon-btn" type="button" :aria-label="copy.close" @click="secondaryOpen = false"><ControlIcon name="panelClose" /></button></header>
         <form v-if="ready" class="file-search" @submit.prevent="search"><input v-model="query" :aria-label="copy.search" :placeholder="copy.search" /><button class="button-secondary">{{ copy.find }}</button></form>
         <div class="sidebar-content">

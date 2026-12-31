@@ -6873,6 +6873,62 @@ it.each(['active', 'stale'])('keeps edits during a replacement path conflict in 
   }
 })
 
+it.each(['Back', 'Recover drafts', 'expired session'])(
+  'keeps late Canvas input when another file is selected during a slow exit (%s)', async mode => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = draft.content = board('first')
+    const other = { ...doc, file_id: 'file-b', path: 'other.canvas' }
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'list_notes') return { items: [clone(doc), other], total: 2, directories: [], unsearched_large_notes: 0 }
+      if (request.kind === 'persist_draft') {
+        await gate
+        if (mode === 'expired session') throw Error('DRAFT_SESSION_CHANGED')
+      }
+      if (request.kind === 'open_note' && request.file_id === other.file_id) throw Error('FILE_NOT_FOUND')
+      return api(request)
+    })
+    const app = await start()
+    await openBoard()
+    const field = await selectBoardText()
+    const canvas = app.getComponent({ name: 'MobileCanvas' })
+    const tree = app.get('.tree-node[aria-label="other.canvas"]')
+    host.mobileRequest.mockClear()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      await field.setValue('leaving')
+      const leaving = canvas.props('modelValue')
+      const exit = mode === 'Back' ? '.titlebar button[aria-label="Back"]' : 'button[title="Recover drafts"]'
+      const closing = app.get(exit).trigger('click')
+      // A final input event can arrive before the read-only prop takes effect.
+      await field.setValue('late input')
+      await closing
+      await flushPromises()
+      const latest = canvas.props('modelValue')
+      expect(JSON.parse(latest).nodes[0].text).toBe('late input')
+      expect(canvas.props('readOnly')).toBe(true)
+      await tree.trigger('click')
+      release()
+      await flushPromises()
+      expect(host.mobileRequest.mock.calls.map(([r]) => r.kind)).toEqual(['persist_draft'])
+      expect(draft.content).toBe(mode === 'expired session' ? board('first') : leaving)
+      expect(canvas.props('modelValue')).toBe(latest)
+      expect(field.element.value).toBe('late input')
+      expect(canvas.props('readOnly')).toBe(false)
+      if (mode === 'expired session') expect(app.text()).toContain('DRAFT_SESSION_CHANGED')
+      else {
+        await vi.advanceTimersByTimeAsync(350)
+        expect(draft.content).toBe(latest)
+        expect(host.mobileRequest.mock.calls.map(([r]) => r.kind)).toEqual(['persist_draft', 'persist_draft'])
+        await tree.trigger('click')
+        await flushPromises()
+        expect(host.mobileRequest.mock.calls.at(-1)?.[0]).toMatchObject({ kind: 'open_note', file_id: other.file_id })
+      }
+    } finally { vi.useRealTimers() }
+  },
+)
+
 it.each(['newer section', 'failed list', 'language', 'composition', 'pending image', 'failed write'])(
   'protects the Canvas recovery destination and input during %s', async mode => {
     doc.path = draft.path = 'board.canvas'
