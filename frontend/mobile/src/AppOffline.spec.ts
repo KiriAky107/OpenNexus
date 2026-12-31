@@ -1177,6 +1177,47 @@ it.each(['DISK_FULL', 'MOBILE_HOST_INTERRUPTED'])(
   },
 )
 
+it.each(['Back', 'Recover drafts', 'Check operations', 'system Back', 'successful switch'])(
+  'does not close the previous Canvas during checkout (%s)', async action => {
+    let back!: () => void
+    host.mobileCapabilities.mockResolvedValueOnce({
+      protocol: 1, platform: 'android', workspace: true, notes: true, navigation: true, version: '0.1.0-dev1',
+    })
+    host.mobileOnBack.mockImplementationOnce(async (handler: () => void) => {
+      back = handler
+      return { unregister: vi.fn() }
+    })
+    const { switchToOther, finish } = await startBoardSwitch(null)
+    const app = wrapper!
+    const field = await selectBoardText()
+    await field.setValue('confirmed')
+    // Close the inspector first so system Back reaches the document.
+    back(); await flushPromises()
+    const before = app.getComponent({ name: 'MobileCanvas' }).props('modelValue')
+    host.mobileRequest.mockClear()
+    await switchToOther()
+    const closeButton = app.get('.titlebar button[aria-label="Back"]')
+    const disabled = closeButton.attributes('disabled')
+    const success = action === 'successful switch'
+    if (action === 'system Back' || success) back()
+    else if (action === 'Back') closeButton.element.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    else await app.get(`button[title="${action}"]`).trigger('click')
+    await flushPromises()
+    finish(success)
+    await flushPromises()
+    expect(host.mobileRequest.mock.calls.map(([r]) => r.kind)).toEqual(['persist_draft', 'open_note'])
+    expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(success ? board('second') : before)
+    expect(app.text()).not.toContain('DRAFT_SESSION_CHANGED')
+    expect(disabled).toBeDefined()
+    expect(closeButton.attributes('disabled')).toBeUndefined()
+    if (!success) {
+      expect(app.text()).toContain('FILE_NOT_FOUND')
+      await button('Undo').trigger('click'); await flushPromises()
+      expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(board('first'))
+    }
+  },
+)
+
 it('retains confirmed input and undo after a failed repeated Canvas switch', async () => {
   const { switchToOther, finish } = await startBoardSwitch(null)
   const field = await selectBoardText()
