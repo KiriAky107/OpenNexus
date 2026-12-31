@@ -109,7 +109,7 @@ export async function reviewListedSave(result: SaveIntent, priorError: string | 
 }
 
 interface ListedSave { saveRejection: string | null; firstCommit: boolean; unwrittenId: string | null }
-interface DraftReview { active: (checkoutStarted: boolean) => boolean; validate?: (view: DraftView) => void | ListedSave }
+interface DraftReview { active: (reopeningFile: boolean) => boolean; validate?: (view: DraftView) => void | ListedSave }
 type Checkout = { kind: 'open_note'; file_id: string } | { kind: 'open_draft'; draft_id: string } | { kind: 'create_draft'; path: string; content?: string }
 
 function belongsToDraft(draft: Draft, pending: SaveIntent) {
@@ -557,8 +557,8 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       }
       lastCopyPath = target.path
     }
-    let checkoutStarted = false
-    const currentRequest = () => !disposed && request === navigation && (!review || review.active(checkoutStarted))
+    let reopeningFile = false
+    const currentRequest = () => !disposed && request === navigation && (!review || review.active(reopeningFile))
     state.loading = true
     try {
       try { await flush() } catch (error) {
@@ -582,9 +582,18 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         }
         if (imageRescue && imageRescue !== imageAwaitingStatus) throw new ImageStatusPending('MOBILE_IMAGE_NOT_CONFIRMED')
         copySent = rescueCopy
-        checkoutStarted = true
+        reopeningFile = target.kind === 'open_note' && !!fileId && target.file_id === fileId
         return rpc<DraftView>({ ...target })
       })
+      // A first save can assign the file before the editor receives its ID.
+      // Continue validation only for the original draft, never for a path match alone.
+      if (view && target.kind === 'open_note' && typeof target.file_id === 'string' && target.file_id.trim()
+        && previous && current(previous)
+        && state.view?.draft.file_id === null && firstFileId === null && (confirmedSave || state.pendingSave)
+        && view.draft?.id === previous.id && view.draft.path === previous.path
+        && view.draft.file_id === target.file_id) {
+        reopeningFile = true
+      }
       if (currentRequest()) {
         if (!view) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
         requireUnchanged(previous)

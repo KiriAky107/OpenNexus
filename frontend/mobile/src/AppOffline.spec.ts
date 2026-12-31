@@ -1294,6 +1294,75 @@ it.each(['search', 'folder', 'before checkout', 'other file', 'other error', 'in
   },
 )
 
+it.each(['confirmed', 'lost apply', 'later input', 'stale content', 'wrong operation', 'same path', 'different file'])(
+  'checks the first Canvas file binding across a search during reopen (%s)', async mode => {
+    const first = board('first')
+    draft = { ...draft, file_id: null, path: 'board.canvas', base_hash: '', generation: 1, content: first }
+    present = false
+    const lost = mode === 'lost apply' || mode === 'wrong operation'
+    const later = mode === 'later input' || mode === 'different file'
+    let committed!: SaveIntent
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'list_notes' && request.query) return { items: [], total: 0, directories: [], unsearched_large_notes: 0 }
+      if (request.kind === 'apply_save') {
+        committed = await api(request) as SaveIntent
+        if (lost) throw Error('MOBILE_HOST_INTERRUPTED')
+        return committed
+      }
+      if (request.kind === 'draft_status') throw Error('MOBILE_HOST_INTERRUPTED')
+      if (request.kind === 'observe_save') return mode === 'wrong operation'
+        ? { ...committed, operation_id: 'other-operation' } : committed
+      if (request.kind === 'persist_draft' && request.edit_session !== draft.edit_session) throw Error('DRAFT_SESSION_CHANGED')
+      if (request.kind === 'open_note') {
+        await gate
+        const result = snapshot()
+        if (mode === 'same path') result.draft.id = 'another-draft'
+        else if (mode === 'stale content') result.draft.content = board('stale')
+        else if (mode === 'different file') result.draft.file_id = 'another-file'
+        result.draft.edit_session = 'new-session'
+        if (mode !== 'same path') draft.edit_session = result.draft.edit_session
+        return result
+      }
+      return api(request)
+    })
+    const app = await start()
+    await app.get('button[title="Recover drafts"]').trigger('click'); await flushPromises()
+    await app.get('.notes-page .note-row').trigger('click'); await flushPromises()
+    await button('Save').trigger('click'); await flushPromises()
+    const original = app.getComponent({ name: 'MobileCanvas' })
+    if (later) await (await selectBoardText()).setValue('newer')
+    const kept = original.props('modelValue')
+    await app.get('.file-search').trigger('submit'); await flushPromises()
+    await openBoard()
+    await vi.waitFor(() => expect(host.mobileRequest).toHaveBeenCalledWith({ kind: 'open_note', file_id: doc.file_id }))
+    await app.get('.file-search input').setValue('no matches')
+    await app.get('.file-search').trigger('submit'); await flushPromises()
+    release()
+    await vi.waitFor(() => expect(app.get('.editor-page').attributes('aria-busy')).toBe('false'))
+    expect(app.find('.mobile-files .tree-node').exists()).toBe(false)
+    const current = app.getComponent({ name: 'MobileCanvas' })
+    expect(current.props('modelValue')).toBe(kept)
+    expect(doc.content).toBe(first)
+    const saves = host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind.endsWith('_save'))
+    expect(saves.map(r => r.kind)).toEqual(lost ? ['prepare_save', 'apply_save', 'observe_save'] : ['prepare_save', 'apply_save'])
+    if (lost) expect(saves[2].operation_id).toBe(committed.operation_id)
+    if (['stale content', 'wrong operation', 'same path', 'different file'].includes(mode)) {
+      expect(current.element).toBe(original.element)
+      if (mode === 'same path') expect(app.text()).not.toContain('MOBILE_EDITOR_CONTENT_CHANGED')
+      else expect(app.text()).toContain(mode === 'wrong operation' ? 'MOBILE_SAVE_NOT_CONFIRMED' : 'MOBILE_EDITOR_CONTENT_CHANGED')
+      return
+    }
+    expect(current.element).not.toBe(original.element)
+    await (await selectBoardText()).setValue('after reopen')
+    await app.get('.titlebar button[aria-label="Back"]').trigger('click'); await flushPromises()
+    expect(draft.edit_session).toBe('new-session')
+    expect(JSON.parse(draft.content).nodes[0].text).toBe('after reopen')
+    expect(app.findComponent({ name: 'MobileCanvas' }).exists()).toBe(false)
+  },
+)
+
 it('retains confirmed input and undo after a failed repeated Canvas switch', async () => {
   const { switchToOther, finish } = await startBoardSwitch(null)
   const field = await selectBoardText()
