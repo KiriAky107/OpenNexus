@@ -810,6 +810,36 @@ async function checkingCanvas(view = pendingView) {
   return { session, calls, started, complete, reject }
 }
 
+it.each(['rotated', 'host error', 'unrelated', 'interrupted'])(
+  'checks Canvas session ownership when a queued flush reaches the host (%s)', async mode => {
+    const { session, calls, started, complete, reject } = await checkingCanvas()
+    try {
+      const checking = session.checkResult()
+      await started
+      session.edit(latest)
+      const writing = session.flush()
+      const lost = mode === 'rotated' || mode === 'host error'
+      const code = mode === 'interrupted' ? 'MOBILE_HOST_INTERRUPTED' : 'DRAFT_SESSION_CHANGED'
+      if (mode === 'host error' || mode === 'interrupted') reject(Error(code))
+      else complete({ ...pendingView, draft: { ...pendingView.draft,
+        id: lost ? original.draft_id : 'elsewhere', edit_session: 'rotated' } })
+      await expect(checking).rejects.toThrow(code)
+      if (lost) {
+        await expect(writing).rejects.toThrow(code)
+        await expect(session.close()).rejects.toThrow(code)
+        await expect(session.create('other.canvas')).rejects.toThrow(code)
+        expect(session.state).toMatchObject({ content: latest, pendingSave: original,
+          saveReviewNeedsCheck: true, persistedGeneration: 2, persisting: false })
+        expect(calls.map(c => c.kind)).toEqual(['open_draft', 'draft_status'])
+      } else {
+        await writing
+        expect(session.state.persistedGeneration).toBe(3)
+        expect(calls.map(c => c.kind)).toEqual(['open_draft', 'draft_status', 'persist_draft'])
+      }
+    } finally { session.dispose() }
+  },
+)
+
 it.each([
   { label: 'draft ID', change: { id: 'other' } }, { label: 'file ID', change: { file_id: 'file-b' } }, { label: 'path', change: { path: 'b.canvas' } },
   { label: 'older generation', change: { generation: 1 } }, { label: 'same version with different text', change: { content: first + '\n' } },

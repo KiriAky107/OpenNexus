@@ -315,6 +315,9 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     const draft = state.view!.draft, fileId = draft.file_id
     state.persisting = true
     try {
+      // A status read ahead of this flush may have retired the session. Keep
+      // unsaved input in the editor until an explicit rescue copy succeeds.
+      if (retiredSaveEpoch === c.epoch) throw Error('DRAFT_SESSION_CHANGED')
       const result = { ...await rpc<Draft>({
         kind: 'persist_draft', draft_id: c.id, edit_session: c.session, generation: c.generation, content: c.content,
       }) }

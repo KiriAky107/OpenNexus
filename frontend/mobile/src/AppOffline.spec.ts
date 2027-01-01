@@ -1423,7 +1423,7 @@ it.each(['old session', 'new session', 'wrong operation'])(
   },
 )
 
-it('protects later input from stale Canvas status after interrupted checkout', async () => {
+async function retireBoardSession() {
   doc.path = draft.path = 'board.canvas'
   doc.content = draft.content = board('saved')
   doc.hash = draft.base_hash = await contentHash(doc.content)
@@ -1444,7 +1444,7 @@ it('protects later input from stale Canvas status after interrupted checkout', a
       await gate
       return snapshot()
     }
-    if (r.kind === 'persist_draft') throw Error('DRAFT_SESSION_CHANGED')
+    if (r.kind === 'persist_draft') throw Error('MOBILE_HOST_INTERRUPTED')
     return api(r)
   })
   await openBoard()
@@ -1462,7 +1462,62 @@ it('protects later input from stale Canvas status after interrupted checkout', a
   expect(host.mobileRequest.mock.calls.some(([r]) => r.kind.endsWith('_save'))).toBe(false)
   await button('Keep as a new note').trigger('click')
   expect(app.find('.mobile-dialog form').exists()).toBe(true)
-})
+  return app
+}
+
+it.each(['success', 'lost receipt', 'wrong content', 'disk full', 'late edit'])(
+  'protects later input from stale Canvas status after interrupted checkout (%s)', async mode => {
+    const app = await retireBoardSession()
+    const canvas = () => app.getComponent({ name: 'MobileCanvas' })
+    const content = String(canvas().props('modelValue'))
+    const original = snapshot()
+    const path = 'Rescue.canvas'
+    const copy: Draft = { id: 'copy', edit_session: 'fresh', path, content,
+      file_id: null, generation: 1, saved_generation: 0, base_hash: '' }
+    const writes: MobileRequest[] = []
+    host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+      if (r.kind === 'persist_draft') {
+        writes.push(r)
+        if (r.edit_session !== copy.edit_session) throw Error('MOBILE_HOST_INTERRUPTED')
+        return { ...copy, content: r.content, generation: r.generation }
+      }
+      if (r.kind !== 'create_draft') return api(r)
+      writes.push(r)
+      if (mode === 'lost receipt') throw Error('MOBILE_HOST_INTERRUPTED')
+      if (mode === 'disk full') throw Error('DISK_FULL')
+      if (mode === 'late edit') canvas().vm.$emit('update:modelValue', board('late'))
+      return { draft: mode === 'wrong content' ? { ...copy, content: draft.content } : copy,
+        current: null, current_error: null, pending_save: null, pending_mutation: null, pending_image: null }
+    })
+    await app.get('.mobile-dialog input').setValue('Rescue')
+    await app.get('.mobile-dialog form').trigger('submit'); await flushPromises()
+    const create = { kind: 'create_draft', path, content }
+    expect(writes).toEqual([create])
+    if (mode === 'success') {
+      expect(app.find('.mobile-dialog form').exists()).toBe(false)
+      expect(canvas().props('modelValue')).toBe(content)
+      await (await selectBoardText()).setValue('copy only')
+      const edited = String(canvas().props('modelValue'))
+      expect(JSON.parse(edited).nodes[0].text).toBe('copy only')
+      const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+      try {
+        document.dispatchEvent(new Event('visibilitychange')); await flushPromises()
+        expect(writes).toEqual([create, { kind: 'persist_draft', draft_id: copy.id,
+          edit_session: copy.edit_session, generation: 2, content: edited }])
+      } finally { visibility.mockRestore() }
+    } else {
+      const form = app.get('.mobile-dialog form')
+      if (mode !== 'disk full') await form.trigger('submit')
+      await flushPromises()
+      expect(writes).toEqual([create])
+      expect(canvas().props('modelValue')).toBe(mode === 'late edit' ? board('late') : content)
+      expect(button('Retry original content').attributes('disabled')).toBeDefined()
+      expect(button('Cancel original intent').attributes('disabled')).toBeDefined()
+    }
+    expect(snapshot()).toEqual(original)
+    expect(host.mobileRequest.mock.calls.some(([r]) => r.kind.endsWith('_save'))).toBe(false)
+  },
+)
 
 it('retains confirmed input and undo after a failed repeated Canvas switch', async () => {
   const { switchToOther, finish } = await startBoardSwitch(null)
