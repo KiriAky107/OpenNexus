@@ -701,6 +701,52 @@ it.each(['open_note', 'open_draft'] as const)(
   },
 )
 
+for (const kind of ['open_note', 'open_draft'] as const) {
+  it.each(['old session', 'new session', 'lost prepare', 'lost prepare rotated', 'late input'])(
+    'binds prepared Canvas review to a fresh session on ' + kind + ' (%s)', async scenario => {
+      const calls: MobileRequest[] = []
+      const lost = scenario.startsWith('lost prepare')
+      const rotated = scenario === 'new session' || scenario === 'lost prepare rotated'
+      const next = structuredClone(pendingView)
+      Object.assign(next.draft, { generation: 3, content: latest })
+      if (rotated || scenario === 'late input') next.draft.edit_session = 'rotated'
+      const session = createNoteSession((async (r: MobileRequest) => {
+        calls.push(r)
+        if (calls.length === 1) return lost ? initial : pendingView
+        if (r.kind === 'persist_draft') return { ...initial.draft, generation: r.generation, content: r.content }
+        if (r.kind === 'prepare_save') throw Error('MOBILE_HOST_INTERRUPTED')
+        if (r.kind === kind) {
+          if (scenario === 'late input') session.edit(latest + ' ')
+          return next
+        }
+        throw Error('Unexpected ' + r.kind)
+      }) as NativeRequest)
+      try {
+        await session.openDraft('board')
+        if (lost) {
+          session.edit(first)
+          await expect(session.save()).rejects.toThrow('MOBILE_HOST_INTERRUPTED')
+        }
+        session.edit(latest)
+        const reopening = kind === 'open_note' ? session.openNote('file-a') : session.openDraft('board')
+        if (rotated) {
+          await reopening
+          expect(session.state).toMatchObject({ content: latest, pendingSave: original, saveReviewNeedsCheck: false })
+          expect(session.state.view?.draft.edit_session).toBe('rotated')
+        } else {
+          await expect(reopening).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+          expect(session.state.view?.draft.edit_session).toBe('edit-a')
+          expect(session.state).toMatchObject({ pendingSave: lost ? null : original, unknownSave: true,
+            saveReviewNeedsCheck: !lost, content: scenario === 'late input' ? latest + ' ' : latest })
+          await session.retryOriginal()
+          await session.cancelOriginal()
+        }
+        expect(calls.filter(r => r.kind.endsWith('_save')).map(r => r.kind)).toEqual(lost ? ['prepare_save'] : [])
+      } finally { session.dispose() }
+    },
+  )
+}
+
 async function checkingCanvas(view = pendingView) {
   const calls: MobileRequest[] = []
   let complete!: (view: DraftView) => void, reject!: (error: Error) => void, start!: () => void
@@ -1119,7 +1165,8 @@ it.each(['MOBILE_HOST_INTERRUPTED', 'DRAFT_PATH_IN_USE'])(
     const calls: MobileRequest[] = []
     const session = createNoteSession((async (request: MobileRequest) => {
       calls.push(request)
-      if (request.kind === 'open_draft') return pendingView
+      if (request.kind === 'open_draft') return calls.length === 1 ? pendingView
+        : { ...pendingView, draft: { ...pendingView.draft, edit_session: 'reopened' } }
       if (request.kind === 'create_draft') throw Error(code)
       throw Error('Unexpected ' + request.kind)
     }) as NativeRequest)

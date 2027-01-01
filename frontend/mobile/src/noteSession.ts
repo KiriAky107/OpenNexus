@@ -535,8 +535,10 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
     }
     if (unwrittenSaveId !== null) return verifyReopenedUnwritten(previous, view)
-    if ((state.pendingSave || state.unknownSave) && !matchesPending(next, view.pending_save)) {
-      throw Error('MOBILE_SAVE_NOT_CONFIRMED')
+    if (state.pendingSave || state.unknownSave) {
+      // A matching intent alone cannot re-enable retry or cancellation after checkout.
+      if (next.edit_session === previous.session) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
+      if (!matchesPending(next, view.pending_save)) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
     }
   }
   async function open(target: Checkout, review?: DraftReview, rescueCopy = false) {

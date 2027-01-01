@@ -1373,6 +1373,56 @@ it.each(['confirmed', 'lost apply', 'later input', 'stale content', 'wrong opera
   },
 )
 
+it.each(['old session', 'new session', 'wrong operation'])(
+  'keeps prepared Canvas review bound when search hides a pending checkout (%s)', async mode => {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = draft.content = board('saved')
+    doc.hash = draft.base_hash = await contentHash(doc.content)
+    prepareBoardSave('prepared-save')
+    const app = await start()
+    await openBoard()
+    const original = app.getComponent({ name: 'MobileCanvas' })
+    await (await selectBoardText()).setValue('later input')
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+      if (request.kind === 'list_notes' && request.query) return { items: [], total: 0, directories: [], unsearched_large_notes: 0 }
+      if (request.kind !== 'open_note') return api(request)
+      const result = snapshot()
+      draft.edit_session = 'rotated'
+      if (mode !== 'old session') result.draft.edit_session = draft.edit_session
+      if (mode === 'wrong operation') result.pending_save!.operation_id = 'another-save'
+      await gate
+      return result
+    })
+    await openBoard()
+    expect(draft.edit_session).toBe('rotated')
+    await app.get('.file-search input').setValue('no matches')
+    await app.get('.file-search').trigger('submit'); await flushPromises()
+    expect(app.find('.mobile-files .tree-node').exists()).toBe(false)
+    release(); await flushPromises()
+    const current = app.getComponent({ name: 'MobileCanvas' })
+    expect(current.props('modelValue')).toBe(draft.content)
+    expect(JSON.parse(draft.content).nodes[0].text).toBe('later input')
+    expect(app.text()).toContain('prepared-save')
+    const controls = [button('Retry original content'), button('Cancel original intent')]
+    if (mode === 'new session') {
+      expect(current.element).not.toBe(original.element)
+      for (const control of controls) expect(control.attributes('disabled')).toBeUndefined()
+    } else {
+      expect(current.element).toBe(original.element)
+      expect(app.text()).toContain(mode === 'old session' ? 'MOBILE_EDITOR_CONTENT_CHANGED' : 'MOBILE_SAVE_NOT_CONFIRMED')
+      for (const control of controls) {
+        expect(control.attributes('disabled')).toBeDefined()
+        control.element.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      }
+      await flushPromises()
+    }
+    expect(doc.content).toBe(board('saved'))
+    expect(host.mobileRequest.mock.calls.some(([r]) => r.kind.endsWith('_save'))).toBe(false)
+  },
+)
+
 it('retains confirmed input and undo after a failed repeated Canvas switch', async () => {
   const { switchToOther, finish } = await startBoardSwitch(null)
   const field = await selectBoardText()
