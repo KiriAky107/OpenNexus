@@ -991,11 +991,12 @@ it.each(['flush', 'reopen', 'pending status', 'missing status', 'review clicks']
 for (const mode of ['confirmed', 'lost']) {
   it.each(['later draft', 'wrong base', 'foreign file', 'bad current', 'pending image', 'unknown save',
     'dirty reload', 'clean reload', 'moved clean', 'false reload', 'draft reload', 'late input',
+    'old file session', 'old draft session', 'old reload session', 'newer rotated draft',
     ...(mode === 'lost' ? ['wrong receipt', 'still prepared', 'late observation', 'lost observation'] : [])])(
     `checks the ${mode} Canvas save on recheckout (%s)`, async scenario => {
       const calls: MobileRequest[] = []
       const observation = ['wrong receipt', 'still prepared', 'late observation', 'lost observation'].includes(scenario)
-      const clean = observation || ['clean reload', 'moved clean', 'false reload', 'draft reload'].includes(scenario)
+      const clean = observation || ['clean reload', 'moved clean', 'false reload', 'draft reload', 'old reload session'].includes(scenario)
       const external = '{"nodes":[],"edges":[],"label":"external"}'
       const hash = await contentHash(external)
       const next: DraftView = structuredClone(savedView)
@@ -1003,6 +1004,8 @@ for (const mode of ['confirmed', 'lost']) {
       next.current = { ...savedView.current, content: external, hash, revision: 3 }
       if (!clean) Object.assign(next.draft, { generation: 3, content: latest })
       if (clean || scenario === 'dirty reload') Object.assign(next.draft, { content: external, base_hash: hash })
+      if (scenario.startsWith('old ')) next.draft.edit_session = initial.draft.edit_session
+      if (scenario === 'newer rotated draft') Object.assign(next.draft, { generation: 4, content: external })
       if (scenario === 'wrong base') next.draft.base_hash = hash
       if (scenario === 'foreign file') next.current.file_id = 'other'
       if (scenario === 'bad current' || scenario === 'false reload') next.current.content = first
@@ -1047,12 +1050,13 @@ for (const mode of ['confirmed', 'lost']) {
           }
           return true
         } }
-        const reopening = scenario === 'draft reload' ? session.openDraft('board') : session.openNote('file-a', review)
-        const allowed = ['later draft', 'clean reload', 'moved clean'].includes(scenario)
+        const byDraft = ['draft reload', 'old draft session', 'newer rotated draft'].includes(scenario)
+        const reopening = byDraft ? session.openDraft('board') : session.openNote('file-a', review)
+        const allowed = ['later draft', 'clean reload', 'moved clean', 'newer rotated draft'].includes(scenario)
         if (allowed) {
           await reopening
           expect(session.state.view?.draft).toEqual(next.draft)
-          expect(session.state).toMatchObject({ savedGeneration: 2, content: clean ? external : latest,
+          expect(session.state).toMatchObject({ savedGeneration: 2, content: clean || scenario === 'newer rotated draft' ? external : latest,
             pendingSave: null, saveRefreshError: null, savedVersionChanged: !clean })
         } else {
           const reason = scenario === 'lost observation' ? 'MOBILE_HOST_INTERRUPTED'

@@ -1294,13 +1294,16 @@ it.each(['search', 'folder', 'before checkout', 'other file', 'other error', 'in
   },
 )
 
-it.each(['confirmed', 'lost apply', 'later input', 'stale content', 'wrong operation', 'same path', 'different file'])(
+it.each(['confirmed', 'lost apply', 'later input', 'stale content', 'wrong operation', 'same path', 'different file',
+  'delayed observation', 'delayed wrong operation'])(
   'checks the first Canvas file binding across a search during reopen (%s)', async mode => {
     const first = board('first')
     draft = { ...draft, file_id: null, path: 'board.canvas', base_hash: '', generation: 1, content: first }
     present = false
-    const lost = mode === 'lost apply' || mode === 'wrong operation'
-    const later = mode === 'later input' || mode === 'different file'
+    const observing = mode.startsWith('delayed ')
+    const wrongOperation = mode === 'wrong operation' || mode === 'delayed wrong operation'
+    const lost = observing || mode === 'lost apply' || wrongOperation
+    const later = observing || mode === 'later input' || mode === 'different file'
     let committed!: SaveIntent
     let release!: () => void
     const gate = new Promise<void>(resolve => { release = resolve })
@@ -1312,11 +1315,13 @@ it.each(['confirmed', 'lost apply', 'later input', 'stale content', 'wrong opera
         return committed
       }
       if (request.kind === 'draft_status') throw Error('MOBILE_HOST_INTERRUPTED')
-      if (request.kind === 'observe_save') return mode === 'wrong operation'
-        ? { ...committed, operation_id: 'other-operation' } : committed
+      if (request.kind === 'observe_save') {
+        if (observing) await gate
+        return wrongOperation ? { ...committed, operation_id: 'other-operation' } : committed
+      }
       if (request.kind === 'persist_draft' && request.edit_session !== draft.edit_session) throw Error('DRAFT_SESSION_CHANGED')
       if (request.kind === 'open_note') {
-        await gate
+        if (!observing) await gate
         const result = snapshot()
         if (mode === 'same path') result.draft.id = 'another-draft'
         else if (mode === 'stale content') result.draft.content = board('stale')
@@ -1337,6 +1342,11 @@ it.each(['confirmed', 'lost apply', 'later input', 'stale content', 'wrong opera
     await app.get('.file-search').trigger('submit'); await flushPromises()
     await openBoard()
     await vi.waitFor(() => expect(host.mobileRequest).toHaveBeenCalledWith({ kind: 'open_note', file_id: doc.file_id }))
+    if (observing) {
+      await vi.waitFor(() => expect(host.mobileRequest).toHaveBeenCalledWith({ kind: 'observe_save', operation_id: committed.operation_id }))
+      expect(original.props('readOnly')).toBe(true)
+      expect(JSON.parse(draft.content).nodes[0].text).toBe('newer')
+    }
     await app.get('.file-search input').setValue('no matches')
     await app.get('.file-search').trigger('submit'); await flushPromises()
     release()
@@ -1348,10 +1358,10 @@ it.each(['confirmed', 'lost apply', 'later input', 'stale content', 'wrong opera
     const saves = host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind.endsWith('_save'))
     expect(saves.map(r => r.kind)).toEqual(lost ? ['prepare_save', 'apply_save', 'observe_save'] : ['prepare_save', 'apply_save'])
     if (lost) expect(saves[2].operation_id).toBe(committed.operation_id)
-    if (['stale content', 'wrong operation', 'same path', 'different file'].includes(mode)) {
+    if (wrongOperation || ['stale content', 'same path', 'different file'].includes(mode)) {
       expect(current.element).toBe(original.element)
       if (mode === 'same path') expect(app.text()).not.toContain('MOBILE_EDITOR_CONTENT_CHANGED')
-      else expect(app.text()).toContain(mode === 'wrong operation' ? 'MOBILE_SAVE_NOT_CONFIRMED' : 'MOBILE_EDITOR_CONTENT_CHANGED')
+      else expect(app.text()).toContain(wrongOperation ? 'MOBILE_SAVE_NOT_CONFIRMED' : 'MOBILE_EDITOR_CONTENT_CHANGED')
       return
     }
     expect(current.element).not.toBe(original.element)

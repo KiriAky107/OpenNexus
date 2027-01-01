@@ -468,8 +468,8 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     const view = { ...response, draft: next, current: doc }
     if (!original || original.file_id === null || original.draft_id !== previous.id || original.path !== previous.path
       || original.expected !== state.view?.draft.base_hash || next.id !== previous.id || next.file_id !== original.file_id
-      || next.saved_generation !== original.generation || next.generation < previous.generation
-      || view.pending_save !== null || view.pending_image !== null || view.pending_mutation !== null) throw Error(invalid)
+      || next.edit_session === previous.session || next.saved_generation !== original.generation
+      || next.generation < previous.generation || view.pending_save !== null || view.pending_image !== null || view.pending_mutation !== null) throw Error(invalid)
 
     // open_note can reload the disk version after a clean save, including a move.
     // open_draft only rotates the lease. Neither may replace a later draft edit.
