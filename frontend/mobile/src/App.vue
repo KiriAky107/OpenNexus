@@ -623,6 +623,11 @@ function interruptCopy() {
   const active = dialog.value
   if (active?.kind === 'path' && active.action === 'copy' && active.busy) active.error = 'MOBILE_COPY_INTERRUPTED'
 }
+// Editing the destination must not make a stale review look ready to submit.
+const copyInputChanged = computed(() => {
+  const active = dialog.value
+  return active?.kind === 'path' && active.action === 'copy' && active.generation !== session.state.generation
+})
 function bindCopyReview(active: PathDialog) {
   const path = active.path.trim() ? notePath(active.path, active.format) : ''
   const review = session.reviewCopy(path)
@@ -1200,7 +1205,14 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
             ? t('创建草稿后，请在编辑页点“保存”，将画布写入 .canvas 文件。', 'After creating the draft, select Save in the editor to write the .canvas file.')
             : copy.draftHelp }}</p>
           <details v-if="dialog.doc"><summary>{{ copy.currentVersion }}</summary><pre>{{ dialog.doc.content }}</pre></details>
-          <div v-if="dialog.unconfirmedCopy && !pathComposing" role="alert">
+          <div v-if="copyInputChanged" role="alert">
+            <template v-if="dialog.unconfirmedCopy">
+              <code>{{ dialog.unconfirmedCopy.path }}</code>
+              <p v-if="dialog.unconfirmedCopy.reason === 'unknown'">{{ t('此路径的副本仍需核对。', 'The copy at this path still needs to be checked.') }}</p>
+            </template>
+            <p>{{ t('输入已变化，当前输入已保留。请选择“取消”，核对最新内容后再选“保留为新笔记”。', 'The input changed. Current input was kept. Select Cancel, review your edits, then choose Keep as a new note again.') }}</p>
+          </div>
+          <div v-else-if="dialog.unconfirmedCopy && !pathComposing" role="alert">
             <code>{{ dialog.unconfirmedCopy.path }}</code>
             <p v-if="dialog.unconfirmedCopy.state === 'match'">{{ t('核对时找到内容相同的本地草稿。原文仍在编辑，请单独核对原文的保存结果。', 'Found a matching local draft at the time of the check. The original is still open. Check its save result separately.') }}</p>
             <p v-else-if="dialog.unconfirmedCopy.state === 'file-exists'">
@@ -1226,7 +1238,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
               :disabled="dialog.busy || pathComposing" @click="openCheckedCopy">
               {{ t('打开匹配的草稿', 'Open matching draft') }}
             </button>
-            <button :disabled="dialog.busy || Boolean(dialog.unconfirmedCopy) || pathComposing || !dialog.path.trim() || (dialog.action === 'rename' && needsFileCheck)">{{ dialog.action === 'rename' ? copy.review : copy.create }}</button>
+            <button :disabled="dialog.busy || copyInputChanged || Boolean(dialog.unconfirmedCopy) || pathComposing || !dialog.path.trim() || (dialog.action === 'rename' && needsFileCheck)">{{ dialog.action === 'rename' ? copy.review : copy.create }}</button>
           </div>
         </form>
         <template v-else-if="dialog.kind === 'mutation'">

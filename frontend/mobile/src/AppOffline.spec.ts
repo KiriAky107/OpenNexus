@@ -1519,6 +1519,79 @@ it.each(['success', 'lost receipt', 'wrong content', 'disk full', 'late edit'])(
   },
 )
 
+it.each(['during check', 'after match', 'edit and undo'])(
+  'requires fresh review before choosing another Canvas copy path after a late edit (%s)', async mode => {
+    const app = await retireBoardSession()
+    const canvas = () => app.getComponent({ name: 'MobileCanvas' })
+    const original = snapshot(), first = String(canvas().props('modelValue'))
+    const path = 'Keep/First.canvas', other = 'Keep/Second.canvas'
+    const requests: MobileRequest[] = []
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const digest = await contentHash(first)
+    host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+      requests.push(r)
+      if (r.kind === 'check_draft_copy') {
+        await gate
+        return { source_draft_id: draft.id, path, matching_hash: r.expected === digest ? digest : null }
+      }
+      if (r.kind === 'create_draft' && r.path === other) return {
+        ...snapshot(), current: null, pending_save: null,
+        draft: { ...draft, path: other, id: 'second', edit_session: 'second-session', content: r.content,
+          base_hash: '', file_id: null, generation: 1, saved_generation: 0 },
+      }
+      throw Error('MOBILE_HOST_INTERRUPTED')
+    })
+    const form = app.get('.mobile-dialog form')
+    await form.get('input').setValue(path)
+    await form.trigger('submit'); await flushPromises()
+    try {
+      await button('Check local copy').trigger('click')
+      await vi.waitFor(() => expect(requests).toHaveLength(2))
+      if (mode !== 'during check') {
+        release()
+        await vi.waitFor(() => expect(form.text()).toContain('matching local draft'))
+      }
+      canvas().vm.$emit('update:modelValue', board('later'))
+      if (mode === 'edit and undo') canvas().vm.$emit('update:modelValue', first)
+    } finally { release() }
+    await flushPromises()
+    expect(form.text()).not.toContain('matching local draft')
+    expect(form.get('[role="alert"]').text()).toContain(path)
+    expect(form.text()).not.toContain('choose a different path')
+    if (mode === 'during check') {
+      const language = app.get('.mobile-dialog .dialog-language select')
+      await language.setValue('zh-CN')
+      expect(form.text()).toContain('此路径的副本仍需核对')
+      expect(form.text()).toContain('保留为新笔记')
+      await language.setValue('en')
+    }
+    await form.get('input').setValue(other)
+    expect(button('Create and edit').attributes('disabled')).toBeDefined()
+    expect(form.get('[role="alert"]').text()).toContain('Cancel')
+    await form.trigger('submit'); await flushPromises()
+    expect(requests).toHaveLength(2)
+    await form.get('.button-row button[type="button"]').trigger('click')
+    const latest = mode === 'edit and undo' ? first : board('later')
+    expect(canvas().props('modelValue')).toBe(latest)
+    await button('Keep as a new note').trigger('click')
+    const reviewed = app.get('.mobile-dialog form')
+    expect(reviewed.get<HTMLInputElement>('input').element.value).toBe(path)
+    await button('Check local copy').trigger('click')
+    await vi.waitFor(() => expect(reviewed.text()).toContain(latest === first ? 'matching local draft' : 'No identical'))
+    await reviewed.trigger('submit')
+    await reviewed.get('input').setValue(other)
+    expect(button('Create and edit').attributes('disabled')).toBeUndefined()
+    await reviewed.trigger('submit'); await flushPromises()
+    const check = { kind: 'check_draft_copy', source_draft_id: draft.id, path, expected: digest }
+    expect(requests).toEqual([{ kind: 'create_draft', path, content: first }, check,
+      { ...check, expected: await contentHash(latest) }, { kind: 'create_draft', path: other, content: latest }])
+    expect(app.get('.titlebar .file-name').text()).toBe('Second.canvas')
+    expect(canvas().props('modelValue')).toBe(latest)
+    expect(snapshot()).toEqual(original)
+  },
+)
+
 it('retains confirmed input and undo after a failed repeated Canvas switch', async () => {
   const { switchToOther, finish } = await startBoardSwitch(null)
   const field = await selectBoardText()
