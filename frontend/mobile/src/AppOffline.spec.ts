@@ -1403,6 +1403,9 @@ it.each(['old session', 'new session', 'wrong operation'])(
     await app.get('.file-search').trigger('submit'); await flushPromises()
     expect(app.find('.mobile-files .tree-node').exists()).toBe(false)
     release(); await flushPromises()
+    if (mode === 'new session') {
+      await vi.waitFor(() => expect(button('Retry original content').attributes('disabled')).toBeUndefined())
+    }
     const current = app.getComponent({ name: 'MobileCanvas' })
     expect(current.props('modelValue')).toBe(draft.content)
     expect(JSON.parse(draft.content).nodes[0].text).toBe('later input')
@@ -1607,8 +1610,10 @@ it.each(['same', 'external', 'moved', 'missing', 'replacement', 'bad digest', 'n
         ...snapshot(), current: null, pending_save: null, draft: { id: 'copy', file_id: null, path: r.path,
           base_hash: '', content: r.content, edit_session: 'copy-session', generation: 1, saved_generation: 0 },
       }
-      if (r.kind !== 'open_draft') return api(r)
+      if (r.kind === 'draft_status') return { ...snapshot(), draft: { ...draft, edit_session: 'tree' } }
+      if (r.kind !== 'open_draft' && r.kind !== 'open_note') return api(r)
       const view = snapshot()
+      if (r.kind === 'open_note') view.draft.edit_session = 'tree'
       if (mode === 'external') view.current = { ...doc, content: external, hash: digest, revision: 2 }
       if (mode === 'moved') view.current!.path = 'moved.canvas'
       if (mode === 'replacement') view.current = { ...doc, file_id: 'other', content: external, hash: digest }
@@ -1633,11 +1638,18 @@ it.each(['same', 'external', 'moved', 'missing', 'replacement', 'bad digest', 'n
       expect(app.get('details pre').text()).toBe(frozen.content)
       expect(app.text()).not.toContain(external)
     }
-    retained()
     const check = !['same', 'external', 'moved', 'missing'].includes(mode)
-    expect(button('Retry original content').attributes('disabled') !== undefined)
-      .toBe(check || mode === 'moved' || mode === 'missing')
-    expect(button('Cancel original intent').attributes('disabled') !== undefined).toBe(check)
+    const review = () => {
+      retained()
+      expect(button('Retry original content').attributes('disabled') !== undefined)
+        .toBe(check || mode === 'moved' || mode === 'missing')
+      expect(button('Cancel original intent').attributes('disabled') !== undefined).toBe(check)
+    }
+    review()
+    const editor = app.getComponent({ name: 'MobileCanvas' }).element
+    await openBoard()
+    await vi.waitFor(() => expect(app.getComponent({ name: 'MobileCanvas' }).element).not.toBe(editor))
+    review()
     if (check) {
       await button('Check original result').trigger('click')
       await vi.waitFor(() => expect(button('Retry original content').attributes('disabled')).toBeUndefined())
@@ -5129,6 +5141,8 @@ it.each(['original', 'RAM only', 'copy', 'occupied', 'newer', 'swapped ID', 'wro
       expect(app.find('.editor-page').exists()).toBe(false)
       expect(app.find('.notes-page').exists()).toBe(true)
     } else {
+      // Recovery of the original also awaits the file digest before mounting.
+      if (source) await vi.waitFor(() => expect(app.findComponent({ name: 'MobileCanvas' }).exists()).toBe(true))
       const content = app.getComponent({ name: 'MobileCanvas' }).props('modelValue')
       expect(content).toBe(scenario === 'newer' ? board('later edit') : selected.content)
       expect(content === latest).toBe(scenario === 'copy')

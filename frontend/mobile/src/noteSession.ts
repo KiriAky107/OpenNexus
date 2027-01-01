@@ -393,7 +393,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     })
     return trackFlush(c, result)
   }
-  async function verifyListedFile(response: DraftView, listed: ListedSave | void) {
+  async function verifyCheckoutFile(response: DraftView, listed?: ListedSave) {
     const draft = { ...response.draft }, doc = response.current && { ...response.current }
     const view = { ...response, draft, current: doc, pending_save: response.pending_save && { ...response.pending_save } }
     const invalid = 'MOBILE_SAVE_NOT_CONFIRMED'
@@ -401,7 +401,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     if (draft.saved_generation === draft.generation && draft.base_hash !== await contentHash(draft.content)) {
       throw Error(invalid)
     }
-    if (listed && listed.firstCommit && doc && doc.path === draft.path && view.current_error === null
+    if (listed?.firstCommit && doc && doc.path === draft.path && view.current_error === null
       && typeof doc.file_id === 'string' && doc.file_id.trim() && doc.file_id !== draft.file_id) {
       // The first receipt had no file ID. Keep the bound draft for rescue,
       // but never install the replacement's text as the original's preview.
@@ -411,7 +411,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       try { await requireExistingFile(view) }
       catch {
         if (listed) throw Error(invalid)
-        // A draft row carries no file receipt. Keep the recovered edits and
+        // A draft or new edit session cannot verify the file. Keep the edits and
         // prepared save, but do not offer either decision on a disputed file.
         if (doc && typeof doc.file_id === 'string' && doc.file_id.trim() && doc.file_id !== draft.file_id) {
           view.current_error = 'FILE_IDENTITY_CHANGED'
@@ -420,7 +420,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         return { view, saveRejection: null, needsCheck: true }
       }
     }
-    return { view, saveRejection: listed ? listed.saveRejection : null }
+    return { view, saveRejection: listed?.saveRejection ?? null }
   }
   async function verifyReopenedFirstSave(previous: Capture, response: DraftView, active: () => boolean) {
     const invalid = 'MOBILE_EDITOR_CONTENT_CHANGED'
@@ -553,6 +553,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
       // A matching intent alone cannot re-enable retry or cancellation after checkout.
       if (next.edit_session === previous.session) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
       if (!matchesPending(next, view.pending_save)) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
+      if (view.pending_save) return verifyCheckoutFile(view)
     }
   }
   async function open(target: Checkout, review?: DraftReview, rescueCopy = false) {
@@ -618,7 +619,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         let rejection = listed ? listed.saveRejection : null
         const recoveredSave = target.kind === 'open_draft' && review?.validate && view.pending_save
         const verification = !previous && (listed || recoveredSave) && view.draft.file_id !== null
-          ? verifyListedFile(view, listed)
+          ? verifyCheckoutFile(view, listed || undefined)
           : target.kind !== 'create_draft' && requireReopenedDraft(previous, view, target, currentRequest)
         if (verification) {
           const verified: { view: DraftView; saveRejection: string | null; unwrittenId?: string; needsCheck?: boolean } | undefined = await verification
