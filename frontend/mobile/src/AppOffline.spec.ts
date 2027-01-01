@@ -1423,6 +1423,47 @@ it.each(['old session', 'new session', 'wrong operation'])(
   },
 )
 
+it('protects later input from stale Canvas status after interrupted checkout', async () => {
+  doc.path = draft.path = 'board.canvas'
+  doc.content = draft.content = board('saved')
+  doc.hash = draft.base_hash = await contentHash(doc.content)
+  prepareBoardSave('prepared-save')
+  const app = await start()
+  await openBoard()
+  const old = snapshot()
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  let reads = 0
+  host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+    if (r.kind === 'open_note') {
+      draft.edit_session = 'rotated'
+      throw Error('MOBILE_HOST_INTERRUPTED')
+    }
+    if (r.kind === 'draft_status') {
+      if (++reads > 1) return old
+      await gate
+      return snapshot()
+    }
+    if (r.kind === 'persist_draft') throw Error('DRAFT_SESSION_CHANGED')
+    return api(r)
+  })
+  await openBoard()
+  await button('Check original result').trigger('click'); await flushPromises()
+  expect(reads).toBe(1)
+  const field = await selectBoardText()
+  await field.setValue('unsaved input')
+  release(); await flushPromises()
+  await button('Check original result').trigger('click'); await flushPromises()
+  expect(button('Retry original content').attributes('disabled')).toBeDefined()
+  expect(button('Cancel original intent').attributes('disabled')).toBeDefined()
+  expect(app.text()).toContain('prepared-save')
+  expect(app.get<HTMLTextAreaElement>('.canvas-properties textarea').element.value).toBe('unsaved input')
+  expect(doc.content).toBe(board('saved'))
+  expect(host.mobileRequest.mock.calls.some(([r]) => r.kind.endsWith('_save'))).toBe(false)
+  await button('Keep as a new note').trigger('click')
+  expect(app.find('.mobile-dialog form').exists()).toBe(true)
+})
+
 it('retains confirmed input and undo after a failed repeated Canvas switch', async () => {
   const { switchToOther, finish } = await startBoardSwitch(null)
   const field = await selectBoardText()

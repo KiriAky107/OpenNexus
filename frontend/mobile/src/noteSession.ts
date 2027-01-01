@@ -164,6 +164,8 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   })
   // A new checkout owns a fresh editor even if the host reuses its draft keys.
   const epoch = ref(0)
+  // Only a new checkout can restore save decisions after the host replaces a session.
+  let retiredSaveEpoch: number | null = null
   // Only path metadata survives closing a copy dialog. A new checkout starts a new review.
   const copyPaths = new Map<string, 'occupied' | 'unknown'>()
   let lastCopyPath = ''
@@ -694,13 +696,29 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   async function refresh(c: Capture, source: 'status' | 'image' | 'cancel-image' = 'status', imageActive?: () => boolean) {
     // An image review can change even if the draft and edit session stay the same.
     if (imageActive && (!current(c) || !imageActive())) return
-    let result = await rpc<DraftView>({ kind: 'draft_status', draft_id: c.id })
+    const reviewingSave = source === 'status' && (state.pendingSave !== null || state.unknownSave)
+    if (reviewingSave && retiredSaveEpoch === c.epoch) throw Error('DRAFT_SESSION_CHANGED')
+    function retireSaveReview() {
+      retiredSaveEpoch = c.epoch
+      state.saveReviewNeedsCheck = true
+    }
+    let result: DraftView
+    try {
+      result = await rpc<DraftView>({ kind: 'draft_status', draft_id: c.id })
+    } catch (error) {
+      if (reviewingSave && current(c) && errorCode(error) === 'DRAFT_SESSION_CHANGED') retireSaveReview()
+      throw error
+    }
     if (!current(c) || (imageActive && !imageActive())) return
     const draft = result?.draft, fileId = state.view?.draft.file_id
     // A malformed or unrelated reply cannot establish loss of our edit session.
     if (source === 'image' && (!draft || draft.id !== c.id || draft.path !== c.path || draft.file_id !== fileId
       || typeof draft.edit_session !== 'string' || !draft.edit_session.trim())) throw new Error('MOBILE_IMAGE_NOT_CONFIRMED')
-    if (!draft || draft.edit_session !== c.session) throw new Error('DRAFT_SESSION_CHANGED')
+    if (!draft || draft.edit_session !== c.session) {
+      if (reviewingSave && draft?.id === c.id && draft.path === c.path && draft.file_id === fileId
+        && typeof draft.edit_session === 'string' && draft.edit_session.trim()) retireSaveReview()
+      throw new Error('DRAFT_SESSION_CHANGED')
+    }
     // A status read may confirm the captured text, never typing that happened during the read.
     const matchesText = draft.generation === state.persistedGeneration
       ? draft.content === persistedContent
