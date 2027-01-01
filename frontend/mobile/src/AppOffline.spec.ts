@@ -448,6 +448,7 @@ it.each(['wrong draft', 'wrong file', 'wrong path', 'older draft', 'late refresh
   'binds a regular checkout to one visible draft row (%s)', async scenario => {
     doc.path = draft.path = 'board.canvas'
     doc.content = draft.content = board('saved')
+    doc.hash = draft.base_hash = await contentHash(doc.content)
     prepareBoardSave('selected')
     let finish!: () => void
     const gate = new Promise<void>(resolve => { finish = resolve })
@@ -475,6 +476,7 @@ it.each(['wrong draft', 'wrong file', 'wrong path', 'older draft', 'late refresh
     expect(requests.filter(r => r.kind === 'open_draft')).toEqual([{ kind: 'open_draft', draft_id: draft.id }])
     expect(requests.some(r => /^(prepare|apply|cancel|persist)_/.test(r.kind))).toBe(false)
     if (scenario === 'later typing') {
+      await vi.waitFor(() => expect(wrapper!.find('.editor-page').exists()).toBe(true))
       expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(board('later'))
       expect(wrapper!.text()).toContain('selected')
     } else {
@@ -1589,6 +1591,64 @@ it.each(['during check', 'after match', 'edit and undo'])(
     expect(app.get('.titlebar .file-name').text()).toBe('Second.canvas')
     expect(canvas().props('modelValue')).toBe(latest)
     expect(snapshot()).toEqual(original)
+  },
+)
+
+it.each(['same', 'external', 'moved', 'missing', 'replacement', 'bad digest', 'no status', 'read failure', 'both versions'])(
+  'checks the original Canvas file when recovering a newer draft after rescue (%s)', async mode => {
+    const app = await retireBoardSession()
+    const rescued = String(app.getComponent({ name: 'MobileCanvas' }).props('modelValue'))
+    const frozen = clone(pending!)
+    draft = { ...draft, generation: draft.generation + 1, content: board('later native edit'), edit_session: 'recovered' }
+    const original = snapshot()
+    const external = board('different disk revision'), digest = await contentHash(external)
+    host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+      if (r.kind === 'create_draft') return {
+        ...snapshot(), current: null, pending_save: null, draft: { id: 'copy', file_id: null, path: r.path,
+          base_hash: '', content: r.content, edit_session: 'copy-session', generation: 1, saved_generation: 0 },
+      }
+      if (r.kind !== 'open_draft') return api(r)
+      const view = snapshot()
+      if (mode === 'external') view.current = { ...doc, content: external, hash: digest, revision: 2 }
+      if (mode === 'moved') view.current!.path = 'moved.canvas'
+      if (mode === 'replacement') view.current = { ...doc, file_id: 'other', content: external, hash: digest }
+      if (mode === 'bad digest') view.current!.content = external
+      if (mode === 'no status') view.current = null
+      if (mode === 'read failure') { view.current = null; view.current_error = 'FILESYSTEM_ERROR' }
+      if (mode === 'missing' || mode === 'both versions') {
+        if (mode === 'missing') view.current = null
+        view.current_error = 'FILE_NOT_FOUND'
+      }
+      return view
+    })
+    await app.get('.mobile-dialog input').setValue('Rescued')
+    await app.get('.mobile-dialog form').trigger('submit'); await flushPromises()
+    expect(app.get('.titlebar .file-name').text()).toBe('Rescued.canvas')
+    await app.get('button[title="Recover drafts"]').trigger('click'); await flushPromises()
+    await app.get('.notes-page .note-row').trigger('click')
+    await vi.waitFor(() => expect(app.find('.editor-page').exists()).toBe(true))
+    const retained = () => {
+      expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(draft.content)
+      expect(app.text()).toContain(frozen.operation_id)
+      expect(app.get('details pre').text()).toBe(frozen.content)
+      expect(app.text()).not.toContain(external)
+    }
+    retained()
+    const check = !['same', 'external', 'moved', 'missing'].includes(mode)
+    expect(button('Retry original content').attributes('disabled') !== undefined)
+      .toBe(check || mode === 'moved' || mode === 'missing')
+    expect(button('Cancel original intent').attributes('disabled') !== undefined).toBe(check)
+    if (check) {
+      await button('Check original result').trigger('click')
+      await vi.waitFor(() => expect(button('Retry original content').attributes('disabled')).toBeUndefined())
+      expect(button('Cancel original intent').attributes('disabled')).toBeUndefined()
+      retained()
+    }
+    expect(snapshot()).toEqual(original)
+    expect(host.mobileRequest.mock.calls.map(([r]) => r).filter(r => r.kind.endsWith('_save')
+      || ['create_draft', 'open_draft', 'persist_draft'].includes(r.kind))).toEqual([
+      { kind: 'create_draft', path: 'Rescued.canvas', content: rescued }, { kind: 'open_draft', draft_id: draft.id },
+    ])
   },
 )
 
@@ -7573,7 +7633,7 @@ it('shows the persisted failure when reopening and checking the original save', 
     expect(alert).toContain('FILESYSTEM_ERROR')
     expect(wrapper!.text()).toContain('original-native-save')
   }
-  assertFailure()
+  await vi.waitFor(assertFailure)
   await button('Check original result').trigger('click')
   await vi.waitFor(() => expect(button('Check original result').attributes('disabled')).toBeUndefined())
   assertFailure()
