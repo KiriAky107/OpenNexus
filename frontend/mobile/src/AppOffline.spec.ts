@@ -4592,19 +4592,22 @@ it.each(['wrong operation', 'missing operation', 'prepared', 'committed', 'late 
     await flushPromises()
     if (scenario === 'late commit') await vi.waitFor(() => expect(wrapper!.get('.save-status').text()).not.toBe('Saving…'))
     await openBoard()
-    if (scenario === 'wrong saved base') {
-      await vi.waitFor(() => expect(wrapper!.text()).toContain('MOBILE_EDITOR_CONTENT_CHANGED'))
-    } else if (scenario === 'committed' || scenario === 'new external version') {
+    const rejected = scenario === 'wrong operation' || scenario === 'missing operation' || scenario === 'wrong saved base'
+    if (rejected) {
+      const code = scenario === 'wrong saved base' ? 'MOBILE_EDITOR_CONTENT_CHANGED' : 'MOBILE_SAVE_NOT_CONFIRMED'
+      await vi.waitFor(() => expect(wrapper!.text()).toContain(code))
+    } else {
+      // Even a prepared save checks the file digest before mounting the new session.
       await vi.waitFor(() => expect(wrapper!.getComponent({ name: 'MobileCanvas' }).element).not.toBe(canvas.element))
     }
     const reopened = wrapper!.getComponent({ name: 'MobileCanvas' })
     expect(reopened.props('modelValue')).toBe(before.content)
     expect(draft).toMatchObject({ generation: 4, content: before.content, file_id: before.file_id })
-    if (scenario === 'wrong operation' || scenario === 'missing operation' || scenario === 'wrong saved base') {
-      expect(reopened.element === canvas.element).toBe(true)
-      if (scenario !== 'wrong saved base') expect(wrapper!.text()).toContain('MOBILE_SAVE_NOT_CONFIRMED')
-      expect(button('Retry original content').attributes('disabled')).toBeDefined()
-    } else expect(reopened.element === canvas.element).toBe(false)
+    expect(reopened.element === canvas.element).toBe(rejected)
+    if (rejected || scenario === 'prepared') {
+      expect(button('Retry original content').attributes('disabled') !== undefined).toBe(rejected)
+      expect(button('Cancel original intent').attributes('disabled') !== undefined).toBe(rejected)
+    }
     if (scenario === 'wrong saved base' || scenario === 'new external version') {
       expect(doc.content).toBe(board('external'))
       expect(draft.base_hash).toBe(await contentHash(content))
