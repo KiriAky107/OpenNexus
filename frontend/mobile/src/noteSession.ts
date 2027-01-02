@@ -151,7 +151,12 @@ function requireCheckout(target: Checkout, view: DraftView, previous: Capture | 
     || typeof draft.content !== 'string' || !Number.isSafeInteger(draft.generation)
     || !Number.isSafeInteger(draft.saved_generation) || draft.saved_generation < 0
     || draft.saved_generation > draft.generation) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
-  if (pending_save !== null && !belongsToDraft(draft, pending_save)) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
+  // Native checkout explicitly reports null for absent operations. As with
+  // draft_status, only offer save decisions when no other review is pending.
+  if (pending_save !== null && (!belongsToDraft(draft, pending_save)
+    || view.pending_image !== null || view.pending_mutation !== null)) {
+    throw Error('MOBILE_SAVE_NOT_CONFIRMED')
+  }
 }
 
 export function createNoteSession(rpc: NativeRequest = mobileRequest) {

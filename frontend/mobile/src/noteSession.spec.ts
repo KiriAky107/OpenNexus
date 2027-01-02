@@ -5,7 +5,7 @@ import type { Draft, DraftView, MobileRequest, NativeRequest, SaveIntent } from 
 
 function view(id = 'a', content = 'base'): DraftView {
   return { draft: { id, file_id: null, path: `${id}.md`, base_hash: '', generation: 1, saved_generation: 0, content, edit_session: `lease-${id}` },
-    current: null, current_error: null, pending_save: null, pending_mutation: null }
+    current: null, current_error: null, pending_save: null, pending_mutation: null, pending_image: null }
 }
 function fileView(id: string, content?: string) {
   const result = view(id, content)
@@ -656,6 +656,19 @@ describe('mobile editor persistence and request ownership', () => {
         content: 'external', revision: 3, deleted: false, is_folder: false }
       if (later || scenario === 'clicked base') expect(() => validate(opened)).not.toThrow()
       else expect(() => validate(opened)).toThrow('MOBILE_SAVE_NOT_CONFIRMED')
+    },
+  )
+
+  it.each(['pending_image', 'pending_mutation'] as const)(
+    'requires explicit absence of %s before reviewing a draft save', async field => {
+      const response = view()
+      response.pending_save = intent(response.draft, response.draft.content, 1)
+      Reflect.deleteProperty(response, field)
+      const { s, rpc } = session(async () => response)
+      await expect(s.openDraft('a')).rejects.toThrow('MOBILE_SAVE_NOT_CONFIRMED')
+      expect(s.state.view).toBeNull()
+      expect(s.state.pendingSave).toBeNull()
+      expect(rpc.mock.calls.map(([r]) => r.kind)).toEqual(['open_draft'])
     },
   )
 

@@ -326,6 +326,57 @@ function prepareBoardSave(id: string) {
   }
 }
 
+for (const entry of ['cold start', 'reopen']) {
+  it.each(['image', 'mutation', 'unknown image', 'unknown mutation'])(
+    `rejects ambiguous Canvas save review from the file tree on ${entry} (%s)`, async mode => {
+      doc.path = draft.path = 'board.canvas'
+      doc.content = board('saved')
+      doc.hash = draft.base_hash = await contentHash(doc.content)
+      prepareBoardSave('tree-save')
+      const app = await start()
+      if (entry === 'reopen') {
+        await openBoard()
+        await (await selectBoardText()).setValue('later edit')
+      }
+      const previous = app.findComponent({ name: 'MobileCanvas' })
+      let disputed = true
+      host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+        if (r.kind !== 'open_note') return api(r)
+        draft.edit_session = disputed ? 'disputed' : 'verified'
+        const view = snapshot()
+        if (!disputed) return view
+        if (mode === 'image') view.pending_image = pendingBoardImage('image-review')
+        if (mode === 'mutation') view.pending_mutation = { kind: 'delete', operation_id: 'delete-review',
+          file_id: doc.file_id, path: doc.path, expected: doc.hash, destination: '', state: 'prepared', error: null }
+        if (mode === 'unknown image') delete view.pending_image
+        if (mode === 'unknown mutation') Reflect.deleteProperty(view, 'pending_mutation')
+        return view
+      })
+      const row = app.get('.tree-node[aria-label="board.canvas"]')
+      await row.trigger('click')
+      await vi.waitFor(() => expect(app.text()).toContain('MOBILE_SAVE_NOT_CONFIRMED'))
+      expect(app.text()).not.toContain('image-review')
+      if (entry === 'reopen') {
+        expect(app.getComponent({ name: 'MobileCanvas' }).element).toBe(previous.element)
+        expect(JSON.parse(draft.content).nodes[0].text).toBe('later edit')
+        expect(button('Retry original content').attributes('disabled')).toBeDefined()
+        expect(button('Cancel original intent').attributes('disabled')).toBeDefined()
+      } else {
+        expect(app.find('.editor-page').exists()).toBe(false)
+        expect(app.text()).not.toContain('tree-save')
+      }
+      disputed = false
+      await row.trigger('click')
+      await vi.waitFor(() => expect(button('Retry original content').attributes('disabled')).toBeUndefined())
+      expect(button('Cancel original intent').attributes('disabled')).toBeUndefined()
+      expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(draft.content)
+      expect(app.get('details pre').text()).toBe(pending!.content)
+      expect(app.text()).toContain('tree-save')
+      expect(host.mobileRequest.mock.calls.some(([r]) => /_(save|image|mutation)$/.test(r.kind))).toBe(false)
+    },
+  )
+}
+
 for (const entry of ['cold start', 'switch']) {
   it.each(['same', 'moved', 'missing', 'replacement', 'bad digest', 'read failure', 'both versions'])(
     `verifies pending Canvas saves opened from the file tree after ${entry} (%s)`, async mode => {
