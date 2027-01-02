@@ -157,6 +157,7 @@ function requireCheckout(target: Checkout, view: DraftView, previous: Capture | 
     || view.pending_image !== null || view.pending_mutation !== null)) {
     throw Error('MOBILE_SAVE_NOT_CONFIRMED')
   }
+  if (view.pending_image != null && view.pending_mutation !== null) throw Error('MOBILE_IMAGE_NOT_CONFIRMED')
 }
 
 export function createNoteSession(rpc: NativeRequest = mobileRequest) {

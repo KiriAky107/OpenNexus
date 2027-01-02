@@ -1953,6 +1953,50 @@ it('keeps flushed edits but drops the previous undo stack on Canvas checkout', a
   expect(doc.content).toBe(board('before'))
 })
 
+function boardDeletion(): MutationIntent {
+  return { operation_id: 'delete-board', kind: 'delete', file_id: doc.file_id, path: doc.path,
+    expected: doc.hash, destination: '', state: 'prepared', error: null }
+}
+
+for (const entry of ['cold start', 'reopen']) {
+  it.each(['pending', 'missing'])(
+    `rejects a Canvas image review with a %s mutation field on ${entry}`, async mode => {
+      doc.path = draft.path = 'board.canvas'
+      doc.content = draft.content = board('saved')
+      doc.hash = draft.base_hash = await contentHash(doc.content)
+      const app = await start()
+      if (entry === 'reopen') {
+        await openBoard()
+        await (await selectBoardText()).setValue('preserved')
+      }
+      let disputed = true
+      host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+        if (r.kind !== 'open_note') return api(r)
+        draft.edit_session = disputed ? 'disputed' : 'verified'
+        image ??= pendingBoardImage('board-import')
+        const view = snapshot()
+        if (disputed && mode === 'pending') view.pending_mutation = boardDeletion()
+        if (disputed && mode === 'missing') Reflect.deleteProperty(view, 'pending_mutation')
+        return view
+      })
+      await openBoard()
+      expect(app.text()).toContain('MOBILE_IMAGE_NOT_CONFIRMED')
+      expect(app.text()).not.toContain('board-import')
+      expect(app.text()).not.toContain('Cancel original intent')
+      if (entry === 'reopen') {
+        expect(JSON.parse(draft.content).nodes[0].text).toBe('preserved')
+        expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(draft.content)
+      } else expect(app.find('.editor-page').exists()).toBe(false)
+      disputed = false
+      await openBoard()
+      expect(app.text()).toContain('board-import')
+      expect(button('Cancel original intent').attributes('disabled')).toBeUndefined()
+      expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(draft.content)
+      expect(host.mobileRequest.mock.calls.some(([r]) => /_(image|save|mutation)$/.test(r.kind))).toBe(false)
+    },
+  )
+}
+
 it('binds the pending image from a second Canvas checkout even with identical draft keys', async () => {
   doc.path = draft.path = 'board.canvas'
   doc.content = draft.content = '{"nodes":[],"edges":[]}'
@@ -6545,6 +6589,7 @@ async function openPendingDraft(kind: 'save' | 'image', scenario: string) {
       }
       const view = snapshot()
       if (scenario === 'wrong checkout') view.draft.id = 'other'
+      if (scenario === 'same file deletion') view.pending_mutation = boardDeletion()
       if (scenario === 'changed receipt') {
         if (view.pending_save) view.pending_save.content = board('unreviewed')
         if (view.pending_image) view.pending_image.content_after = board('unreviewed')
@@ -6580,7 +6625,8 @@ for (const kind of ['save', 'image'] as const) {
     },
   )
 
-  it.each(['wrong checkout', 'changed receipt', 'mutated ID', 'unconfirmed commit', 'late observation', 'late checkout'])(
+  it.each(['wrong checkout', 'changed receipt', 'mutated ID', 'unconfirmed commit', 'late observation', 'late checkout',
+    ...(kind === 'image' ? ['same file deletion'] : [])])(
     'does not replace the list with an unrelated ' + kind + ' pending draft row (%s)', async scenario => {
       const finish = await openPendingDraft(kind, scenario)
       if (scenario.startsWith('late')) { await button('Refresh').trigger('click'); await flushPromises() }

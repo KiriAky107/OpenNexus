@@ -366,6 +366,35 @@ it.each([{ draft_id: 'other' }, { size: 8 }, { content_before: 'changed' }, { op
   },
 )
 
+it.each(['mutation', 'save', 'missing mutation', 'missing save'])(
+  'does not adopt a Canvas image from ambiguous prepare status (%s)', async mode => {
+    const h = await interruptedCanvas()
+    const before = h.notes.state.content
+    h.replies.status = view => {
+      const { draft } = view
+      const common = { operation_id: 'other', file_id: draft.file_id!, path: draft.path,
+        expected: draft.base_hash, state: 'prepared' as const, error: null }
+      if (mode === 'mutation') view.pending_mutation = { ...common, kind: 'delete', destination: '' }
+      if (mode === 'save') view.pending_save = { ...common, draft_id: draft.id,
+        generation: draft.generation, content: draft.content }
+      if (mode === 'missing mutation') Reflect.deleteProperty(view, 'pending_mutation')
+      if (mode === 'missing save') Reflect.deleteProperty(view, 'pending_save')
+      return view
+    }
+    await h.image.check()
+    expect(h.image.state.error).toBe('MOBILE_IMAGE_NOT_CONFIRMED')
+    expect(h.image.state.pending).toBeNull()
+    expect(h.image.state.unknown).toBe(true)
+    expect(h.calls.some(r => r.kind === 'observe_image')).toBe(false)
+    h.replies.status = view => view
+    await h.image.check()
+    expect(h.image.state.pending?.operation_id).toBe('original-image-id')
+    expect(h.calls.filter(r => r.kind === 'observe_image')).toEqual([{ kind: 'observe_image', operation_id: 'original-image-id' }])
+    expect(writes(h.calls)).toEqual([])
+    expect(h.notes.state.content).toBe(before)
+  },
+)
+
 it('keeps a missing status field distinct from confirmed absence', async () => {
   const h = await interruptedCanvas()
   h.replies.status = view => { delete view.pending_image; return view }

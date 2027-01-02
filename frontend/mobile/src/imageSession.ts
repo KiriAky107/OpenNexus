@@ -280,7 +280,11 @@ export function createImageSession(notes: ReturnType<typeof createNoteSession>, 
         if (result.pending_image === null) {
           pendingLookup = null; state.unknown = false; return
         }
-        if (!result.pending_image) throw Error(invalidReceipt)
+        // A lost prepare can only be recovered from an unambiguous draft.
+        // Do not adopt or observe the ID while a competing review is possible.
+        if (!result.pending_image || result.pending_save !== null || result.pending_mutation !== null) {
+          throw Error(invalidReceipt)
+        }
         requirePrepared(result.pending_image, expected, pendingLookup?.selected)
         original = { ...result.pending_image }
         state.pending = original
