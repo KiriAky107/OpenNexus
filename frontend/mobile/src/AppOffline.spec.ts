@@ -186,8 +186,10 @@ it('checks and discards only the local draft while leaving saved note bytes unch
 })
 
 async function openBoard() {
+  const openingPrepared = pending && !wrapper!.findComponent({ name: 'MobileCanvas' }).exists()
   await wrapper!.get('.tree-node[aria-label="board.canvas"]').trigger('click')
   await flushPromises()
+  if (openingPrepared) await vi.waitFor(() => expect(wrapper!.findComponent({ name: 'MobileCanvas' }).exists()).toBe(true))
 }
 
 function linkFixture() {
@@ -322,6 +324,59 @@ function prepareBoardSave(id: string) {
     operation_id: id, draft_id: draft.id, file_id: draft.file_id, generation: draft.generation,
     path: draft.path, expected: draft.base_hash, content: draft.content, state: 'prepared', error: null,
   }
+}
+
+for (const entry of ['cold start', 'switch']) {
+  it.each(['same', 'moved', 'missing', 'replacement', 'bad digest', 'read failure', 'both versions'])(
+    `verifies pending Canvas saves opened from the file tree after ${entry} (%s)`, async mode => {
+      const other = snapshot()
+      doc = { ...doc, file_id: 'board-id', path: 'board.canvas', content: board('saved') }
+      doc.hash = await contentHash(doc.content)
+      draft = { ...draft, id: 'board-draft', file_id: doc.file_id, path: doc.path, base_hash: doc.hash, edit_session: 'board-lease' }
+      prepareBoardSave('tree-save')
+      const frozen = clone(pending!)
+      draft = { ...draft, generation: draft.generation + 1, content: board('later input') }
+      const original = snapshot()
+      const disputed = board('unverified version')
+      host.mobileRequest.mockImplementation(async (r: MobileRequest) => {
+        if (r.kind === 'list_notes') return { items: [other.current, clone(doc)], total: 2, directories: [], unsearched_large_notes: 0 }
+        if (r.kind !== 'open_note') return api(r)
+        if (r.file_id === other.draft.file_id) return other
+        const view = snapshot()
+        if (mode === 'moved') view.current!.path = 'moved.canvas'
+        if (mode === 'missing') { view.current = null; view.current_error = 'FILE_NOT_FOUND' }
+        if (mode === 'replacement') view.current!.file_id = 'different-file'
+        if (mode === 'bad digest') view.current!.content = disputed
+        if (mode === 'read failure') { view.current = null; view.current_error = 'FILESYSTEM_ERROR' }
+        if (mode === 'both versions') view.current_error = 'FILE_NOT_FOUND'
+        return view
+      })
+      const app = await start()
+      if (entry === 'switch') {
+        await open()
+        expect(app.find('.cm-editor').exists()).toBe(true)
+      }
+      await openBoard()
+      await vi.waitFor(() => expect(app.text()).toContain(frozen.operation_id))
+      const check = !['same', 'moved', 'missing'].includes(mode)
+      expect(button('Retry original content').attributes('disabled') !== undefined).toBe(mode !== 'same')
+      expect(button('Cancel original intent').attributes('disabled') !== undefined).toBe(check)
+      const retained = () => {
+        expect(app.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(draft.content)
+        expect(app.get('details pre').text()).toBe(frozen.content)
+        expect(app.text()).not.toContain(disputed)
+      }
+      retained()
+      if (check) {
+        await button('Check original result').trigger('click')
+        await vi.waitFor(() => expect(button('Retry original content').attributes('disabled')).toBeUndefined())
+        expect(button('Cancel original intent').attributes('disabled')).toBeUndefined()
+        retained()
+      }
+      expect(snapshot()).toEqual(original)
+      expect(host.mobileRequest.mock.calls.some(([r]) => r.kind.endsWith('_save') || r.kind === 'persist_draft')).toBe(false)
+    },
+  )
 }
 
 it.each(['foreign file', 'foreign save', 'future save', 'saved already', 'changed payload', 'wrong base', 'terminal save'])(
@@ -578,7 +633,7 @@ async function startBoardSwitch(review: 'image' | 'save' | null) {
       if (!await gate) throw Error('FILE_NOT_FOUND')
       doc = other
       draft = { ...draft, id: 'draft-b', file_id: other.file_id, path: other.path, content: other.content, edit_session: 'lease-b' }
-      if (review === 'image') doc.hash = draft.base_hash = createHash('sha256').update(doc.content).digest('hex')
+      if (review) doc.hash = draft.base_hash = createHash('sha256').update(doc.content).digest('hex')
       image = review === 'image' ? pendingBoardImage('second-image') : null
       if (review === 'save') prepareBoardSave('second-save')
       return snapshot()
@@ -1741,8 +1796,8 @@ it.each(['Retry original content', 'Cancel original intent'])(
     const { switchToOther, finish } = await startBoardSwitch('save')
     const old = button(label)
     await switchToOther()
-    finish(true); await flushPromises()
-    expect(wrapper!.text()).toContain('second-save')
+    finish(true)
+    await vi.waitFor(() => expect(wrapper!.text()).toContain('second-save'))
     old.element.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     await flushPromises()
     expect(host.mobileRequest.mock.calls.some(([r]) => r.kind.endsWith('_save'))).toBe(false)
@@ -4278,6 +4333,7 @@ it.each(['untouched', 'endpoint', 'composition', 'import', 'saved', 'save failed
 it('keeps the pending save on a foreign status reply after a Canvas language change', async () => {
   doc.path = draft.path = 'board.canvas'
   doc.content = draft.content = board('saved')
+  doc.hash = draft.base_hash = await contentHash(doc.content)
   prepareBoardSave('original-save')
   const before = clone(draft)
   await start(); await openBoard()

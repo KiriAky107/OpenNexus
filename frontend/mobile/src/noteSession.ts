@@ -617,10 +617,14 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         const listed = review?.validate?.(view)
         requireCheckout(target, view, previous)
         let rejection = listed ? listed.saveRejection : null
+        const reopened = previous && target.kind !== 'create_draft' && requireReopenedDraft(previous, view, target, currentRequest)
+        // File-tree checkout can return a prepared save even without a prior session
+        // for this file. Verify it before allowing either retry or cancellation.
+        const treeSave = target.kind === 'open_note' && view.pending_save
         const recoveredSave = target.kind === 'open_draft' && review?.validate && view.pending_save
-        const verification = !previous && (listed || recoveredSave) && view.draft.file_id !== null
+        const verification = reopened || (view.draft.file_id !== null && (treeSave || (!previous && (listed || recoveredSave)))
           ? verifyCheckoutFile(view, listed || undefined)
-          : target.kind !== 'create_draft' && requireReopenedDraft(previous, view, target, currentRequest)
+          : undefined)
         if (verification) {
           const verified: { view: DraftView; saveRejection: string | null; unwrittenId?: string; needsCheck?: boolean } | undefined = await verification
           if (!verified || !currentRequest()) return
