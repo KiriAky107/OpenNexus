@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { createNoteSession, reviewListedSave } from './noteSession'
 import { contentHash } from './mutationReceipt'
 import type { Draft, DraftView, NativeRequest, MobileRequest, SaveIntent } from './types'
@@ -1483,21 +1483,105 @@ it.each([
   } finally { session.dispose() }
 })
 
+function otherPreparedBoard() {
+  const next = structuredClone(pendingView)
+  next.draft.id = next.pending_save!.draft_id = 'different'
+  next.draft.file_id = next.pending_save!.file_id = next.current!.file_id = 'file-b'
+  next.draft.path = next.pending_save!.path = next.current!.path = 'other.canvas'
+  next.draft.edit_session = 'next'
+  next.pending_save!.operation_id = 'second'
+  return next
+}
+
+it.each(['late edit', 'edit and undo', 'composition', 'stale selection', 'changed reply', 'valid'])(
+  'keeps Canvas edits and save ownership during file verification (%s)', async scenario => {
+    const next = otherPreparedBoard()
+    const expected = structuredClone(next)
+    const calls: MobileRequest[] = []
+    const session = createNoteSession((async (r: MobileRequest) => {
+      calls.push(r)
+      if (r.kind === 'open_draft') return pendingView
+      if (r.kind === 'open_note') return next
+      throw Error('Unexpected ' + r.kind)
+    }) as NativeRequest)
+    const digest = crypto.subtle.digest.bind(crypto.subtle)
+    const hashing = vi.spyOn(crypto.subtle, 'digest')
+    try {
+      await session.openDraft('board')
+      let selected = true
+      hashing.mockImplementationOnce(async (algorithm, data) => {
+        await session.retryOriginal()
+        await session.cancelOriginal()
+        if (scenario === 'stale selection') selected = false
+        if (scenario === 'composition') session.compositionStart()
+        if (scenario === 'late edit' || scenario === 'edit and undo') session.edit(latest)
+        if (scenario === 'edit and undo') session.edit(first)
+        if (scenario === 'changed reply') {
+          next.current!.content = latest
+          next.draft.content = latest
+          next.pending_save!.operation_id = original.operation_id
+        }
+        return digest(algorithm, data)
+      })
+      const opening = session.openNote('file-b', { active: () => selected })
+      if (scenario === 'composition') await expect(opening).rejects.toThrow('INPUT_COMPOSITION_ACTIVE')
+      else if (scenario === 'late edit' || scenario === 'edit and undo') {
+        await expect(opening).rejects.toThrow('MOBILE_EDITOR_CONTENT_CHANGED')
+      } else await opening
+      expect(hashing).toHaveBeenCalledTimes(1)
+      expect(session.state.loading).toBe(false)
+      if (scenario === 'valid' || scenario === 'changed reply') {
+        expect(session.state.view).toEqual(expected)
+        expect(session.state.pendingSave).toEqual(expected.pending_save)
+      } else {
+        expect(session.state.view?.draft.id).toBe(original.draft_id)
+        expect(session.state.pendingSave).toEqual(original)
+        expect(session.state.content).toBe(scenario === 'late edit' ? latest : first)
+        expect(session.state.generation).toBe(scenario === 'late edit' ? 3 : scenario === 'edit and undo' ? 4 : 2)
+      }
+      expect(calls.map(r => r.kind)).toEqual(['open_draft', 'open_note'])
+    } finally { hashing.mockRestore(); session.dispose() }
+  },
+)
+
+for (const kind of ['open_note', 'open_draft'] as const) {
+  it.each(['prepared', 'cancelled', 'rejected'] as const)(
+    'prevents a different Canvas from reusing the original save ID on ' + kind + ' (%s)', async state => {
+      const next = otherPreparedBoard()
+      next.pending_save!.operation_id = original.operation_id
+      const calls: MobileRequest[] = []
+      const session = createNoteSession((async (r: MobileRequest) => {
+        calls.push(r)
+        if (calls.length === 1) return pendingView
+        if (r.kind === 'observe_save') return { ...original, state, error: state === 'rejected' ? 'REVISION_CONFLICT' : null }
+        if (r.kind === 'draft_status') return { ...pendingView, pending_save: null }
+        if (r.kind === kind) return next
+        throw Error('Unexpected ' + r.kind)
+      }) as NativeRequest)
+      try {
+        await session.openDraft('board')
+        if (state !== 'prepared') await session.retryOriginal()
+        const before = calls.length
+        const opening = kind === 'open_note' ? session.openNote('file-b') : session.openDraft('different')
+        await expect(opening).rejects.toThrow('MOBILE_SAVE_NOT_CONFIRMED')
+        expect(session.state.view?.draft.id).toBe(original.draft_id)
+        expect(session.state.content).toBe(first)
+        expect(session.state.pendingSave).toEqual(state === 'prepared' ? original : null)
+        expect(calls.slice(before).map(r => r.kind)).toEqual([kind])
+      } finally { session.dispose() }
+    },
+  )
+}
+
 it.each(['listed', 'missing', 'same id', 'lost prepare', 'new id', 'lost new id', 'switch'])(
   'protects an unwritten Canvas save on a subsequent action (%s)', async scenario => {
     const calls: MobileRequest[] = []
     const ended: SaveIntent = { ...original, state: 'cancelled' }
     const status = { ...pendingView, pending_save: null }
-    const next = structuredClone(pendingView)
+    const next = scenario === 'switch' ? otherPreparedBoard() : structuredClone(pendingView)
     next.draft.edit_session = 'next'
     const fresh = { ...original, operation_id: 'new' }
     if (scenario === 'lost new id') next.pending_save = fresh
-    if (scenario === 'switch') {
-      next.draft.id = next.pending_save!.draft_id = 'different'
-      next.draft.file_id = next.pending_save!.file_id = next.current!.file_id = 'file-b'
-      next.draft.path = next.pending_save!.path = next.current!.path = 'other.canvas'
-      next.pending_save!.operation_id = 'second'
-    }
     const session = createNoteSession((async (r: MobileRequest) => {
       calls.push(r)
       if (calls.length === 1) return scenario === 'listed' ? status : pendingView

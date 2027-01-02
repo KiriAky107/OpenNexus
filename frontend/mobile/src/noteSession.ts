@@ -526,6 +526,11 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
   function requireReopenedDraft(previous: Capture | null, view: DraftView, target: Checkout, currentRequest: () => boolean) {
     const active = state.view?.draft, next = view.draft
     if (!previous || !active) return
+    // Save IDs are unique across drafts. A different file can have its own
+    // pending save, but cannot take over this draft's operation.
+    const incoming = view.pending_save
+    if (next.id !== previous.id && incoming && (incoming.operation_id === state.pendingSave?.operation_id
+      || incoming.operation_id === unwrittenSaveId)) throw Error('MOBILE_SAVE_NOT_CONFIRMED')
     if (active.file_id === null) {
       if (!confirmedSave && !state.pendingSave && !unconfirmedPrepare && unwrittenSaveId === null
         && !state.firstSaveConflict && !state.saveRefreshError) return
