@@ -106,8 +106,9 @@ const draftKey = () => session.state.view ? `${session.state.view.draft.id}:${se
 watch(documentKey, () => { images.bind(); imagePicker.value = undefined; preview.value = false; canvasFieldsPending.value = false })
 // Reopening a draft can return the same ID, session and generation.
 const saveUnsettled = computed(session.saveUnsettled)
+const writeReviewPending = computed(() => saveUnsettled.value || Boolean(session.state.view?.pending_mutation))
 const showChangedVersion = computed(() => session.state.savedVersionChanged && !unavailableSaveTarget.value && !saveUnsettled.value)
-watch(() => saveUnsettled.value || navigationBusy.value, busy => {
+watch(() => writeReviewPending.value || navigationBusy.value, busy => {
   if (busy) imagePicker.value = undefined
 }, { flush: 'sync' })
 const basename = (path: string) => path.split('/').at(-1) || path
@@ -350,7 +351,7 @@ async function save() {
 function undo() { if (isCanvas.value) canvas.value?.undo(); else editor.value?.undo() }
 function redo() { if (isCanvas.value) canvas.value?.redo(); else editor.value?.redo() }
 async function selectImage() {
-  if (disposed || document.visibilityState === 'hidden' || saveUnsettled.value || navigationBusy.value
+  if (disposed || document.visibilityState === 'hidden' || writeReviewPending.value || navigationBusy.value
     || imageBlocked.value || session.state.composing) return
   const selection = isCanvas.value ? canvas.value?.imagePosition() : editor.value?.selection()
   if (!selection) return
@@ -446,7 +447,7 @@ function imageSelected(event: Event) {
   const file = event.type === 'cancel' ? undefined : picker.input.files?.[0]
   picker.input.value = ''
   picker.input = undefined
-  if (!file || saveUnsettled.value) { imagePicker.value = undefined; return }
+  if (!file || writeReviewPending.value) { imagePicker.value = undefined; return }
   // Android may deliver the file before the picker returns to the foreground.
   picker.file = file
   return importSelectedImage()
@@ -1041,7 +1042,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
     </main>
 
     <main v-else-if="session.state.view" class="editor-page" :aria-busy="session.state.loading">
-      <EditorToolbar touch :modes="isCanvas ? [] : [{id:'wysiwyg',label:t('写作','Writing')},{id:'source',label:t('源码','Source')}]" :mode="editorMode" @mode="changeEditorMode" :status-text="status" :status-kind="session.state.unknownSave || fileWarning ? 'conflict' : dirty ? 'dirty' : 'saved'" :save-label="session.state.saving ? copy.saving : copy.save" :can-save="!navigationBusy && !unavailableSaveTarget && dirty && !saveUnsettled && !session.state.composing && !imageBlocked && !canvasFieldsPending" @save="save">
+      <EditorToolbar touch :modes="isCanvas ? [] : [{id:'wysiwyg',label:t('写作','Writing')},{id:'source',label:t('源码','Source')}]" :mode="editorMode" @mode="changeEditorMode" :status-text="status" :status-kind="session.state.unknownSave || fileWarning ? 'conflict' : dirty ? 'dirty' : 'saved'" :save-label="session.state.saving ? copy.saving : copy.save" :can-save="!navigationBusy && !unavailableSaveTarget && dirty && !writeReviewPending && !session.state.composing && !imageBlocked && !canvasFieldsPending" @save="save">
         <template #actions>
         <button class="button-secondary" :disabled="preview || session.state.composing || Boolean(dialog) || imageBlocked" @click="undo">{{ copy.undo }}</button>
         <button class="button-secondary" :disabled="preview || session.state.composing || Boolean(dialog) || imageBlocked" @click="redo">{{ copy.redo }}</button>
@@ -1049,7 +1050,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
         <details ref="fileActions" class="file-actions"><summary>{{ copy.more }}</summary><div class="action-menu">
           <button v-if="!isCanvas" class="quiet" :disabled="session.state.composing" @click="togglePreview">{{ preview ? copy.editText : copy.preview }}</button>
           <button v-if="exportAllowed" class="quiet" :disabled="session.state.composing || session.state.saving || imageBlocked || canvasNavigationBlocked" @click="openExport">{{ copy.exportContent }}</button>
-          <button v-if="!isCanvas" class="quiet" :disabled="preview || session.state.composing || saveUnsettled || imageBlocked" @click="selectImage">{{ copy.addImage }}</button>
+          <button v-if="!isCanvas" class="quiet" :disabled="preview || session.state.composing || writeReviewPending || imageBlocked" @click="selectImage">{{ copy.addImage }}</button>
           <button class="quiet" :disabled="session.state.composing || canvasFieldsPending || images.state.busy" @click="openPath('copy')">{{ copy.copy }}</button>
           <button class="quiet" :disabled="fileReviewBlocked || actionBusy || needsFileCheck" @click="reviewFile('rename')">{{ copy.rename }}</button>
           <button class="quiet danger" :disabled="fileReviewBlocked || actionBusy || needsFileCheck" @click="reviewFile('delete')">{{ copy.delete }}</button>
@@ -1133,7 +1134,7 @@ onBeforeUnmount(() => { disposed = true; bootRevision++; listRevision++; inspect
         <button class="quiet" @click="openPath('copy')">{{ copy.copy }}</button>
       </details>
       <p v-if="session.state.view.current_error && !unavailableSaveTarget" class="feedback">{{ copy.missing }}</p>
-      <MobileCanvas v-if="isCanvas" :key="documentKey()" :image-import-blocked="saveUnsettled" ref="canvas" :model-value="session.state.content" :language="language"
+      <MobileCanvas v-if="isCanvas" :key="documentKey()" :image-import-blocked="writeReviewPending" ref="canvas" :model-value="session.state.content" :language="language"
         :read-only="session.state.loading || Boolean(dialog) || exportOpen || actionBusy || imageBlocked || navigationBusy" @update:model-value="session.edit" @composition-start="session.compositionStart"
         @composition-end="session.compositionEnd" @error="session.reportError" @image="selectImage" @markdown="text => openPath('create', 'markdown', text)" @validation="pending => canvasFieldsPending = pending" @link="reviewLink" />
       <RichEditor v-else-if="editorMode==='wysiwyg'" v-show="!preview" :key="documentKey()" ref="editor" :model-value="session.state.content" :path="session.state.view.draft.path" :label="copy.body" :language="language" :theme="resolvedTheme" :read-only="Boolean(dialog) || exportOpen || actionBusy || imageBlocked || navigationBusy" @update:model-value="session.edit" @composition-start="session.compositionStart" @composition-end="session.compositionEnd" @error="session.reportError" @image="selectImage" @link="reviewLink" />

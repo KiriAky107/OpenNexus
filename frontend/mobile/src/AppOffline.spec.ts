@@ -1997,6 +1997,59 @@ for (const entry of ['cold start', 'reopen']) {
   )
 }
 
+it.each(['save', 'delete'])('routes to %s review after ruling out a Canvas image', async mode => {
+  doc.path = draft.path = 'board.canvas'
+  doc.content = draft.content = board('saved')
+  doc.hash = draft.base_hash = await contentHash(doc.content)
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    if (request.kind === 'prepare_canvas_image') throw Error('MOBILE_HOST_INTERRUPTED')
+    return api(request)
+  })
+  const app = await start()
+  await openBoard()
+  const canvas = app.getComponent({ name: 'MobileCanvas' })
+  if (mode === 'save') await (await selectBoardText()).setValue('new text')
+  canvas.vm.$emit('image'); await flushPromises()
+  const picker = app.get('input[type="file"]')
+  const file = new File([new Uint8Array([1, 2])], 'selected.png', { type: 'image/png' })
+  Object.defineProperty(picker.element, 'files', { value: [file] })
+  await picker.trigger('change')
+  await vi.waitFor(() => expect(app.text()).toContain('Check original result'))
+  expect(canvas.props('readOnly')).toBe(true)
+  if (mode === 'save') {
+    expect(JSON.parse(draft.content).nodes[0].text).toBe('new text')
+    pending = { operation_id: 'other-save', draft_id: draft.id, file_id: draft.file_id, path: draft.path,
+      expected: draft.base_hash, generation: draft.generation, content: draft.content, state: 'prepared', error: null }
+  } else mutation = boardDeletion()
+  host.mobileRequest.mockClear()
+  await button('Check original result').trigger('click'); await flushPromises()
+  expect(host.mobileRequest.mock.calls.map(([r]) => r.kind)).toEqual(['draft_status'])
+  expect(app.getComponent({ name: 'MobileCanvas' }).element).toBe(canvas.element)
+  expect(canvas.props('modelValue')).toBe(draft.content)
+  expect(canvas.props('readOnly')).toBe(false)
+  if (mode === 'save') {
+    expect(app.text()).toContain('other-save')
+    expect(button('Retry original content').attributes('disabled')).toBeDefined()
+    expect(button('Cancel original intent').attributes('disabled')).toBeDefined()
+    await button('Check original result').trigger('click')
+    await vi.waitFor(() => expect(button('Retry original content').attributes('disabled')).toBeUndefined())
+    expect(button('Cancel original intent').attributes('disabled')).toBeUndefined()
+    expect(host.mobileRequest.mock.calls.map(([r]) => r.kind)).toEqual(['draft_status', 'draft_status'])
+  } else {
+    expect(button('Delete').attributes('disabled')).toBeDefined()
+    expect(button('Rename').attributes('disabled')).toBeDefined()
+    await (await selectBoardText()).setValue('edit before review')
+    expect(button('Save').attributes('disabled')).toBeDefined()
+    expect(canvas.props('imageImportBlocked')).toBe(true)
+    canvas.vm.$emit('image'); await flushPromises()
+    expect(app.find('input[type="file"]').exists()).toBe(false)
+    await recoveryListButton().trigger('click'); await flushPromises()
+    expect(JSON.parse(draft.content).nodes[0].text).toBe('edit before review')
+    expect(host.mobileRequest.mock.calls.some(([r]) => r.kind === 'list_pending')).toBe(true)
+    expect(host.mobileRequest.mock.calls.some(([r]) => /^(apply|prepare|cancel)_/.test(r.kind))).toBe(false)
+  }
+})
+
 it('binds the pending image from a second Canvas checkout even with identical draft keys', async () => {
   doc.path = draft.path = 'board.canvas'
   doc.content = draft.content = '{"nodes":[],"edges":[]}'

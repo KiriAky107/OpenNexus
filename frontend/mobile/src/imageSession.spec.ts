@@ -395,6 +395,58 @@ it.each(['mutation', 'save', 'missing mutation', 'missing save'])(
   },
 )
 
+it.each(['missing save', 'missing mutation', 'foreign file', 'wrong base', 'foreign draft', 'both'])(
+  'keeps checking an absent image with ambiguous operation fields (%s)', async mode => {
+    const h = await interruptedCanvas(true)
+    h.replies.status = view => {
+      view.pending_image = null
+      const { draft } = view
+      if (mode === 'missing save') Reflect.deleteProperty(view, 'pending_save')
+      if (mode === 'missing mutation') Reflect.deleteProperty(view, 'pending_mutation')
+      if (mode === 'foreign file' || mode === 'both') {
+        view.pending_mutation = { operation_id: 'delete', file_id: 'other', path: draft.path, expected: 'a'.repeat(64),
+          kind: 'delete', destination: '', state: 'prepared', error: null }
+      }
+      if (mode === 'foreign draft' || mode === 'wrong base' || mode === 'both') {
+        view.pending_save = { operation_id: 'save', file_id: null, draft_id: mode === 'foreign draft' ? 'other' : draft.id,
+          expected: mode === 'wrong base' ? 'wrong' : '', path: draft.path, generation: draft.generation,
+          content: draft.content, state: 'prepared', error: null }
+      }
+      return view
+    }
+    await h.image.check()
+    expect(h.image.state.unknown).toBe(true)
+    expect(h.notes.state.pendingSave).toBeNull()
+    expect(h.notes.state.view?.pending_mutation).toBeNull()
+    h.replies.status = view => ({ ...view, pending_image: null })
+    await h.image.check()
+    expect(h.image.state.unknown).toBe(false)
+    expect(h.notes.state.content).toBe(h.draft().content)
+    expect(h.calls.slice(-2).map(r => r.kind)).toEqual(['draft_status', 'draft_status'])
+    expect(writes(h.calls)).toEqual([])
+  },
+)
+
+it('allows draft writes after ruling out a Canvas image with a pending rename', async () => {
+  const h = await interruptedCanvas()
+  const { file_id, path, base_hash } = h.draft()
+  h.replies.status = view => ({ ...view, pending_image: null, pending_mutation: {
+    operation_id: 'move', kind: 'rename', file_id: file_id!, path, expected: base_hash,
+    destination: 'moved.canvas', state: 'prepared', error: null,
+  } })
+  await h.image.check()
+  expect(h.notes.state.view?.pending_mutation?.operation_id).toBe('move')
+  h.notes.edit('{"nodes":[],"edges":[],"later":true}')
+  const before = h.calls.length
+  await h.image.importFile(h.file, { x: 30, y: 70 }, h.key, 2)
+  expect(h.image.state.error).toBe('OPERATION_RECOVERY_REQUIRED')
+  await expect(h.notes.save()).rejects.toThrow('OPERATION_RECOVERY_REQUIRED')
+  expect(h.calls.slice(before)).toEqual([])
+  await h.notes.flush()
+  expect(h.draft().content).toBe(h.notes.state.content)
+  expect(h.calls.slice(before).map(r => r.kind)).toEqual(['persist_draft'])
+})
+
 it('keeps a missing status field distinct from confirmed absence', async () => {
   const h = await interruptedCanvas()
   h.replies.status = view => { delete view.pending_image; return view }

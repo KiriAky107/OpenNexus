@@ -1,6 +1,6 @@
 import { reactive, ref } from 'vue'
 import { rebaseImportedImages } from './mobileMarkdown'
-import { contentHash } from './mutationReceipt'
+import { contentHash, matchMutation } from './mutationReceipt'
 import { mobileRequest } from './native'
 import type { Draft, DraftView, ImageIntent, NativeRequest, NoteDocument, SaveIntent } from './types'
 
@@ -867,6 +867,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     const c = capture()
     if (!c || saveBusy() || state.saveRefreshError) return
     if (state.pendingSave || state.unknownSave) throw new Error('PENDING_SAVE_REQUIRES_REVIEW')
+    if (state.view?.pending_mutation) throw Error('OPERATION_RECOVERY_REQUIRED')
     if (unavailableSaveTarget() || (state.generation === state.savedGeneration && state.view?.draft.file_id)) return
     stopTimer(); state.saving = true; clearError()
     state.saveStoppedBeforeWrite = false
@@ -942,6 +943,35 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
         throw error
       } finally { state.checkingSave = false }
     })
+  }
+  function reviewAfterMissingImage(result: DraftView) {
+    const view = state.view, { draft, pending_save: save, pending_mutation: mutation } = result
+    const invalid = 'MOBILE_IMAGE_NOT_CONFIRMED'
+    if (!view || result.pending_image !== null || saveUnsettled() || imageAwaitingStatus
+      || draft.id !== view.draft.id || draft.edit_session !== view.draft.edit_session
+      || draft.path !== view.draft.path || draft.file_id !== view.draft.file_id || draft.base_hash !== view.draft.base_hash
+      || draft.saved_generation !== state.savedGeneration || draft.generation !== state.persistedGeneration
+      || draft.content !== persistedContent) throw Error(invalid)
+    // Only transfer the pending operation. The status read cannot replace
+    // the editor, its undo history or the current file comparison.
+    if (save !== null) {
+      if (mutation !== null || view.pending_mutation !== null || !belongsToDraft(draft, save)
+        || save.operation_id === unwrittenSaveId || retiredSaveEpoch === epoch.value) throw Error(invalid)
+      state.saveStoppedBeforeWrite = false
+      state.lastSaveConfirmed = false
+      state.saveReviewNeedsCheck = true
+      state.unknownSave = true
+      state.pendingSave = { ...save }
+      state.view = { ...view, pending_image: null, pending_save: state.pendingSave }
+    } else if (mutation !== null) {
+      if (!mutation || !draft.file_id || (view.pending_mutation && view.pending_mutation.operation_id !== mutation.operation_id)) {
+        throw Error(invalid)
+      }
+      const receipt = matchMutation(mutation, {
+        ...mutation, file_id: draft.file_id, path: draft.path, expected: draft.base_hash,
+      }, ['prepared'])
+      state.view = { ...view, pending_image: null, pending_mutation: receipt }
+    }
   }
   function beginImageCheck(intent: ImageIntent) {
     const previous = imageAwaitingStatus, c = capture()
@@ -1169,7 +1199,7 @@ export function createNoteSession(rpc: NativeRequest = mobileRequest) {
     get viewEpoch() { return epoch.value },
     get lastCopyPath() { return lastCopyPath },
     reviewCopy, canResumeCopy, openCheckedCopy,
-    state, edit, flush, save, saveBusy, saveUnsettled, unavailableSaveTarget, checkResult, beginImageCheck, acceptImage, close, reviewDiscard, copy, dispose, clearError, reportError,
+    state, edit, flush, save, saveBusy, saveUnsettled, unavailableSaveTarget, checkResult, reviewAfterMissingImage, beginImageCheck, acceptImage, close, reviewDiscard, copy, dispose, clearError, reportError,
     openNote: (file_id: string, review?: DraftReview) => open({ kind: 'open_note', file_id }, review),
     openDraft: (draft_id: string, review?: DraftReview) => open({ kind: 'open_draft', draft_id }, review),
     create: (path: string, content?: string, active?: () => boolean) => open({ kind: 'create_draft', path, ...(content === undefined ? {} : { content }) }, active && { active }),

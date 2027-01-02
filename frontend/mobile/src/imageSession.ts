@@ -157,6 +157,7 @@ export function createImageSession(notes: ReturnType<typeof createNoteSession>, 
   }
   function requireReadyEditor() {
     if (notes.saveUnsettled()) throw Error('PENDING_SAVE_REQUIRES_REVIEW')
+    if (notes.state.view?.pending_mutation) throw Error('OPERATION_RECOVERY_REQUIRED')
     if (notes.state.composing) throw Error('INPUT_COMPOSITION_ACTIVE')
     if (/\.canvas$/i.test(notes.state.view?.draft.path ?? '') && !editor()?.canInsertImage?.()) {
       throw Error('CANVAS_EDITOR_CONTENT_CHANGED')
@@ -278,6 +279,7 @@ export function createImageSession(notes: ReturnType<typeof createNoteSession>, 
         if (!active()) return
         requireStatus(result, expected)
         if (result.pending_image === null) {
+          if (result.pending_save !== null || result.pending_mutation !== null) notes.reviewAfterMissingImage(result)
           pendingLookup = null; state.unknown = false; return
         }
         // A lost prepare can only be recovered from an unambiguous draft.
