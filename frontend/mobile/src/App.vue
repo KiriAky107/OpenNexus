@@ -106,11 +106,7 @@ const draftKey = () => session.state.view ? `${session.state.view.draft.id}:${se
 watch(documentKey, () => { images.bind(); imagePicker.value = undefined; preview.value = false; canvasFieldsPending.value = false })
 // Reopening a draft can return the same ID, session and generation.
 const saveUnsettled = computed(session.saveUnsettled)
-const writeReviewPending = computed(() => saveUnsettled.value || Boolean(session.state.view?.pending_mutation))
 const showChangedVersion = computed(() => session.state.savedVersionChanged && !unavailableSaveTarget.value && !saveUnsettled.value)
-watch(() => writeReviewPending.value || navigationBusy.value, busy => {
-  if (busy) imagePicker.value = undefined
-}, { flush: 'sync' })
 const basename = (path: string) => path.split('/').at(-1) || path
 const parent = (path: string) => path.split('/').slice(0, -1).join('/')
 const showNoteResults = computed(() => !loading.value && !listError.value)
@@ -221,7 +217,17 @@ watch(() => session.state.view, view => {
     // Keep new actions blocked. Only the native list can identify an inconsistent receipt.
   }
 }, { flush: 'sync' })
-const needsFileCheck = computed(() => Boolean(pausedMutation.value || interruptedPrepare.value || hasPausedFile.value))
+// A new checkout can arrive before the original prepare returns its ID.
+const preparingFiles = shallowReactive(new Set<string>())
+const needsFileCheck = computed(() => {
+  const file = session.state.view?.draft.file_id
+  return Boolean(pausedMutation.value || interruptedPrepare.value || hasPausedFile.value || (file && preparingFiles.has(file)))
+})
+const writeReviewPending = computed(() => saveUnsettled.value || needsFileCheck.value || actionBusy.value
+  || dialog.value?.kind === 'mutation' || (dialog.value?.kind === 'path' && dialog.value.action === 'rename'))
+watch(() => writeReviewPending.value || navigationBusy.value, busy => {
+  if (busy) imagePicker.value = undefined
+}, { flush: 'sync' })
 const resumeButton = ref<HTMLButtonElement>()
 watch(dialog, () => { dialogRevision.value++; pathComposing.value = false }, { flush: 'sync' })
 watch(documentKey, () => {
@@ -345,7 +351,7 @@ async function changeEditorMode(mode: string) {
   preview.value=false;editorMode.value=mode as 'source'|'wysiwyg'
 }
 async function save() {
-  if (saveBusy.value || unavailableSaveTarget.value) return
+  if (writeReviewPending.value || unavailableSaveTarget.value || imageBlocked.value || navigationBusy.value) return
   await runEditor(async () => { await session.save(); await load() })
 }
 function undo() { if (isCanvas.value) canvas.value?.undo(); else editor.value?.undo() }
@@ -456,7 +462,7 @@ function importSelectedImage() {
   const picker = imagePicker.value
   if (disposed || !picker?.file || document.visibilityState !== 'visible') return
   imagePicker.value = undefined
-  if (saveUnsettled.value || navigationBusy.value || imageBlocked.value) return
+  if (writeReviewPending.value || navigationBusy.value || imageBlocked.value) return
   return images.importFile(picker.file, picker.selection, picker.key, picker.generation)
 }
 function beginSelection() {
@@ -549,17 +555,24 @@ function requireCurrentFile(doc: NoteDocument) {
 }
 async function prepareFile(request: FileRequest, replacement?: string) {
   const owner = documentKey(), generation = session.state.generation
+  preparingFiles.add(request.file_id)
   try {
     const result = await mobileRequest<MutationIntent>({
       kind: 'prepare_mutation', action: request.kind, file_id: request.file_id, expected: request.expected,
       destination: request.destination, ...(replacement === undefined ? {} : { replacement }),
     })
-    return matchMutation(result, request, ['prepared'])
+    const receipt = matchMutation(result, request, ['prepared'])
+    if (!disposed && (owner !== documentKey() || generation !== session.state.generation || fileReviewBlocked.value)) {
+      pausedFiles.set(receipt.operation_id, receipt)
+    }
+    return receipt
   } catch (error) {
     // An interrupted prepare may already have allocated a native ID. Do not send it again.
-    if (!disposed && owner === documentKey()) interruptedPrepare.value = { request, generation, error: errorCode(error) }
+    if (!disposed && session.state.view?.draft.file_id === request.file_id) {
+      interruptedPrepare.value = { request, generation, error: errorCode(error) }
+    }
     throw error
-  }
+  } finally { preparingFiles.delete(request.file_id) }
 }
 
 function openFileOperations(event: Event) {
@@ -583,7 +596,7 @@ async function checkPreparation(event: Event) {
     if (!stored || stored.id !== id || stored.edit_session !== edit_session || stored.file_id !== request.file_id
       || stored.path !== request.path || stored.base_hash !== request.expected || stored.generation !== generation
       || stored.saved_generation !== generation || stored.content !== session.state.content
-      || status.pending_save !== null || status.pending_image != null || status.current_error !== null
+      || status.pending_save !== null || status.pending_image !== null || status.current_error !== null
       || !status.current || status.current.file_id !== request.file_id || status.current.path !== request.path
       || status.current.hash !== request.expected || status.current.content !== stored.content
       || status.current.deleted || status.current.is_folder) throw Error('MOBILE_EDITOR_CONTENT_CHANGED')
@@ -802,7 +815,8 @@ function showMutation(intent: MutationIntent, doc: NoteDocument | null) {
 function currentMutation(active: MutationDialog) {
   if (disposed || dialog.value !== active) return false
   if (active.owner !== documentKey() || (active.owner && (active.generation !== session.state.generation || fileReviewBlocked.value))) {
-    // A late acknowledgement cannot close a new checkout or discard more recent input.
+    // Retain only the original ID and payload for a fresh check in the operations list.
+    if (active.intent.state === 'prepared') pausedFiles.set(active.intent.operation_id, { ...active.intent })
     dialog.value = null
     if (active.owner === documentKey()) session.reportError('MOBILE_EDITOR_CONTENT_CHANGED')
     return false

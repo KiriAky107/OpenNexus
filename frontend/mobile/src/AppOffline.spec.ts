@@ -6187,6 +6187,12 @@ it.each(['observe_mutation', 'apply_mutation'])('keeps late Canvas edits during 
   expect(mutationCalls().filter(r => r.kind === 'apply_mutation')).toHaveLength(kind === 'apply_mutation' ? 1 : 0)
   expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('modelValue')).toBe(board('late'))
   expect(wrapper!.text()).toContain('MOBILE_EDITOR_CONTENT_CHANGED')
+  expect(button('Save').attributes('disabled')).toBeDefined()
+  await recoveryListButton().trigger('click'); await flushPromises()
+  expect(draft.content).toBe(board('late'))
+  await button('Check original result').trigger('click'); await flushPromises()
+  expect(mutationCalls().at(-1)).toEqual({ kind: 'observe_mutation', operation_id: 'original-native-file-action' })
+  expect(mutationCalls().filter(r => r.kind === 'apply_mutation')).toHaveLength(kind === 'apply_mutation' ? 1 : 0)
 })
 
 it('rejects a recovered mutation receipt that differs from the selected pending row', async () => {
@@ -7045,6 +7051,86 @@ it.each(['moved', 'changed', 'missing', 'read error', 'later error'])(
   },
 )
 
+it.each(['delete', 'rename'])('protects later input after a lost Canvas %s preparation', async action => {
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    if (request.kind === 'list_pending' && mutation) {
+      const { operation_id, kind, path, destination, state, error } = mutation
+      return { items: [{ operation_id, kind, path, destination, state, error, draft_id: null }], total: 1 }
+    }
+    const reply = await api(request)
+    if (request.kind === 'prepare_mutation') throw Error('MOBILE_HOST_INTERRUPTED')
+    return reply
+  })
+  if (action === 'rename') {
+    doc.path = draft.path = 'board.canvas'
+    doc.content = draft.content = board('saved')
+    await start(); await openBoard()
+    await button('Rename').trigger('click'); await flushPromises()
+    await wrapper!.get('.mobile-dialog input').setValue('moved')
+    await button('Review action').trigger('click'); await flushPromises()
+    await button('Cancel').trigger('click'); await flushPromises()
+  } else await reviewBoardDelete()
+  await (await selectBoardText()).setValue('kept locally')
+  const canvas = wrapper!.getComponent({ name: 'MobileCanvas' })
+  wrapper!.getComponent({ name: 'EditorToolbar' }).vm.$emit('save')
+  canvas.vm.$emit('image')
+  await flushPromises()
+  expect(host.mobileRequest.mock.calls.some(([r]) => r.kind.endsWith('_save'))).toBe(false)
+  expect(button('Save').attributes('disabled')).toBeDefined()
+  expect(canvas.props('imageImportBlocked')).toBe(true)
+  expect(wrapper!.find('input[type="file"]').exists()).toBe(false)
+  await recoveryListButton().trigger('click'); await flushPromises()
+  expect(JSON.parse(draft.content).nodes[0].text).toBe('kept locally')
+  expect(doc.content).toBe(board('saved'))
+  await pendingButtons()[0].trigger('click'); await flushPromises()
+  expect(mutationCalls().map(r => r.kind)).toEqual(['prepare_mutation', 'observe_mutation'])
+  expect(mutationCalls()[1]).toEqual({ kind: 'observe_mutation', operation_id: 'original-native-file-action' })
+})
+
+it('retires the Canvas picker during file preparation without blocking a new selection after cancellation', async () => {
+  doc.path = draft.path = 'board.canvas'
+  doc.content = draft.content = board('saved')
+  await start(); await openBoard()
+  const canvas = wrapper!.getComponent({ name: 'MobileCanvas' })
+  canvas.vm.$emit('image'); await flushPromises()
+  const old = wrapper!.get('input[type="file"]')
+  await button('Delete').trigger('click'); await flushPromises()
+  expect(canvas.props('imageImportBlocked')).toBe(true)
+  expect(wrapper!.find('input[type="file"]').exists()).toBe(false)
+  await button('Cancel').trigger('click'); await flushPromises()
+  expect(canvas.props('imageImportBlocked')).toBe(false)
+  canvas.vm.$emit('image'); await flushPromises()
+  const fresh = wrapper!.get('input[type="file"]')
+  expect(fresh.element).not.toBe(old.element)
+  await old.trigger('cancel'); await flushPromises()
+  expect(wrapper!.get('input[type="file"]').element).toBe(fresh.element)
+  await fresh.trigger('cancel'); await flushPromises()
+  await (await selectBoardText()).setValue('next')
+  expect(button('Save').attributes('disabled')).toBeUndefined()
+  expect(mutationCalls().map(r => r.kind)).toEqual(['prepare_mutation', 'observe_mutation', 'cancel_mutation'])
+})
+
+it('keeps Canvas writes blocked until an interrupted preparation is explicitly absent', async () => {
+  let incomplete = true
+  host.mobileRequest.mockImplementation(async (request: MobileRequest) => {
+    if (request.kind === 'prepare_mutation') throw Error('MOBILE_HOST_INTERRUPTED')
+    const reply = await api(request)
+    if (request.kind === 'draft_status' && incomplete) delete (reply as DraftView).pending_image
+    return reply
+  })
+  await reviewBoardDelete()
+  const canvas = wrapper!.getComponent({ name: 'MobileCanvas' })
+  await button('Check original result').trigger('click'); await flushPromises()
+  expect(button('Delete').attributes('disabled')).toBeDefined()
+  expect(canvas.props('imageImportBlocked')).toBe(true)
+  incomplete = false
+  await button('Check original result').trigger('click'); await flushPromises()
+  expect(canvas.props('imageImportBlocked')).toBe(false)
+  await (await selectBoardText()).setValue('next')
+  expect(button('Save').attributes('disabled')).toBeUndefined()
+  expect(mutationCalls().map(r => r.kind)).toEqual(['prepare_mutation'])
+})
+
 it.each(['delete', 'rename', 'wrong receipt', 'changed lease', 'reopened', 'missing'])(
   'checks an interrupted file prepare without repeating the write (%s)', async mode => {
     let finish!: () => void
@@ -7162,7 +7248,12 @@ it.each(['before submit', 'during prepare'])('retires the rename file dialog on 
   if (when === 'during prepare') { await form.trigger('submit'); await flushPromises() }
   await openBoard()
   if (when === 'before submit') await form.trigger('submit')
+  const canvas = wrapper!.getComponent({ name: 'MobileCanvas' })
+  const blocked = canvas.props('imageImportBlocked')
   finish(); await flushPromises()
+  expect(blocked).toBe(when === 'during prepare')
+  expect(canvas.props('imageImportBlocked')).toBe(when === 'during prepare')
+  expect(button('Delete').attributes('disabled') !== undefined).toBe(when === 'during prepare')
   expect(host.mobileRequest.mock.calls.filter(([r]) => r.kind === 'open_note')).toHaveLength(2)
   expect(mutationCalls()).toHaveLength(when === 'during prepare' ? 1 : 0)
   expect(wrapper!.find('.mobile-dialog').exists()).toBe(false)
@@ -7236,6 +7327,8 @@ it.each(['prepared', 'committed'])('shows a read-only %s file dialog if input ch
   await wrapper!.get('.mobile-dialog .button-row button').trigger('click'); await flushPromises()
   const field = await selectBoardText()
   await field.setValue('retained edit')
+  expect(button('Save').attributes('disabled')).toBeDefined()
+  expect(wrapper!.getComponent({ name: 'MobileCanvas' }).props('imageImportBlocked')).toBe(true)
   host.mobileRequest.mockImplementation(async (request: MobileRequest) => request.kind === 'observe_mutation'
     ? { ...mutation!, state: outcome } : api(request))
   await button('Check original result').trigger('click'); await flushPromises()
